@@ -984,8 +984,9 @@ message NodeStatus {
   // creates, resumes and adopts until it is not.
   bool is_disk_low = 14;
   DiskCapacity disk = 15;
-  // Warm snapshots ready here, one per template and machine shape. Placement
-  // prefers a node holding the shape a create asks for.
+  // Warm snapshots here, one per template and machine shape, with the builds
+  // queued, running or failed beside them. Placement prefers a node holding a
+  // ready snapshot of the shape a create asks for.
   repeated WarmShape warm_shapes = 16;
   // Host CPU promised to sandboxes on this node, running or suspended, in
   // thousandths of a CPU: each sandbox's `cpus` where set, else its vcpus.
@@ -1005,9 +1006,23 @@ message NodeStatus {
   string gc_error = 21;
 }
 
+enum WarmState {
+  WARM_STATE_UNSPECIFIED = 0;
+  // On disk: a create of its shape restores it.
+  WARM_STATE_READY = 1;
+  // Waiting for the node's earlier warm builds to finish.
+  WARM_STATE_QUEUED = 2;
+  // Being built.
+  WARM_STATE_WARMING = 3;
+  // The build failed with `error`. The node does not try the shape again
+  // until it is evicted, its build is deleted, or the failure was a lack of
+  // room, which the next create of the shape retries.
+  WARM_STATE_FAILED = 4;
+}
+
 // A warm snapshot of one build at one machine shape. A create of that
 // build asking for these vCPUs and this memory restores it instead of
-// booting.
+// booting once it is ready.
 message WarmShape {
   // `sha256:<hex>`.
   string build_digest = 1;
@@ -1024,6 +1039,10 @@ message WarmShape {
   string node_id = 6;
   // The template the build belongs to, filled in by the orchestrator.
   string template = 7;
+  // Only a ready snapshot has a size and a last use.
+  WarmState state = 8;
+  // Why the build failed, for `WARM_STATE_FAILED`.
+  string error = 9;
 }
 
 // The data directory's filesystem, reported like memory. A total of 0 is a

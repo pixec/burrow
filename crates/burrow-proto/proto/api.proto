@@ -472,8 +472,8 @@ message ListTemplatesRequest {}
 message TemplateInfo {
   string name = 1;
   uint64 size_bytes = 2;
-  // Whether it has a warm snapshot at any shape. Only a create asking for a
-  // shape in `warm_shapes` restores instead of booting.
+  // Whether it has a ready warm snapshot at any shape. Only a create asking
+  // for a ready shape in `warm_shapes` restores instead of booting.
   bool is_warm = 3;
   // Imported from Kits: creates run their lifecycle.
   bool is_kit = 4;
@@ -483,7 +483,8 @@ message TemplateInfo {
   string guest_os = 6;
   // The hypervisor every sandbox from this template runs under.
   string hypervisor = 7;
-  // Its warm snapshots, by shape and, through the orchestrator, by node.
+  // Its warm snapshots, ready or not, by shape and, through the
+  // orchestrator, by node.
   repeated burrow.common.v1.WarmShape warm_shapes = 8;
   // The kernel its sandboxes boot. Empty for a template booted from
   // firmware or installed whole (Windows, macOS).
@@ -524,7 +525,7 @@ message TemplateBuild {
   repeated string node_ids = 10;
   // Why it failed.
   string error = 11;
-  // Its warm snapshots, by node and shape.
+  // Its warm snapshots, ready or not, by node and shape.
   repeated burrow.common.v1.WarmShape warm_shapes = 12;
   // The node it was built on.
   string built_on = 13;

@@ -367,7 +367,9 @@ fn info(build: &BuildRow, statuses: &[(String, common::NodeStatus)]) -> api::Tem
     api::TemplateInfo {
         name: build.template.clone(),
         size_bytes: manifest.rootfs.bytes,
-        is_warm: !warm_shapes.is_empty(),
+        is_warm: warm_shapes
+            .iter()
+            .any(|shape| shape.state() == common::WarmState::Ready),
         is_kit: !manifest.config["kit"].is_null(),
         is_systemd: manifest.config["systemd"].as_bool().unwrap_or(false),
         guest_os: match build.digest.is_empty() {
@@ -805,6 +807,50 @@ mod tests {
             hypervisor_of(&manifest(serde_json::json!({"guest_os": "windows"}))),
             "cloud-hypervisor"
         );
+    }
+
+    /// A template is warm only once a node holds a ready snapshot of it,
+    /// though every shape is listed with its node and state.
+    #[test]
+    fn only_a_ready_snapshot_makes_a_template_warm() {
+        let build = BuildRow {
+            digest: digest('a'),
+            template: "app".into(),
+            ..Default::default()
+        };
+        let shape = |state: common::WarmState| common::WarmShape {
+            build_digest: digest('a'),
+            state: state.into(),
+            ..Default::default()
+        };
+        let node = |shapes: Vec<common::WarmShape>| {
+            (
+                "n1".to_string(),
+                common::NodeStatus {
+                    warm_shapes: shapes,
+                    ..Default::default()
+                },
+            )
+        };
+        let unready = [
+            node(vec![shape(common::WarmState::Warming)]),
+            node(vec![shape(common::WarmState::Failed)]),
+        ];
+        let template = info(&build, &unready);
+        assert!(!template.is_warm);
+        assert_eq!(template.warm_shapes.len(), 2);
+        assert!(
+            template
+                .warm_shapes
+                .iter()
+                .all(|shape| shape.node_id == "n1" && shape.template == "app")
+        );
+
+        let ready = [node(vec![
+            shape(common::WarmState::Queued),
+            shape(common::WarmState::Ready),
+        ])];
+        assert!(info(&build, &ready).is_warm);
     }
 
     const DAY: i64 = 24 * 60 * 60 * 1000;

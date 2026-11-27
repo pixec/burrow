@@ -3698,7 +3698,30 @@ struct WarmShapes {
     /// warm build lock, and one that failed usually fails again for the same
     /// reason. A shape is forgotten when its snapshot is evicted, so asking
     /// for it again builds it again.
-    attempted: Vec<ShapeKey>,
+    attempted: Vec<(ShapeKey, Attempt)>,
+}
+
+/// Where one shape's warm build is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Attempt {
+    Queued,
+    Warming,
+    /// Finished, its snapshot on disk or found there already.
+    Done,
+    Failed(String),
+    /// Failed for want of room, so the next create of the shape tries again.
+    Declined(String),
+}
+
+impl Attempt {
+    fn state(&self) -> Option<(common::WarmState, &str)> {
+        match self {
+            Self::Queued => Some((common::WarmState::Queued, "")),
+            Self::Warming => Some((common::WarmState::Warming, "")),
+            Self::Done => None,
+            Self::Failed(error) | Self::Declined(error) => Some((common::WarmState::Failed, error)),
+        }
+    }
 }
 
 impl WarmShapes {
@@ -3731,10 +3754,13 @@ impl WarmShapes {
 
     /// Claims the one attempt this shape gets, or says it is already taken.
     fn claim_attempt(&mut self, key: &ShapeKey) -> bool {
-        if self.attempted.iter().any(|shape| shape == key) {
-            return false;
+        if let Some(index) = self.attempted.iter().position(|(shape, _)| shape == key) {
+            if !matches!(self.attempted[index].1, Attempt::Declined(_)) {
+                return false;
+            }
+            self.attempted.remove(index);
         }
-        self.attempted.push(key.clone());
+        self.attempted.push((key.clone(), Attempt::Queued));
         // Oldest first, so the cap forgets the shape that has gone longest
         // without being asked for rather than refusing the new one.
         if self.attempted.len() > MAX_TRACKED_SHAPES {
@@ -3746,7 +3772,16 @@ impl WarmShapes {
     /// Gives an attempt back, for a build the node declined to start or a
     /// snapshot it evicted.
     fn forget(&mut self, key: &ShapeKey) {
-        self.attempted.retain(|shape| shape != key);
+        self.attempted.retain(|(shape, _)| shape != key);
+    }
+
+    /// Moves a claimed attempt on, and says whether it was still claimed.
+    fn advance(&mut self, key: &ShapeKey, attempt: Attempt) -> bool {
+        let Some(entry) = self.attempted.iter_mut().find(|(shape, _)| shape == key) else {
+            return false;
+        };
+        entry.1 = attempt;
+        true
     }
 }
 
@@ -7606,11 +7641,24 @@ impl SandboxManager {
         if !claimed {
             return;
         }
+        self.announce_now();
 
         let manager = self.clone();
         tokio::spawn(async move {
             let _queued = manager.warm_queue.lock().await;
-            match manager.build_warm(&template, shape).await {
+            manager.advance_warm(&key, Attempt::Warming);
+            let built = manager.build_warm(&template, shape).await;
+            manager.advance_warm(
+                &key,
+                match &built {
+                    Ok(_) => Attempt::Done,
+                    Err(err) if err.code() == tonic::Code::ResourceExhausted => {
+                        Attempt::Declined(err.message().to_string())
+                    }
+                    Err(err) => Attempt::Failed(err.message().to_string()),
+                },
+            );
+            match built {
                 Ok(Some(warm)) => {
                     tracing::info!(
                         template,
@@ -7630,9 +7678,6 @@ impl SandboxManager {
                     // Not fatal to anything: creates of this shape keep
                     // working, they just keep cold-booting.
                     tracing::warn!(template, %err, "could not warm a template");
-                    if err.code() == tonic::Code::ResourceExhausted {
-                        manager.forget_warm(&key);
-                    }
                 }
             }
         });
@@ -7921,6 +7966,20 @@ impl SandboxManager {
         }
     }
 
+    /// Records where a shape's warm build is and tells the orchestrator,
+    /// unless the attempt was forgotten meanwhile.
+    fn advance_warm(&self, key: &ShapeKey, attempt: Attempt) {
+        let advanced = self
+            .warm_shapes
+            .lock()
+            .unwrap()
+            .get_mut(&key.template)
+            .is_some_and(|shapes| shapes.advance(key, attempt));
+        if advanced {
+            self.announce_now();
+        }
+    }
+
     /// Evicts the least recently used warm snapshots past the node's caps,
     /// counting `incoming`, a snapshot about to be built, as the newest.
     /// Returns false, evicting nothing, when the caps would evict `incoming`
@@ -8033,13 +8092,34 @@ impl SandboxManager {
         });
     }
 
-    /// Every warm snapshot here, as the node reports them.
+    /// Every warm snapshot here, as the node reports them, and the builds
+    /// queued, running or failed.
     pub async fn warm_shapes(&self) -> Vec<common::WarmShape> {
-        crate::warm::list_all(&self.config.builds_dir())
+        let mut shapes: Vec<common::WarmShape> = crate::warm::list_all(&self.config.builds_dir())
             .await
             .iter()
             .map(|(template, warm)| warm.to_proto(template, &self.config.warm))
-            .collect()
+            .collect();
+        let attempts = self.warm_shapes.lock().unwrap();
+        for (key, attempt) in attempts.values().flat_map(|shapes| &shapes.attempted) {
+            let Some((state, error)) = attempt.state() else {
+                continue;
+            };
+            shapes.push(common::WarmShape {
+                build_digest: crate::template::digest_of(&key.template),
+                resources: Some(common::ResourcePolicy {
+                    vcpus: key.vcpus,
+                    mem_mib: key.mem_mib,
+                    max_mem_mib: key.max_mem_mib,
+                    ..Default::default()
+                }),
+                is_pinned: self.config.warm.is_pinned(key.shape()),
+                state: state.into(),
+                error: error.to_string(),
+                ..Default::default()
+            });
+        }
+        shapes
     }
 
     /// Retires build layers and the blobs nothing refers to any more.
@@ -14858,7 +14938,7 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .values()
-            .flat_map(|shapes| shapes.attempted.clone())
+            .flat_map(|shapes| shapes.attempted.iter().map(|(key, _)| key.clone()))
             .collect()
     }
 
@@ -14942,7 +15022,7 @@ pub(crate) mod tests {
         assert!(shapes["app"].demand.len() <= MAX_TRACKED_SHAPES);
         assert_eq!(shapes["app"].attempted.len(), MAX_TRACKED_SHAPES);
         // Oldest first: the earliest shapes are the ones forgotten.
-        assert_eq!(shapes["app"].attempted[0].mem_mib, 1984);
+        assert_eq!(shapes["app"].attempted[0].0.mem_mib, 1984);
     }
 
     /// Past one create, a shape has to recur `--warm-demand` times before it
@@ -15144,6 +15224,70 @@ pub(crate) mod tests {
         assert!(attempted(&manager).is_empty());
         manager.warm_in_background("app".into(), shape(2, 2048));
         assert_eq!(attempted(&manager), vec![key]);
+    }
+
+    /// An attempt is queued when claimed and moves through warming to done or
+    /// failed. A failure blocks the next attempt unless it was for want of
+    /// room, and a forgotten shape takes no update from a build still running.
+    #[test]
+    fn an_attempt_moves_through_its_states() {
+        let mut shapes = WarmShapes::default();
+        let key = ShapeKey::of("app", &shape(2, 2048));
+        assert!(shapes.claim_attempt(&key));
+        assert_eq!(shapes.attempted, vec![(key.clone(), Attempt::Queued)]);
+        assert!(shapes.advance(&key, Attempt::Warming));
+        assert!(shapes.advance(&key, Attempt::Failed("no kernel".into())));
+        assert!(!shapes.claim_attempt(&key));
+        assert_eq!(shapes.attempted[0].1, Attempt::Failed("no kernel".into()));
+
+        assert!(shapes.advance(&key, Attempt::Declined("no memory".into())));
+        assert!(shapes.claim_attempt(&key));
+        assert_eq!(shapes.attempted, vec![(key.clone(), Attempt::Queued)]);
+
+        shapes.forget(&key);
+        assert!(!shapes.advance(&key, Attempt::Done));
+        assert!(shapes.attempted.is_empty());
+    }
+
+    /// The node reports queued, warming and failed builds beside its ready
+    /// snapshots, and nothing for one that finished.
+    #[tokio::test]
+    async fn unfinished_and_failed_builds_are_reported() {
+        let manager = manager().await;
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let template = crate::template::key_of(&digest).unwrap();
+        let key = |vcpus| ShapeKey::of(&template, &shape(vcpus, 2048));
+        manager.warm_shapes.lock().unwrap().insert(
+            template.clone(),
+            WarmShapes {
+                demand: Vec::new(),
+                attempted: vec![
+                    (key(1), Attempt::Queued),
+                    (key(2), Attempt::Warming),
+                    (key(3), Attempt::Failed("boot timed out".into())),
+                    (key(4), Attempt::Declined("no memory".into())),
+                    (key(5), Attempt::Done),
+                ],
+            },
+        );
+        let reported: Vec<_> = manager
+            .warm_shapes()
+            .await
+            .into_iter()
+            .map(|shape| {
+                assert_eq!(shape.build_digest, digest);
+                (shape.state(), shape.resources.unwrap().vcpus, shape.error)
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            vec![
+                (common::WarmState::Queued, 1, String::new()),
+                (common::WarmState::Warming, 2, String::new()),
+                (common::WarmState::Failed, 3, "boot timed out".into()),
+                (common::WarmState::Failed, 4, "no memory".into()),
+            ]
+        );
     }
 
     /// A chain longer than the cap is what a failed compaction leaves behind,

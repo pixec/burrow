@@ -426,6 +426,8 @@ impl Warm {
             is_pinned: policy.is_pinned(self.shape),
             node_id: String::new(),
             template: String::new(),
+            state: common::WarmState::Ready.into(),
+            error: String::new(),
         }
     }
 }

@@ -563,9 +563,9 @@ fn net(reported: u64, held: i64) -> u64 {
     reported.saturating_add_signed(held)
 }
 
-/// Whether `entry` holds a warm snapshot of the template and machine `want`
-/// asks for. A snapshot of another shape is no use to it: a restore cannot
-/// change a guest's vCPUs or memory.
+/// Whether `entry` holds a ready warm snapshot of the template and machine
+/// `want` asks for. A snapshot of another shape is no use to it: a restore
+/// cannot change a guest's vCPUs or memory.
 fn holds_warm(entry: &NodeEntry, want: &Placement) -> bool {
     let mem_mib = match want.mem_mib {
         0 => 512,
@@ -573,6 +573,7 @@ fn holds_warm(entry: &NodeEntry, want: &Placement) -> bool {
     };
     entry.status.warm_shapes.iter().any(|shape| {
         shape.build_digest == want.template
+            && shape.state() == burrow_proto::common::v1::WarmState::Ready
             && shape.resources.as_ref().is_some_and(|resources| {
                 resources.vcpus == want.vcpus.max(1) && u64::from(resources.mem_mib) == mem_mib
             })
@@ -1606,6 +1607,7 @@ mod tests {
                         mem_mib: 512,
                         ..Default::default()
                     }),
+                    state: burrow_proto::common::v1::WarmState::Ready.into(),
                     ..Default::default()
                 })
                 .collect(),
@@ -2192,6 +2194,25 @@ mod tests {
             })
             .unwrap();
         assert_eq!(placed, "cold");
+    }
+
+    /// A snapshot still queued, being built or failed restores nothing, so
+    /// it is no reason to prefer the node either.
+    #[test]
+    fn a_node_whose_warm_build_is_not_ready_does_not_win() {
+        use burrow_proto::common::v1::WarmState;
+        for state in [WarmState::Queued, WarmState::Warming, WarmState::Failed] {
+            let mut warming = status(&["t"], &["t"], 1);
+            warming.warm_shapes[0].set_state(state);
+            let registry = registry(&[("cold", status(&["t"], &[], 9999)), ("warm", warming)]);
+            let placed = registry
+                .place_for(&Placement {
+                    template: "t".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(placed, "cold", "{state:?}");
+        }
     }
 
     #[test]

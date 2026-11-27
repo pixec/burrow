@@ -4753,22 +4753,7 @@ async fn list_templates(client: &mut Client) -> anyhow::Result<()> {
         "TEMPLATE", "TAG", "BUILD", "STATUS", "SIZE", "INIT", "HYPERVISOR"
     );
     for template in resp.templates {
-        let mut shapes: Vec<(u32, u32)> = template
-            .warm_shapes
-            .iter()
-            .filter_map(|shape| shape.resources.clone())
-            .map(|resources| (resources.vcpus, resources.mem_mib))
-            .collect();
-        shapes.sort_unstable();
-        shapes.dedup();
-        let warm = match shapes.is_empty() {
-            true => "-".to_string(),
-            false => shapes
-                .iter()
-                .map(|(vcpus, mem_mib)| format!("{vcpus}x{mem_mib}"))
-                .collect::<Vec<_>>()
-                .join(","),
-        };
+        let warm = warm_column(&template.warm_shapes);
         println!(
             "{:<24} {:<16} {:<19}  {:<8} {:>9}M  {:<7}  {:<16}  {}",
             truncate(&template.name, 24),
@@ -4786,6 +4771,55 @@ async fn list_templates(client: &mut Client) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The ready shapes, then a word for the most pressing build of a shape not
+/// ready yet: one warming, else one queued, else one failed.
+fn warm_column(shapes: &[common::WarmShape]) -> String {
+    let shape_of = |shape: &common::WarmShape| {
+        let resources = shape.resources.clone().unwrap_or_default();
+        (resources.vcpus, resources.mem_mib)
+    };
+    let mut ready: Vec<(u32, u32)> = shapes
+        .iter()
+        .filter(|shape| shape.state() == common::WarmState::Ready)
+        .map(shape_of)
+        .collect();
+    ready.sort_unstable();
+    ready.dedup();
+    let pending: Vec<common::WarmState> = shapes
+        .iter()
+        .filter(|shape| !ready.contains(&shape_of(shape)))
+        .map(|shape| shape.state())
+        .collect();
+    let mut words: Vec<String> = ready
+        .iter()
+        .map(|(vcpus, mem_mib)| format!("{vcpus}x{mem_mib}"))
+        .collect();
+    if let Some(state) = [
+        common::WarmState::Warming,
+        common::WarmState::Queued,
+        common::WarmState::Failed,
+    ]
+    .into_iter()
+    .find(|state| pending.contains(state))
+    {
+        words.push(warm_state_name(state).to_string());
+    }
+    match words.is_empty() {
+        true => "-".to_string(),
+        false => words.join(","),
+    }
+}
+
+fn warm_state_name(state: common::WarmState) -> &'static str {
+    match state {
+        common::WarmState::Ready => "ready",
+        common::WarmState::Queued => "queued",
+        common::WarmState::Warming => "warming",
+        common::WarmState::Failed => "failed",
+        common::WarmState::Unspecified => "-",
+    }
 }
 
 fn or_dash(value: &str) -> &str {
@@ -4829,8 +4863,16 @@ async fn show_template(client: &mut Client, name: String) -> anyhow::Result<()> 
         }
         for shape in &build.warm_shapes {
             let resources = shape.resources.clone().unwrap_or_default();
+            let what = match shape.state() {
+                common::WarmState::Ready => "warm",
+                state => warm_state_name(state),
+            };
+            let error = match shape.error.is_empty() {
+                true => String::new(),
+                false => format!(": {}", shape.error),
+            };
             println!(
-                "    warm on {} at {}x{}",
+                "    {what} on {} at {}x{}{error}",
                 shape.node_id, resources.vcpus, resources.mem_mib
             );
         }
@@ -4873,22 +4915,36 @@ async fn list_warm_shapes(client: &mut Client) -> anyhow::Result<()> {
         )
     });
     println!(
-        "{:<24} {:<19}  {:<16} {:<10} {:>8} {:>8}  {:<24}  PINNED",
-        "TEMPLATE", "BUILD", "NODE", "SHAPE", "DISK", "SIZE", "LAST USED"
+        "{:<24} {:<19}  {:<16} {:<10} {:<8} {:>8} {:>8}  {:<24}  PINNED",
+        "TEMPLATE", "BUILD", "NODE", "SHAPE", "STATE", "DISK", "SIZE", "LAST USED"
     );
     for shape in shapes {
         let resources = shape.resources.clone().unwrap_or_default();
+        let is_ready = shape.state() == common::WarmState::Ready;
         println!(
-            "{:<24} {:<19}  {:<16} {:<10} {:>7}M {:>7}M  {:<24}  {}",
+            "{:<24} {:<19}  {:<16} {:<10} {:<8} {:>8} {:>8}  {:<24}  {}",
             truncate(&shape.template, 24),
             short_digest(&shape.build_digest),
             shape.node_id,
             format!("{}x{}", resources.vcpus, resources.mem_mib),
-            resources.disk_mib,
-            shape.size_bytes / (1024 * 1024),
-            rfc3339_from_unix_ms(shape.last_used_at_unix_ms),
+            warm_state_name(shape.state()),
+            match is_ready {
+                true => format!("{}M", resources.disk_mib),
+                false => "-".to_string(),
+            },
+            match is_ready {
+                true => format!("{}M", shape.size_bytes / (1024 * 1024)),
+                false => "-".to_string(),
+            },
+            match is_ready {
+                true => rfc3339_from_unix_ms(shape.last_used_at_unix_ms),
+                false => "-".to_string(),
+            },
             if shape.is_pinned { "yes" } else { "no" },
         );
+        if !shape.error.is_empty() {
+            println!("    {}", shape.error);
+        }
     }
     Ok(())
 }
@@ -6871,6 +6927,29 @@ mod tests {
 
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn the_warm_column_names_builds_not_ready_yet() {
+        let shape = |vcpus, state: common::WarmState| common::WarmShape {
+            resources: Some(common::ResourcePolicy {
+                vcpus,
+                mem_mib: 4096,
+                ..Default::default()
+            }),
+            state: state.into(),
+            ..Default::default()
+        };
+        use common::WarmState::{Failed, Queued, Ready, Warming};
+        assert_eq!(warm_column(&[]), "-");
+        assert_eq!(warm_column(&[shape(2, Ready)]), "2x4096");
+        assert_eq!(
+            warm_column(&[shape(2, Ready), shape(4, Warming)]),
+            "2x4096,warming"
+        );
+        assert_eq!(warm_column(&[shape(2, Failed), shape(4, Queued)]), "queued");
+        assert_eq!(warm_column(&[shape(2, Failed)]), "failed");
+        assert_eq!(warm_column(&[shape(2, Ready), shape(2, Queued)]), "2x4096");
+    }
 
     fn parse(args: &[&str]) -> Args {
         Args::try_parse_from(args).unwrap()
