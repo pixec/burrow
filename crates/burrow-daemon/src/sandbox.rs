@@ -6361,7 +6361,6 @@ impl SandboxManager {
         Ok(sandbox.record())
     }
 
-    /// Records how a Windows sandbox activates.
     /// Offers a sandbox's display `display` in place of its template's
     /// resolution, and keeps it for the sandbox's next boot.
     pub async fn set_display(
@@ -6392,6 +6391,7 @@ impl SandboxManager {
         Ok(sandbox.record())
     }
 
+    /// Records how a Windows sandbox activates.
     pub async fn set_activation(
         &self,
         id: &str,
