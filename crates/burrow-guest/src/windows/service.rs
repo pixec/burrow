@@ -76,6 +76,7 @@ pub fn main() {
             (Some(pid), Some(event)) => crate::windows::process::ctrl_event_helper(pid, event),
             _ => usage(),
         },
+        Some(crate::windows::display::HELPER) => crate::windows::display::helper(&args[1..]),
         None => match dispatch() {
             0 => 0,
             _ => run(false),
@@ -249,6 +250,7 @@ fn run(is_service: bool) -> i32 {
         while !crate::windows::machine::is_setup_complete() {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
+        crate::windows::display::follow();
         let listener = match vsock::listen_on(AGENT_PORT) {
             Ok(listener) => listener,
             Err(err) => {

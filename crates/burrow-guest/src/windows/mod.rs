@@ -9,6 +9,8 @@ pub mod mode;
 pub mod netcfg;
 
 #[cfg(windows)]
+pub mod display;
+#[cfg(windows)]
 pub mod exec;
 #[cfg(windows)]
 pub mod files;
