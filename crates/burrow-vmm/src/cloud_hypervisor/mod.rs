@@ -119,6 +119,10 @@ pub struct ChVm {
     /// The memory the guest booted with, in bytes, which the hotplug region
     /// sits above.
     boot_mem: u64,
+    /// What its snapshots' memory is sealed for, through the tmpfs.
+    seal: Option<crate::sealed::Sealer>,
+    /// The most memory a snapshot of it holds, in MiB.
+    snapshot_mib: u32,
 }
 
 impl Drop for ChVm {
@@ -133,6 +137,7 @@ impl Drop for ChVm {
 impl ChVm {
     pub(crate) async fn boot(spec: MachineSpec, config: CloudHypervisorConfig) -> Result<Self> {
         let started = Instant::now();
+        mount_scratch(&spec, &config)?;
         let mut vm_config = config::vm_config(&spec, &config, std::env::consts::ARCH)?;
         // A jailed VMM cannot open a tap, so its NICs are added once it
         // exists, each with the tap opened here.
@@ -185,12 +190,14 @@ impl ChVm {
         resume: bool,
     ) -> Result<Self> {
         let started = Instant::now();
+        mount_scratch(&spec, &config)?;
         let (restore_dir, vm_config, last_host_port) = unpack(&spec, config.jail.as_ref()).await?;
         let read_only = jail::absolute_paths(&vm_config);
         if let Some(tpm) = &spec.devices.tpm {
             crate::swtpm::start(tpm, false).await?;
         }
-        let source = jail::vmm_workdir(&spec.workdir, config.jail.as_ref())?.join(RESTORE_DIR);
+        let source =
+            jail::vmm_workdir(&spec.workdir, config.jail.as_ref())?.join(restore_dir_of(&spec));
         let source_url = format!("file://{}", source.display());
         let spawned = match &config.jail {
             Some(_) => Self::spawn(&spec, &config, &[], read_only).await,
@@ -308,6 +315,8 @@ impl ChVm {
             tpm: spec.devices.tpm.clone(),
             is_display_enabled: spec.devices.display.is_some(),
             boot_mem: u64::from(spec.memory.mib) * 1024 * 1024,
+            seal: spec.seal.clone(),
+            snapshot_mib: spec.memory.mib + spec.memory.hotplug_mib,
         };
         if let Err(err) = vm.process.wait_for_socket(&socket).await {
             vm.stop().await;
@@ -338,6 +347,9 @@ impl ChVm {
         }
         if let Some(tpm) = &self.tpm {
             crate::swtpm::stop(tpm, true).await;
+        }
+        if self.seal.is_some() {
+            crate::scratch::unmount(&self.workdir);
         }
     }
 
@@ -472,34 +484,71 @@ impl Machine for ChVm {
     /// sandbox restored from a warm snapshot, which holds them as hard links
     /// to the template's, never writes through a link (see
     /// [`crate::snapfile`]).
+    ///
+    /// A VM that seals its memory writes the snapshot to its tmpfs, under a
+    /// memory ceiling raised by the guest's size for the while, and the
+    /// memory is sealed from there into the working directory.
     async fn snapshot(&self) -> Result<()> {
-        let dir = self.workdir.join(SNAPSHOT_DIR);
+        let relative = match self.seal {
+            Some(_) => format!("{}/{SNAPSHOT_DIR}", crate::scratch::DIR),
+            None => SNAPSHOT_DIR.to_string(),
+        };
+        let dir = self.workdir.join(&relative);
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await?;
         if let Some(jail) = &self.jail {
             std::os::unix::fs::chown(&dir, Some(jail.uid), Some(jail.gid))?;
         }
-        let destination = self.vmm_workdir.join(SNAPSHOT_DIR);
-        self.api
-            .put(
-                "/api/v1/vm.snapshot",
-                &json!({ "destination_url": format!("file://{}", destination.display()) }),
-            )
-            .await?;
-        let packed = Packed {
-            config: serde_json::from_slice(&tokio::fs::read(dir.join("config.json")).await?)?,
-            state: serde_json::from_slice(&tokio::fs::read(dir.join("state.json")).await?)?,
-            last_host_port: crate::vsock::highest_port(&self.workdir.join(VSOCK_UDS)),
-        };
-        let state = dir.join(STATE_FILE);
-        tokio::fs::write(&state, serde_json::to_vec(&packed)?).await?;
-        tokio::fs::rename(&state, self.workdir.join(STATE_FILE)).await?;
-        tokio::fs::rename(dir.join("memory-ranges"), self.workdir.join(MEMORY_FILE)).await?;
-        for name in [STATE_FILE, MEMORY_FILE] {
-            crate::snapfile::restrict(&self.workdir.join(name)).await?;
+        let raised = self
+            .seal
+            .as_ref()
+            .and_then(|_| self.process.cgroup())
+            .and_then(|cgroup| cgroup.raise_memory(self.snapshot_mib));
+        let written = async {
+            let destination = self.vmm_workdir.join(&relative);
+            self.api
+                .put(
+                    "/api/v1/vm.snapshot",
+                    &json!({ "destination_url": format!("file://{}", destination.display()) }),
+                )
+                .await?;
+            let packed = Packed {
+                config: serde_json::from_slice(&tokio::fs::read(dir.join("config.json")).await?)?,
+                state: serde_json::from_slice(&tokio::fs::read(dir.join("state.json")).await?)?,
+                last_host_port: crate::vsock::highest_port(&self.workdir.join(VSOCK_UDS)),
+            };
+            let state = self.workdir.join(format!("{STATE_FILE}.next"));
+            tokio::fs::write(&state, serde_json::to_vec(&packed)?).await?;
+            tokio::fs::rename(&state, self.workdir.join(STATE_FILE)).await?;
+            let ranges = dir.join("memory-ranges");
+            let memory = self.workdir.join(MEMORY_FILE);
+            match &self.seal {
+                Some(sealer) => {
+                    let sealer = sealer.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let map = crate::sealed::full_map(&ranges)?;
+                        crate::sealed::seal(
+                            &ranges,
+                            &map,
+                            &memory,
+                            &sealer,
+                            &crate::sealed::Zeroes::All,
+                        )
+                    })
+                    .await
+                    .map_err(std::io::Error::other)??;
+                }
+                None => tokio::fs::rename(&ranges, &memory).await?,
+            }
+            for name in [STATE_FILE, MEMORY_FILE] {
+                crate::snapfile::restrict(&self.workdir.join(name)).await?;
+            }
+            Ok::<_, Error>(())
         }
+        .await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
-        Ok(())
+        drop(raised);
+        written
     }
 
     async fn kill(mut self) -> Result<()> {
@@ -618,23 +667,39 @@ async fn unpack(spec: &MachineSpec, jail: Option<&ChJail>) -> Result<(PathBuf, V
     jail::set_landlock(&mut vm_config, jail.is_some());
     let mut written = vm_config.clone();
     jail::address_nics(&mut written, jail.is_some());
-    let dir = spec.workdir.join(RESTORE_DIR);
+    let dir = spec.workdir.join(restore_dir_of(spec));
     let _ = tokio::fs::remove_dir_all(&dir).await;
     tokio::fs::create_dir_all(&dir).await?;
     tokio::fs::write(dir.join("config.json"), serde_json::to_vec(&written)?).await?;
     tokio::fs::write(dir.join("state.json"), serde_json::to_vec(&state)?).await?;
     let memory = spec.workdir.join(MEMORY_FILE);
     let ranges = dir.join("memory-ranges");
-    match jail {
-        Some(jail) => {
-            use std::os::unix::fs::MetadataExt as _;
+    let is_sealed = crate::sealed::is_sealed(&memory)?;
+    if spec.seal.is_some() {
+        // Into the tmpfs, which goes with the VMM: opened from its seal, or
+        // the data of a warm snapshot's, which only burrowd may open.
+        let (from, to, keys) = (
+            memory.clone(),
+            ranges.clone(),
+            spec.restore.memory.keys.clone(),
+        );
+        tokio::task::spawn_blocking(move || match is_sealed {
+            true => crate::sealed::unseal(&from, &keys, &to),
+            false => crate::memfile::copy_preserving_holes(&from, &to),
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+    } else if is_sealed {
+        return Err(Error::Io(std::io::Error::other(
+            "the memory is sealed and the restore was given no key for it",
+        )));
+    } else {
+        match jail {
             // The VMM's own memory is linked in. A warm snapshot's is shared
-            // by every sandbox restored from it and only burrowd may open it,
-            // so the VMM is given a copy of its own, which shares the file's
-            // blocks where the filesystem can.
-            if tokio::fs::metadata(&memory).await?.uid() == jail.uid {
-                tokio::fs::hard_link(&memory, &ranges).await?;
-            } else {
+            // by every sandbox restored from it and only burrowd may open
+            // it, so the VMM is given a copy of its own, which shares the
+            // file's blocks where the filesystem can.
+            Some(jail) if !is_owned_by(&memory, jail).await? => {
                 let (from, to) = (memory.clone(), ranges.clone());
                 tokio::task::spawn_blocking(move || {
                     crate::memfile::copy_preserving_holes(&from, &to)
@@ -642,11 +707,40 @@ async fn unpack(spec: &MachineSpec, jail: Option<&ChJail>) -> Result<(PathBuf, V
                 .await
                 .map_err(std::io::Error::other)??;
             }
-            own(&dir, jail).await?;
+            _ => tokio::fs::hard_link(&memory, &ranges).await?,
         }
-        None => tokio::fs::hard_link(&memory, &ranges).await?,
+    }
+    if let Some(jail) = jail {
+        own(&dir, jail).await?;
     }
     Ok((dir, vm_config, last_host_port))
+}
+
+async fn is_owned_by(path: &Path, jail: &ChJail) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(tokio::fs::metadata(path).await?.uid() == jail.uid)
+}
+
+/// Where a restore is unpacked to: in the tmpfs when the VM seals its
+/// memory, in the working directory else.
+fn restore_dir_of(spec: &MachineSpec) -> String {
+    match spec.seal {
+        Some(_) => format!("{}/{RESTORE_DIR}", crate::scratch::DIR),
+        None => RESTORE_DIR.to_string(),
+    }
+}
+
+/// Mounts the tmpfs a VM sealing its memory snapshots into and restores
+/// from, before the VMM or a restore needs it.
+fn mount_scratch(spec: &MachineSpec, config: &CloudHypervisorConfig) -> Result<()> {
+    if spec.seal.is_some() {
+        crate::scratch::mount(
+            &spec.workdir,
+            config.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
+            u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64,
+        )?;
+    }
+    Ok(())
 }
 
 /// Hands a directory the daemon wrote, and everything in it, to the jailed

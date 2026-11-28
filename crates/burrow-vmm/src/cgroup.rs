@@ -89,6 +89,20 @@ impl Limits {
     }
 }
 
+/// What [`Cgroup::raise_memory`] raised, put back on drop.
+pub struct MemoryRaise<'a> {
+    cgroup: &'a Cgroup,
+    high: String,
+    max: String,
+}
+
+impl Drop for MemoryRaise<'_> {
+    fn drop(&mut self) {
+        let _ = write(&self.cgroup.path.join("memory.high"), &self.high);
+        let _ = write(&self.cgroup.path.join("memory.max"), &self.max);
+    }
+}
+
 pub struct Cgroup {
     path: PathBuf,
     /// CPU the VMM spent in its snapshot cgroups, in microseconds.
@@ -212,6 +226,35 @@ impl Cgroup {
         let bytes = |mib: u32| (u64::from(mib) << 20).to_string();
         write(&self.path.join("memory.max"), &bytes(memory_bound_mib(mib)))?;
         write(&self.path.join("memory.high"), &bytes(mib))
+    }
+
+    /// Raises the memory ceiling and its bound by `mib` for as long as the
+    /// returned guard lives, then puts back what they were: a snapshot written
+    /// to a tmpfs is charged to the VMM writing it, beside the guest it holds.
+    /// `None` where neither is set.
+    pub fn raise_memory(&self, mib: u32) -> Option<MemoryRaise<'_>> {
+        let read = |name: &str| std::fs::read_to_string(self.path.join(name)).ok();
+        let (high, max) = (read("memory.high")?, read("memory.max")?);
+        let raised = |value: &str| {
+            value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|bytes| (bytes + (u64::from(mib) << 20)).to_string())
+        };
+        let (Some(new_high), Some(new_max)) = (raised(&high), raised(&max)) else {
+            return None;
+        };
+        write(&self.path.join("memory.max"), &new_max).ok()?;
+        if write(&self.path.join("memory.high"), &new_high).is_err() {
+            let _ = write(&self.path.join("memory.max"), max.trim());
+            return None;
+        }
+        Some(MemoryRaise {
+            cgroup: self,
+            high: high.trim().to_string(),
+            max: max.trim().to_string(),
+        })
     }
 
     /// Keeps the VM's memory out of swap. Firecracker finds the pages a diff

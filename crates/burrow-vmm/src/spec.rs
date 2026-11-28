@@ -129,6 +129,10 @@ pub struct MachineSpec {
     /// nesting on ([`crate::is_nested_virt_supported`]); the guest kernel needs
     /// `CONFIG_KVM_AMD` or `CONFIG_KVM_INTEL`.
     pub is_nested_virt_enabled: bool,
+    /// Seals the memory every snapshot of this VM writes, for its owner. `None`
+    /// writes it in the clear: a warm snapshot's, which is a template's boot
+    /// state and no one's data.
+    pub seal: Option<crate::sealed::Sealer>,
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +230,8 @@ pub struct RestoreMemory {
     /// Where the base of `chain` is still being filled in from. Forces the
     /// page-fault handler on, since the kernel would map the holes as zeroes.
     pub source: Option<MemorySource>,
+    /// The data keys of the owners of the sealed files in `chain`.
+    pub keys: burrow_common::datakey::Keys,
 }
 
 /// Where a guest's TPM emulator comes from and keeps its state.
@@ -271,6 +277,7 @@ impl MachineSpec {
             cgroup_root: Some(PathBuf::from("/sys/fs/cgroup")),
             is_limits_required: false,
             is_nested_virt_enabled: false,
+            seal: None,
         }
     }
 

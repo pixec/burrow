@@ -46,6 +46,15 @@ impl PageMap {
         self.pages
     }
 
+    pub fn from_words(pages: u64, mut words: Vec<u64>) -> Self {
+        words.resize(pages.div_ceil(64) as usize, 0);
+        Self { pages, words }
+    }
+
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+
     pub fn insert(&mut self, page: u64) {
         self.words[(page / 64) as usize] |= 1 << (page % 64);
     }
@@ -536,10 +545,35 @@ pub fn shred(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Renames `new` over `path`, then punches the blocks of the file it
+/// replaced, through a descriptor held across the rename: the replacement is
+/// in place before anything of the old one is gone.
+pub fn replace_shredding(new: &Path, path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let old = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .ok()
+        .filter(|file| file.metadata().is_ok_and(|meta| meta.nlink() == 1));
+    std::fs::rename(new, path)?;
+    if let Some(old) = old
+        && let Ok(meta) = old.metadata()
+        && meta.len() > 0
+        && let Err(err) = punch_file(&old, meta.len())
+    {
+        tracing::debug!(path = %path.display(), %err, "could not punch a replaced memory file");
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn punch(path: &Path, len: u64) -> io::Result<()> {
+    punch_file(&std::fs::OpenOptions::new().write(true).open(path)?, len)
+}
+
+#[cfg(target_os = "linux")]
+fn punch_file(file: &std::fs::File, len: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
-    let file = std::fs::OpenOptions::new().write(true).open(path)?;
     // SAFETY: `file` is open for writing; the range is the whole file.
     let punched = unsafe {
         libc::fallocate(
@@ -560,6 +594,11 @@ fn punch(_path: &Path, _len: u64) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn punch_file(_file: &std::fs::File, _len: u64) -> io::Result<()> {
+    Ok(())
+}
+
 /// Whether `name` in a VM's working directory or a snapshot's holds guest
 /// memory, whole or in part.
 pub fn is_memory_file(name: &str) -> bool {
@@ -569,6 +608,7 @@ pub fn is_memory_file(name: &str) -> bool {
         || name == "memory-ranges"
         || name.ends_with(".merging")
         || name.ends_with(".sealing")
+        || name.ends_with(".resealed")
 }
 
 /// Shreds every memory file in `dir` and the directories under it, before

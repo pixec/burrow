@@ -352,6 +352,9 @@ mod linux {
         // The working directory is held open across the tmpfs that covers it,
         // and bound back in through the descriptor.
         let workdir = std::fs::File::open(root)?;
+        // The tmpfs a sealed snapshot goes through is a mount of its own in
+        // the working directory, held open the same way.
+        let scratch = crate::scratch::open_mounted(root)?;
         mount(
             Some("tmpfs"),
             root,
@@ -380,6 +383,19 @@ mod linux {
             None::<&str>,
         )?;
         drop(workdir);
+        if let Some(scratch) = scratch {
+            mount(
+                Some(
+                    Path::new("/proc/self/fd")
+                        .join(scratch.as_raw_fd().to_string())
+                        .as_path(),
+                ),
+                &inside(VMM_WORKDIR).join(crate::scratch::DIR),
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )?;
+        }
 
         std::fs::create_dir(inside("/dev"))?;
         for device in devices {

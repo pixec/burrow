@@ -12,8 +12,31 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use burrow_common::datakey::Keys;
 use burrow_common::datakey::{DataKey, Kind};
 use tonic::Status;
+
+type Client = burrow_proto::node::v1::node_registry_client::NodeRegistryClient<
+    tonic::service::interceptor::InterceptedService<
+        tonic::transport::Channel,
+        crate::serve::OrchestratorAuth,
+    >,
+>;
+
+static INSTALLED: std::sync::OnceLock<std::sync::Arc<DataKeys>> = std::sync::OnceLock::new();
+
+/// Makes `keys` the ones [`installed`] returns, the first time it is called.
+pub fn install(keys: &std::sync::Arc<DataKeys>) {
+    let _ = INSTALLED.set(std::sync::Arc::clone(keys));
+}
+
+/// This node's data keys, for what has no [`crate::sandbox::NodeConfig`] at
+/// hand.
+pub fn installed() -> std::sync::Arc<DataKeys> {
+    #[cfg(test)]
+    install(&DataKeys::for_tests());
+    std::sync::Arc::clone(INSTALLED.get().expect("data keys are installed at startup"))
+}
 
 /// How long a key nothing holds is kept after its last use.
 const IDLE: Duration = Duration::from_secs(300);
@@ -23,6 +46,9 @@ enum Source {
         endpoint: String,
         token: Option<String>,
         node_id: Mutex<String>,
+        /// Kept across fetches, so a create does not wait on a fresh
+        /// connection.
+        client: tokio::sync::Mutex<Option<Client>>,
     },
     #[cfg(test)]
     Local(burrow_common::datakey::ClusterKey),
@@ -46,6 +72,7 @@ impl DataKeys {
                 endpoint: endpoint.to_string(),
                 token,
                 node_id: Mutex::new(node_id.to_string()),
+                client: tokio::sync::Mutex::new(None),
             },
             cache: Mutex::default(),
         }
@@ -59,6 +86,50 @@ impl DataKeys {
             ),
             cache: Mutex::default(),
         })
+    }
+
+    /// Readies `spec` to run sandbox `id`: what its snapshots seal their
+    /// memory for, with its key held until the sandbox stops running, and
+    /// the keys of whoever sealed the memory it restores from.
+    pub async fn prepare(
+        &self,
+        id: &str,
+        spec: &mut burrow_vmm::MachineSpec,
+    ) -> Result<(), Status> {
+        if spec.layout().memory.is_none() {
+            return Ok(());
+        }
+        let key = self.hold(Kind::Sandbox, id).await?;
+        spec.seal = Some(burrow_vmm::sealed::Sealer {
+            owner: burrow_common::datakey::owner(Kind::Sandbox, id),
+            key,
+        });
+        self.open_chain(spec).await
+    }
+
+    /// Gives `spec` the keys of the owners of the sealed memory files it
+    /// restores from.
+    pub async fn open_chain(&self, spec: &mut burrow_vmm::MachineSpec) -> Result<(), Status> {
+        let names: Vec<String> = match spec.restore.memory.chain.is_empty() {
+            true => spec.layout().memory.map(String::from).into_iter().collect(),
+            false => spec.restore.memory.chain.clone(),
+        };
+        let paths: Vec<std::path::PathBuf> =
+            names.iter().map(|name| spec.workdir.join(name)).collect();
+        spec.restore.memory.keys = self.for_files(&paths).await?;
+        Ok(())
+    }
+
+    /// The keys of the owners of whichever of `paths` are sealed.
+    pub async fn for_files(&self, paths: &[std::path::PathBuf]) -> Result<Keys, Status> {
+        let owners: Vec<String> = paths
+            .iter()
+            .filter_map(|path| burrow_vmm::sealed::owner(path).ok().flatten())
+            .collect();
+        match owners.is_empty() {
+            true => Ok(Keys::new()),
+            false => self.for_owners(owners).await,
+        }
     }
 
     /// The id the orchestrator assigned this node, once it has registered.
@@ -79,6 +150,25 @@ impl DataKeys {
             .expect("one key per ref"))
     }
 
+    /// `kind` `id`'s key, kept until [`Self::forget`]: a running sandbox's.
+    pub async fn hold(&self, kind: Kind, id: &str) -> Result<DataKey, Status> {
+        let key = self.get(kind, id).await?;
+        self.cache.lock().unwrap().insert(
+            (kind, id.to_string()),
+            Cached {
+                key: key.clone(),
+                used: Instant::now(),
+                is_held: true,
+            },
+        );
+        Ok(key)
+    }
+
+    /// Drops `kind` `id`'s key from memory.
+    pub fn forget(&self, kind: Kind, id: &str) {
+        self.cache.lock().unwrap().remove(&(kind, id.to_string()));
+    }
+
     pub async fn get_many(&self, refs: &[(Kind, String)]) -> Result<Vec<DataKey>, Status> {
         let now = Instant::now();
         let missing: Vec<(Kind, String)> = {
@@ -89,27 +179,57 @@ impl DataKeys {
                 .cloned()
                 .collect()
         };
+        let mut fetched: HashMap<(Kind, String), DataKey> = HashMap::new();
         if !missing.is_empty() {
-            let fetched = self.fetch(&missing).await?;
+            let keys = self.fetch(&missing).await?;
             let mut cache = self.cache.lock().unwrap();
-            for (r, key) in missing.into_iter().zip(fetched) {
-                cache.entry(r).or_insert(Cached {
-                    key,
-                    used: now,
-                    is_held: false,
-                });
+            for (r, key) in missing.into_iter().zip(keys) {
+                // A sandbox's is kept only while it is held, as it runs.
+                if r.0 != Kind::Sandbox {
+                    cache.entry(r.clone()).or_insert(Cached {
+                        key: key.clone(),
+                        used: now,
+                        is_held: false,
+                    });
+                }
+                fetched.insert(r, key);
             }
         }
         let mut cache = self.cache.lock().unwrap();
         refs.iter()
-            .map(|r| {
-                let cached = cache
-                    .get_mut(r)
-                    .ok_or_else(|| Status::unavailable("a data key went before it was used"))?;
-                cached.used = now;
-                Ok(cached.key.clone())
+            .map(|r| match cache.get_mut(r) {
+                Some(cached) => {
+                    cached.used = now;
+                    Ok(cached.key.clone())
+                }
+                None => fetched
+                    .get(r)
+                    .cloned()
+                    .ok_or_else(|| Status::internal("a data key was neither kept nor fetched")),
             })
             .collect()
+    }
+
+    /// The keys of the owners named, as memory files record them.
+    pub async fn for_owners(
+        &self,
+        owners: impl IntoIterator<Item = String>,
+    ) -> Result<Keys, Status> {
+        let mut named = Vec::new();
+        let mut refs = Vec::new();
+        for owner in owners {
+            if named.contains(&owner) {
+                continue;
+            }
+            let (kind, id) = owner
+                .split_once('/')
+                .and_then(|(kind, id)| Some((Kind::parse(kind)?, id.to_string())))
+                .ok_or_else(|| Status::data_loss(format!("{owner:?} names no data key")))?;
+            named.push(owner);
+            refs.push((kind, id));
+        }
+        let keys = self.get_many(&refs).await?;
+        Ok(named.into_iter().zip(keys).collect())
     }
 
     async fn fetch(&self, refs: &[(Kind, String)]) -> Result<Vec<DataKey>, Status> {
@@ -123,15 +243,27 @@ impl DataKeys {
                 endpoint,
                 token,
                 node_id,
+                client: kept,
             } => {
                 use burrow_proto::node::v1 as nodepb;
-                let mut client = crate::serve::connect_orchestrator(endpoint, token.clone())
-                    .await
-                    .map_err(|err| {
-                        Status::unavailable(format!(
-                            "cannot reach the orchestrator for data keys: {err}"
-                        ))
-                    })?;
+                let mut client = {
+                    let mut kept = kept.lock().await;
+                    match kept.as_ref() {
+                        Some(client) => client.clone(),
+                        None => {
+                            let client =
+                                crate::serve::connect_orchestrator(endpoint, token.clone())
+                                    .await
+                                    .map_err(|err| {
+                                        Status::unavailable(format!(
+                                            "cannot reach the orchestrator for data keys: {err}"
+                                        ))
+                                    })?;
+                            *kept = Some(client.clone());
+                            client
+                        }
+                    }
+                };
                 let node_id = node_id.lock().unwrap().clone();
                 let response = client
                     .data_keys(nodepb::DataKeysRequest {
@@ -146,6 +278,9 @@ impl DataKeys {
                     })
                     .await
                     .map_err(|err| {
+                        if let Ok(mut kept) = kept.try_lock() {
+                            *kept = None;
+                        }
                         Status::unavailable(format!(
                             "the orchestrator handed out no data keys: {}",
                             err.message()
@@ -177,5 +312,34 @@ impl DataKeys {
                     .collect()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_held_key_stays_until_forgotten() {
+        let keys = DataKeys::for_tests();
+        let held = keys.hold(Kind::Sandbox, "sbx_1").await.unwrap();
+        assert_eq!(keys.get(Kind::Sandbox, "sbx_1").await.unwrap(), held);
+        assert!(keys.cache.lock().unwrap()[&(Kind::Sandbox, "sbx_1".into())].is_held);
+        keys.forget(Kind::Sandbox, "sbx_1");
+        assert!(keys.cache.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn owners_resolve_to_their_keys() {
+        let keys = DataKeys::for_tests();
+        let resolved = keys
+            .for_owners(["sandbox/sbx_1".to_string(), "snapshot/snp_1".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved["sandbox/sbx_1"],
+            keys.get(Kind::Sandbox, "sbx_1").await.unwrap()
+        );
+        assert!(keys.for_owners(["bogus".to_string()]).await.is_err());
     }
 }

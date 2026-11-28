@@ -431,6 +431,7 @@ impl NodeConfig {
     /// Removes a VM's working directory, and under the jail the directory
     /// the chroot sits in.
     pub(crate) async fn remove_workdir(&self, workdir: &Path) -> std::io::Result<()> {
+        burrow_vmm::scratch::unmount(workdir);
         remove_shredded(self.tree_of(workdir)).await
     }
 
@@ -2356,6 +2357,7 @@ impl RunningSandbox {
     /// tap device, and disks, so resuming restores it exactly.
     #[tracing::instrument(skip_all, fields(sandbox = %self.id(), diff))]
     async fn suspend(&self) -> Result<(), Status> {
+        let began = std::time::Instant::now();
         // A warm create or an adopt returns before its handshake lands. A
         // snapshot taken under it captures a guest half reconfigured, and the
         // task driving it outlives the VM, retrying the vsock path until its
@@ -2433,7 +2435,7 @@ impl RunningSandbox {
             } else {
                 // A full snapshot supersedes everything before it.
                 *current = self.layout().memory.map(String::from).into_iter().collect();
-                Self::remove_stale_diffs(&self.workdir).await;
+                Self::remove_stale_diffs(&self.workdir, false).await;
             }
             current.len() > MAX_MEMORY_CHAIN
         };
@@ -2448,6 +2450,7 @@ impl RunningSandbox {
         if let Err(err) = vm.kill().await {
             tracing::error!(sandbox = self.id(), %err, "vmm did not stop after snapshotting");
         }
+        self.seal_plain_layers().await;
 
         // Flattened here rather than by taking a full snapshot: the VM is gone,
         // so this is sequential file work instead of faulting the whole guest
@@ -2455,6 +2458,13 @@ impl RunningSandbox {
         if flattened {
             self.compact_memory_chain().await;
         }
+        crate::keys::installed().forget(burrow_common::datakey::Kind::Sandbox, self.id());
+        tracing::info!(
+            sandbox = self.id(),
+            took_ms = began.elapsed().as_millis() as u64,
+            diff,
+            "suspend timing"
+        );
 
         Ok(())
     }
@@ -2494,6 +2504,51 @@ impl RunningSandbox {
         }
     }
 
+    /// Seals the layers of the memory chain still in the clear that are this
+    /// sandbox's alone, a base that arrived from the object store, so that a
+    /// suspended sandbox's memory is sealed whole. A warm snapshot's, linked
+    /// from its template, is template state and stays as it is, as does a
+    /// base still arriving, sealed on a later suspend.
+    async fn seal_plain_layers(&self) {
+        use std::os::unix::fs::MetadataExt as _;
+        let chain = self.memory_chain.lock().await.clone();
+        let kind = burrow_common::datakey::Kind::Sandbox;
+        for (index, name) in chain.iter().enumerate() {
+            let path = self.workdir.join(name);
+            let is_own = std::fs::metadata(&path).is_ok_and(|meta| meta.nlink() == 1);
+            if !is_own
+                || crate::chunks::marker_path(&path).exists()
+                || burrow_vmm::sealed::is_sealed(&path).unwrap_or(true)
+            {
+                continue;
+            }
+            let key = match crate::keys::installed().hold(kind, self.id()).await {
+                Ok(key) => key,
+                Err(err) => {
+                    tracing::warn!(
+                        sandbox = self.id(),
+                        err = err.message(),
+                        "could not seal the memory chain"
+                    );
+                    return;
+                }
+            };
+            let sealer = burrow_vmm::sealed::Sealer {
+                owner: burrow_common::datakey::owner(kind, self.id()),
+                key,
+            };
+            let sealed = tokio::task::spawn_blocking(move || {
+                burrow_vmm::sealed::seal_in_place(&path, index, &sealer)
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|sealed| sealed);
+            if let Err(err) = sealed {
+                tracing::warn!(sandbox = self.id(), layer = name, %err, "could not seal a memory layer");
+            }
+        }
+    }
+
     /// Merges the memory chain back down to a single base file.
     async fn compact_memory_chain(&self) {
         self.durable.settle_memory().await;
@@ -2507,11 +2562,35 @@ impl RunningSandbox {
         };
         let target = self.workdir.join(memory);
         let started = std::time::Instant::now();
+        // Into one sealed file, through this process alone.
+        let keys = crate::keys::installed();
+        let sealing = async {
+            let key = keys
+                .hold(burrow_common::datakey::Kind::Sandbox, self.id())
+                .await?;
+            let opened = keys.for_files(&paths).await?;
+            Ok::<_, Status>((key, opened))
+        };
+        let (key, opened) = match sealing.await {
+            Ok(sealing) => sealing,
+            Err(err) => {
+                tracing::warn!(
+                    sandbox = self.id(),
+                    err = err.message(),
+                    "could not flatten the memory chain"
+                );
+                return;
+            }
+        };
+        let sealer = burrow_vmm::sealed::Sealer {
+            owner: burrow_common::datakey::owner(burrow_common::datakey::Kind::Sandbox, self.id()),
+            key,
+        };
 
         let merged = tokio::task::spawn_blocking({
             let paths = paths.clone();
             let target = target.clone();
-            move || burrow_vmm::merge_chain(&paths, &target)
+            move || burrow_vmm::sealed::merge(&paths, &opened, &target, &sealer)
         })
         .await;
 
@@ -2528,7 +2607,7 @@ impl RunningSandbox {
             Ok(Ok(())) => {
                 *chain = vec![memory.to_string()];
                 drop(chain);
-                Self::remove_stale_diffs(&self.workdir).await;
+                Self::remove_stale_diffs(&self.workdir, self.is_suspended()).await;
                 if let Err(err) = crate::fsync::dir(&self.workdir).await {
                     tracing::warn!(sandbox = self.id(), %err, "could not sync the working directory after flattening");
                 }
@@ -2551,16 +2630,28 @@ impl RunningSandbox {
     }
 
     /// Deletes diff files a full snapshot has made irrelevant.
-    async fn remove_stale_diffs(workdir: &Path) {
+    /// `is_shredded` only where no VM may still be serving them.
+    /// Shredded only where `is_shredded`, which is where no VM can still be
+    /// serving them: a running guest's page-fault handler reads the inodes
+    /// it opened.
+    async fn remove_stale_diffs(workdir: &Path, is_shredded: bool) {
         let Ok(mut entries) = tokio::fs::read_dir(workdir).await else {
             return;
         };
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name();
-            if Layout::diff_index(&name.to_string_lossy()).is_some() {
-                let path = entry.path();
-                let _ =
-                    tokio::task::spawn_blocking(move || burrow_vmm::memfile::shred(&path)).await;
+            if Layout::diff_index(&name.to_string_lossy()).is_none() {
+                continue;
+            }
+            let path = entry.path();
+            match is_shredded {
+                true => {
+                    let _ = tokio::task::spawn_blocking(move || burrow_vmm::memfile::shred(&path))
+                        .await;
+                }
+                false => {
+                    let _ = tokio::fs::remove_file(&path).await;
+                }
             }
         }
     }
@@ -2591,6 +2682,10 @@ impl RunningSandbox {
         }
         spec.restore.memory.source = self.durable.arriving().map(|h| burrow_vmm::MemorySource(h));
         record_working_set(&mut spec, is_stored);
+        crate::keys::installed()
+            .prepare(self.id(), &mut spec)
+            .await?;
+        phases.mark("keys");
         let limits = spec.limits.clone();
         phases.mark("spec");
         let mut vm = Vm::restore(spec, true)
@@ -2719,6 +2814,7 @@ impl RunningSandbox {
     /// a snapshot a later resume would restore around.
     async fn discard_memory(&self) {
         self.memory_chain.lock().await.clear();
+        crate::keys::installed().forget(burrow_common::datakey::Kind::Sandbox, self.id());
         let layout = self.layout();
         for file in layout.files() {
             let path = self.workdir.join(file);
@@ -2729,7 +2825,7 @@ impl RunningSandbox {
         {
             hydrator.detach(&self.workdir.join(memory));
         }
-        Self::remove_stale_diffs(&self.workdir).await;
+        Self::remove_stale_diffs(&self.workdir, true).await;
         self.suspended_at
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.set_state(common::SandboxState::Stopped);
@@ -2768,7 +2864,11 @@ impl RunningSandbox {
             self.cut_mac_disk().await;
             crate::macnode::seed(&spec.workdir, &request.inspection_ca_pem).await;
         }
-        let mut vm = Vm::boot(spec.clone())
+        let mut sealed = spec.clone();
+        crate::keys::installed()
+            .prepare(self.id(), &mut sealed)
+            .await?;
+        let mut vm = Vm::boot(sealed)
             .await
             .map_err(|err| Status::internal(format!("boot failed: {err}")))?;
         let connected =
@@ -2958,7 +3058,7 @@ impl RunningSandbox {
                 current.push(next.clone());
             } else {
                 *current = self.layout().memory.map(String::from).into_iter().collect();
-                Self::remove_stale_diffs(&self.workdir).await;
+                Self::remove_stale_diffs(&self.workdir, false).await;
             }
         }
 
@@ -3026,6 +3126,9 @@ impl RunningSandbox {
         let mut spec = self.spec.lock().unwrap().clone();
         spec.restore.memory.chain = self.memory_chain.lock().await.clone();
         let limits = spec.limits.clone();
+        crate::keys::installed()
+            .prepare(self.id(), &mut spec)
+            .await?;
         let restored = Vm::restore(spec, true).await;
         let paused_for = paused.elapsed();
         self.forget_agent().await;
@@ -3863,6 +3966,7 @@ impl SandboxManager {
         store: Arc<burrow_store::Store>,
         vault: burrow_common::vault::Vault,
     ) -> Self {
+        crate::keys::install(&config.data_keys);
         Self {
             vault: Arc::new(vault),
             inspection_ca: Arc::new(std::sync::Mutex::new(None)),
@@ -4781,6 +4885,9 @@ impl SandboxManager {
             return self.hold(&row, stored, None, false, reason).await;
         };
         let workdir = self.config.sandbox_dir(&row.id, hypervisor);
+        // Its VMM died with the last run, and the tmpfs it sealed memory
+        // through with it.
+        burrow_vmm::scratch::unmount(&workdir);
         self.move_into_jail(&row.id, hypervisor, row.lease_block, &workdir)
             .await;
         let layout = hypervisor.layout();
@@ -4821,7 +4928,7 @@ impl SandboxManager {
             for file in layout.files() {
                 let _ = tokio::fs::remove_file(workdir.join(file)).await;
             }
-            RunningSandbox::remove_stale_diffs(&workdir).await;
+            RunningSandbox::remove_stale_diffs(&workdir, true).await;
             row.state = common::SandboxState::Stopped as i32;
             row.suspended_at = 0;
             stored.id = row.id.clone();
@@ -9389,6 +9496,11 @@ impl SandboxManager {
             // not held up by the work the others do on this one. Dropped, it
             // kills the VMM it made.
             let launch = async {
+                let mut spec = spec;
+                crate::keys::installed()
+                    .prepare(&id, &mut spec)
+                    .await
+                    .map_err(|err| std::io::Error::other(err.message().to_string()))?;
                 tokio::spawn(Vm::launch(spec))
                     .await
                     .map_err(|err| burrow_vmm::Error::from(std::io::Error::other(err)))?
@@ -9513,6 +9625,9 @@ impl SandboxManager {
                 return Err(guard.fail(err).await);
             }
             let boot_spec = spec.clone();
+            if let Err(err) = crate::keys::installed().prepare(&id, &mut spec).await {
+                return Err(guard.fail(err).await);
+            }
             record_working_set(&mut spec, self.config.object_store.is_some());
             phases.mark("spec");
             match is_warm {
@@ -10916,6 +11031,9 @@ impl SandboxManager {
         spec.restore.memory.source = arriving.clone().map(|h| burrow_vmm::MemorySource(h));
         record_working_set(&mut spec, self.config.object_store.is_some());
         phases.mark("spec");
+        if let Err(err) = crate::keys::installed().prepare(&id, &mut spec).await {
+            return Err(guard.fail(err).await);
+        }
 
         let started = std::time::Instant::now();
         match Vm::restore(spec, true).await {
@@ -11044,6 +11162,12 @@ impl SandboxManager {
             self.config.agent_timeout(guest_os),
             None,
         );
+        // A VMM that copies memory in at restore is done with the file, and
+        // one fetched from the object store is sealed from now on.
+        if !hypervisor.capabilities().is_lazy_memory_supported {
+            let sealing = Arc::clone(&sandbox);
+            tokio::spawn(async move { sealing.seal_plain_layers().await });
+        }
         Ok((sandbox, disk))
     }
 
@@ -11556,6 +11680,9 @@ impl SandboxManager {
     /// this node holds the sandbox at another by now.
     async fn destroy(&self, id: &str, how: Destroy) -> Result<(), Status> {
         self.require_settled(id)?;
+        self.config
+            .data_keys
+            .forget(burrow_common::datakey::Kind::Sandbox, id);
         let (detail, unlisted) = match how {
             Destroy::Deleted => ("", None),
             Destroy::Unlisted(generation) => (DETAIL_UNLISTED, Some(generation)),

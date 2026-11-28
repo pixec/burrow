@@ -273,7 +273,9 @@ impl Drop for Backing {
 /// Without that a diff would appear to define every page and the layers
 /// beneath it would never be consulted.
 struct Layer {
-    backing: Backing,
+    /// A plain file's mapping; `None` for a sealed one, read through `sealed`.
+    backing: Option<Backing>,
+    sealed: Option<crate::sealed::SealedFile>,
     pages: memfile::Layer,
     /// Set when the file is still arriving: every page is asked for before it
     /// is read.
@@ -285,14 +287,25 @@ impl Layer {
         path: &Path,
         index: usize,
         source: Option<Arc<dyn super::PageSource>>,
+        keys: &burrow_common::datakey::Keys,
     ) -> io::Result<Self> {
+        if crate::sealed::is_sealed(path)? {
+            let sealed = crate::sealed::SealedFile::open(path, keys)?;
+            return Ok(Self {
+                backing: None,
+                pages: sealed.layer.clone(),
+                sealed: Some(sealed),
+                source: None,
+            });
+        }
         let file = std::fs::File::open(path)?;
         let pages = match &source {
             Some(source) => memfile::Layer::full(file.metadata()?.len(), source.extents()),
             None => memfile::open_layer(path, &file, index)?,
         };
         Ok(Self {
-            backing: Backing::map(path)?,
+            backing: Some(Backing::map(path)?),
+            sealed: None,
             pages,
             source,
         })
@@ -673,6 +686,8 @@ pub struct MemoryPlan {
     pub record_to: Option<PathBuf>,
     /// Where the oldest layer is still being filled in from.
     pub base_source: Option<Arc<dyn super::PageSource>>,
+    /// The data keys of the owners of the sealed files in `chain`.
+    pub keys: burrow_common::datakey::Keys,
     /// Answer a fault with its whole block and collapse it into a huge page,
     /// rather than with the one page asked for.
     pub is_huge_page_fill_enabled: bool,
@@ -839,6 +854,7 @@ impl UffdBackend {
                     path,
                     index,
                     (index == 0).then(|| plan.base_source.clone()).flatten(),
+                    &plan.keys,
                 )
             })
             .collect::<io::Result<_>>()?;
@@ -1163,6 +1179,35 @@ fn copy_page(
     )
 }
 
+/// The buffer a sealed layer's pages are opened into, one per handler
+/// thread and kept between faults: a fresh one would fault in a block's worth
+/// of pages of this process on every fill.
+struct Opened(Vec<u8>);
+
+thread_local! {
+    static OPENED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Opened {
+    fn take() -> Self {
+        Self(OPENED.with(|cell| std::mem::take(&mut *cell.borrow_mut())))
+    }
+
+    fn get(&mut self, len: usize) -> &mut [u8] {
+        if self.0.len() < len {
+            self.0.resize(len, 0);
+        }
+        &mut self.0[..len]
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        OPENED.with(|cell| *cell.borrow_mut() = buf);
+    }
+}
+
 /// Populates `len` bytes of `region` from `start`, from the layer at index
 /// `layer`, or with zeroes when no layer defines them: copied from `zeroes`
 /// when given, else mapped from the zero page.
@@ -1188,9 +1233,27 @@ fn fill(
     // Before the pages can be present, so no snapshot finds one present and
     // unrecorded.
     mark(served, offset, len);
+    // A sealed layer's pages are opened into a buffer first, and copied from
+    // there.
+    let mut opened = Opened::take();
     // Zeroes are copied from one block of them, a block at a time.
     let (src, stride) = match layer {
-        Some(layer) => (layer.backing.addr as u64 + offset, len),
+        Some(Layer {
+            sealed: Some(sealed),
+            ..
+        }) => {
+            let buf = opened.get(len as usize);
+            if let Err(err) = sealed.read_at(buf, offset) {
+                served.lock().unwrap().remove_bytes(offset, offset + len);
+                return Err(err);
+            }
+            (buf.as_ptr() as u64, len)
+        }
+        Some(Layer {
+            backing: Some(backing),
+            ..
+        }) => (backing.addr as u64 + offset, len),
+        Some(_) => return Err(io::Error::other("a memory layer with nothing to read")),
         None => match zeroes {
             Some(zeroes) => (zeroes.addr as u64, zeroes.len as u64),
             // A page this did fill and no longer recorded is zeroes in every
@@ -1499,7 +1562,8 @@ mod tests {
         ) -> Layer {
             let mem = self.dir.join("snapshot.mem");
             Layer {
-                backing: Backing::map(&mem).unwrap(),
+                backing: Some(Backing::map(&mem).unwrap()),
+                sealed: None,
                 pages: memfile::Layer::full(PAGES * memfile::PAGE, defined),
                 source,
             }

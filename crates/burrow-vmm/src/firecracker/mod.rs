@@ -164,6 +164,13 @@ async fn spawn(
         cgroup.forbid_swap()?;
     }
     phases.mark("cgroup");
+    if spec.seal.is_some() {
+        crate::scratch::mount(
+            &spec.workdir,
+            config.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
+            u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64,
+        )?;
+    }
     process::spawn(
         &config.bin,
         &spec.vm_id,
@@ -326,6 +333,9 @@ impl MicroVm {
         // the memory file it was taken against, so removing that base, as
         // detaching everything would, leaves a chain pointing at nothing.
         detach_snapshot_targets(&self.spec.workdir, mem_file).await?;
+        if let Some(sealer) = &self.spec.seal {
+            return self.snapshot_sealed(kind, mem_file, sealer).await;
+        }
         self.api
             .create_snapshot(&CreateSnapshot {
                 snapshot_type: kind,
@@ -347,6 +357,103 @@ impl MicroVm {
             crate::memfile::append_map(&path, &map)?;
         }
         Ok(())
+    }
+
+    /// [`Self::snapshot_to`] with the memory sealed: Firecracker writes it to
+    /// the VM's tmpfs, under a memory ceiling raised by the guest's size for
+    /// the while, and it is sealed from there into the working directory.
+    async fn snapshot_sealed(
+        &self,
+        kind: SnapshotType,
+        mem_file: &str,
+        sealer: &crate::sealed::Sealer,
+    ) -> Result<()> {
+        let relative = format!("{}/{mem_file}", crate::scratch::DIR);
+        let plain = self.spec.workdir.join(&relative);
+        crate::snapfile::replace_target(&plain).await?;
+        let guest_mib = self.spec.memory.mib + self.spec.memory.hotplug_mib;
+        let raised = self
+            .process
+            .cgroup()
+            .and_then(|cgroup| cgroup.raise_memory(guest_mib));
+        let written = async {
+            self.api
+                .create_snapshot(&CreateSnapshot {
+                    snapshot_type: kind,
+                    snapshot_path: SNAPSHOT_FILE.into(),
+                    mem_file_path: relative.clone(),
+                })
+                .await?;
+            crate::snapfile::restrict(&self.spec.workdir.join(SNAPSHOT_FILE)).await?;
+            let map = match kind {
+                SnapshotType::Diff => self.served_or_extents(&plain)?,
+                SnapshotType::Full => crate::sealed::full_map(&plain)?,
+            };
+            let (from, to, sealer) = (
+                plain.clone(),
+                self.spec.workdir.join(mem_file),
+                sealer.clone(),
+            );
+            // A layer gone from under a diff, flattened since the restore,
+            // leaves its zero pages all kept.
+            let below = match kind {
+                SnapshotType::Full => None,
+                SnapshotType::Diff => Some(self.restored_layers().ok()),
+            };
+            tokio::task::spawn_blocking(move || {
+                let zeroes = match &below {
+                    None => crate::sealed::Zeroes::All,
+                    Some(Some(layers)) => crate::sealed::Zeroes::Over(layers),
+                    Some(None) => crate::sealed::Zeroes::Kept,
+                };
+                crate::sealed::seal(&from, &map, &to, &sealer, &zeroes)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            Ok::<_, Error>(())
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&plain).await;
+        drop(raised);
+        written
+    }
+
+    /// What each layer this VM was restored from defines, which a diff of it
+    /// is layered over.
+    fn restored_layers(&self) -> Result<Vec<crate::memfile::Layer>> {
+        let names: Vec<String> = match self.spec.restore.memory.chain.is_empty() {
+            true => vec![SNAPSHOT_MEM_FILE.to_string()],
+            false => self.spec.restore.memory.chain.clone(),
+        };
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                crate::sealed::LayerFile::open(
+                    &self.spec.workdir.join(name),
+                    index,
+                    &self.spec.restore.memory.keys,
+                )
+                .map(|layer| layer.layer().clone())
+                .map_err(Error::from)
+            })
+            .collect()
+    }
+
+    /// The pages a diff just written to the tmpfs holds: every page the
+    /// page-fault handler served, or else its extents, which a tmpfs reports
+    /// page by page.
+    fn served_or_extents(&self, path: &Path) -> Result<crate::memfile::PageMap> {
+        #[cfg(target_os = "linux")]
+        if let Some(memory) = &self.memory {
+            return Ok(memory.served_pages());
+        }
+        let file = std::fs::File::open(path)?;
+        let mut map = crate::memfile::PageMap::new(file.metadata()?.len() / crate::memfile::PAGE);
+        for (start, end) in crate::memfile::Extents::extents(&crate::memfile::Seek, &file)? {
+            map.insert_bytes(start, end);
+        }
+        Ok(map)
     }
 
     /// Which pages the diff just written to `path` holds. Through the
@@ -521,6 +628,7 @@ impl MicroVm {
                     .source
                     .as_ref()
                     .map(|s| s.0.clone()),
+                keys: self.spec.restore.memory.keys.clone(),
                 is_huge_page_fill_enabled: self.config.is_huge_page_fill_enabled,
             },
         )?;
@@ -528,9 +636,10 @@ impl MicroVm {
         Ok(Some(UffdBackend::backend_path().to_string()))
     }
 
-    /// Whether the base memory file is not the jailed VMM's own: a warm
-    /// snapshot's, which every sandbox restored from it shares and which only
-    /// burrowd may open, so the page-fault handler serves it.
+    /// Whether the base memory file is one the VMM cannot map itself, so the
+    /// page-fault handler serves it: sealed, or not the jailed VMM's own, as a
+    /// warm snapshot's is, which every sandbox restored from it shares and
+    /// which only burrowd may open.
     #[cfg(target_os = "linux")]
     fn is_base_unreadable(&self) -> bool {
         use std::os::unix::fs::MetadataExt as _;
@@ -538,10 +647,11 @@ impl MicroVm {
             Some(name) => self.spec.workdir.join(name),
             None => self.spec.workdir.join(SNAPSHOT_MEM_FILE),
         };
-        self.config
-            .jail
-            .as_ref()
-            .is_some_and(|jail| std::fs::metadata(base).is_ok_and(|meta| meta.uid() != jail.uid))
+        let is_foreign =
+            self.config.jail.as_ref().is_some_and(|jail| {
+                std::fs::metadata(&base).is_ok_and(|meta| meta.uid() != jail.uid)
+            });
+        is_foreign || crate::sealed::is_sealed(&base).unwrap_or(false)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -597,6 +707,7 @@ impl Machine for MicroVm {
         if let Some(memory) = self.memory.take() {
             let _ = tokio::task::spawn_blocking(move || drop(memory)).await;
         }
+        crate::scratch::unmount(&self.spec.workdir);
         // Only removable once it holds no processes, so this must follow the
         // reap rather than accompany it.
         self.process.release_cgroup();
@@ -621,7 +732,9 @@ impl Machine for MicroVm {
 
     /// Whether a diff taken now can record exactly which pages it holds.
     fn can_map_diff(&self) -> bool {
-        self.is_lazy_memory_active() || crate::memfile::are_holes_exact()
+        self.spec.seal.is_some()
+            || self.is_lazy_memory_active()
+            || crate::memfile::are_holes_exact()
     }
 
     /// Attaches a drive to a running VM.

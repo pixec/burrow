@@ -206,6 +206,8 @@ pub struct Reuse<'a> {
 struct OpenLayer {
     file: std::fs::File,
     layer: burrow_vmm::memfile::Layer,
+    /// A sealed layer, read through its key rather than from `file`.
+    sealed: Option<Box<burrow_vmm::sealed::SealedFile>>,
 }
 
 impl OpenLayer {
@@ -222,14 +224,27 @@ impl OpenLayer {
 fn open_layers(
     paths: &[PathBuf],
     extents: &dyn burrow_vmm::memfile::Extents,
+    keys: &burrow_common::datakey::Keys,
 ) -> std::io::Result<Vec<OpenLayer>> {
     paths
         .iter()
         .enumerate()
         .map(|(index, path)| {
             let file = std::fs::File::open(path)?;
+            if burrow_vmm::sealed::is_sealed(path)? {
+                let sealed = burrow_vmm::sealed::SealedFile::open(path, keys)?;
+                return Ok(OpenLayer {
+                    file,
+                    layer: sealed.layer.clone(),
+                    sealed: Some(Box::new(sealed)),
+                });
+            }
             let layer = burrow_vmm::memfile::open_layer_with(path, &file, index, extents)?;
-            Ok(OpenLayer { file, layer })
+            Ok(OpenLayer {
+                file,
+                layer,
+                sealed: None,
+            })
         })
         .collect()
 }
@@ -240,9 +255,11 @@ fn read_merged(layers: &[OpenLayer], start: u64, end: u64) -> std::io::Result<Ve
     let mut buf = vec![0u8; (end - start) as usize];
     for layer in layers {
         for (s, e) in layer.layer.overlapping(start, end) {
-            layer
-                .file
-                .read_exact_at(&mut buf[(s - start) as usize..(e - start) as usize], s)?;
+            let into = &mut buf[(s - start) as usize..(e - start) as usize];
+            match &layer.sealed {
+                Some(sealed) => sealed.read_at(into, s)?,
+                None => layer.file.read_exact_at(into, s)?,
+            }
         }
     }
     Ok(buf)
@@ -317,7 +334,8 @@ pub async fn put_image(
     let io = |err: std::io::Error| Status::internal(format!("reading an image to upload: {err}"));
     let opened: Vec<OpenLayer> = {
         let paths: Vec<PathBuf> = layers.iter().map(|name| dir.join(name)).collect();
-        tokio::task::spawn_blocking(move || open_layers(&paths, &burrow_vmm::memfile::Seek))
+        let keys = crate::keys::installed().for_files(&paths).await?;
+        tokio::task::spawn_blocking(move || open_layers(&paths, &burrow_vmm::memfile::Seek, &keys))
             .await
             .map_err(|err| Status::internal(format!("opening layers: {err}")))?
             .map_err(io)?
@@ -433,7 +451,15 @@ pub async fn put_disk_since(
                 None => None,
             };
             let layer = burrow_vmm::memfile::Layer::full(size, burrow_vmm::data_extents(&file)?);
-            Ok::<_, std::io::Error>((OpenLayer { file, layer }, size, unchanged))
+            Ok::<_, std::io::Error>((
+                OpenLayer {
+                    file,
+                    layer,
+                    sealed: None,
+                },
+                size,
+                unchanged,
+            ))
         })
         .await
         .map_err(|err| Status::internal(format!("opening a disk: {err}")))?
@@ -1337,6 +1363,7 @@ mod tests {
         OpenLayer {
             file,
             layer: burrow_vmm::memfile::Layer::full(len, defined),
+            sealed: None,
         }
     }
 
@@ -1396,7 +1423,7 @@ mod tests {
         map.insert(6);
         append_map(&diff, &map).unwrap();
 
-        let layers = open_layers(&[base, diff], &Everything).unwrap();
+        let layers = open_layers(&[base, diff], &Everything, &Default::default()).unwrap();
         assert_eq!(layers.iter().map(|l| l.layer.len).max(), Some(pages * PAGE));
         assert_eq!(layers[1].chunks(CHUNK_SIZE).collect::<Vec<_>>(), vec![0]);
         let mut expected = vec![7u8; CHUNK_SIZE as usize];

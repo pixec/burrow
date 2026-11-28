@@ -461,7 +461,21 @@ impl SnapshotStore {
     ) -> Result<common::Snapshot, Status> {
         let dir = self.staging(id);
         if !staged.is_disk_only {
-            flatten(&dir, &staged.chain, staged.hypervisor.layout()).await?;
+            let kind = burrow_common::datakey::Kind::Snapshot;
+            let sealer = burrow_vmm::sealed::Sealer {
+                owner: burrow_common::datakey::owner(kind, id),
+                key: self.keys.get(kind, id).await?,
+            };
+            let paths: Vec<PathBuf> = staged.chain.iter().map(|name| dir.join(name)).collect();
+            let keys = self.keys.for_files(&paths).await?;
+            flatten(
+                &dir,
+                &staged.chain,
+                staged.hypervisor.layout(),
+                sealer,
+                keys,
+            )
+            .await?;
         }
 
         let size_bytes = directory_size(&dir).await;
@@ -1486,20 +1500,39 @@ async fn is_older_than(path: &Path, age: std::time::Duration) -> bool {
 }
 
 /// Merges the staged memory chain down to the single image a snapshot holds.
-async fn flatten(dir: &Path, chain: &[String], layout: burrow_vmm::Layout) -> Result<(), Status> {
+/// Flattens the staged chain into the snapshot's one memory image, sealed
+/// for the snapshot. A single layer already sealed is kept as it is, under
+/// its sandbox's key, and one linked from a warm snapshot is template state
+/// and kept in the clear.
+async fn flatten(
+    dir: &Path,
+    chain: &[String],
+    layout: burrow_vmm::Layout,
+    sealer: burrow_vmm::sealed::Sealer,
+    keys: burrow_common::datakey::Keys,
+) -> Result<(), Status> {
     if chain.is_empty() {
         return Err(Status::failed_precondition(
             "sandbox has no state to snapshot",
         ));
     }
     let target = dir.join(memory_file(layout)?);
-    if chain.len() > 1 {
+    let only = dir.join(&chain[0]);
+    let is_plain_own = chain.len() == 1
+        && !burrow_vmm::sealed::is_sealed(&only).unwrap_or(true)
+        && std::fs::metadata(&only).is_ok_and(|meta| {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.nlink() == 1
+        });
+    if chain.len() > 1 || is_plain_own {
         let paths: Vec<PathBuf> = chain.iter().map(|name| dir.join(name)).collect();
         let target = target.clone();
-        tokio::task::spawn_blocking(move || burrow_vmm::merge_chain(&paths, &target))
-            .await
-            .map_err(|err| Status::internal(format!("flattening did not run: {err}")))?
-            .map_err(|err| Status::internal(format!("flattening the memory chain: {err}")))?;
+        tokio::task::spawn_blocking(move || {
+            burrow_vmm::sealed::merge(&paths, &keys, &target, &sealer)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("flattening did not run: {err}")))?
+        .map_err(|err| Status::internal(format!("flattening the memory chain: {err}")))?;
     }
     // Whether merged or already single-layered, only the base image is kept.
     for name in chain.iter().skip(1) {
