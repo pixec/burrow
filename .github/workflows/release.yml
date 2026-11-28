@@ -76,14 +76,15 @@ jobs:
           restore-keys: ${{ runner.os }}-${{ matrix.target }}-cargo-
 
       # Both pinned: an unpinned zig is a new C toolchain under the release
-      # binaries on whatever day it ships. Deliberately below zig 0.15, which
-      # needs clang 18+ for bindgen, and userfaultfd-sys pulls bindgen in.
+      # binaries on whatever day it ships. cargo-zigbuild 0.23 drops
+      # `--fix-cortex-a53-843419`, which Rust passes for aarch64 musl and zig
+      # rejects. cargo install is a no-op when the cached binary is already
+      # this version and replaces it otherwise.
       - name: Install cross toolchain
         run: |
           set -eu
           python3 -m pip install ziglang==0.13.0
-          command -v cargo-zigbuild >/dev/null || \
-            cargo install cargo-zigbuild --locked --version 0.19.8
+          cargo install cargo-zigbuild --locked --version 0.23.2
           rustup target add ${{ matrix.target }} ${{ matrix.gnu_target }} ${{ matrix.windows_target }}
 
       # The tag is the version, so the binaries report it too: `burrow

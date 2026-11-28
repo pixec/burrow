@@ -1,0 +1,8 @@
+# Rust leaves libunwind to the linker on gnullvm, which llvm-mingw's clang
+# adds and zig cc does not, so the Windows agent fails to link under
+# cargo-zigbuild without it. zig links it statically.
+[target.x86_64-pc-windows-gnullvm]
+rustflags = ["-C", "link-arg=-lunwind"]
+
+[target.aarch64-pc-windows-gnullvm]
+rustflags = ["-C", "link-arg=-lunwind"]
