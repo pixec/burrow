@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Burrow display</title>
+<style>
+:root { color-scheme: dark; }
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+body { display: flex; align-items: center; justify-content: center; font: 14px system-ui, sans-serif; color: #ddd; }
+canvas { display: block; outline: none; touch-action: none; }
+#status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; text-align: center; pointer-events: none; }
+#stats { position: fixed; top: 8px; left: 8px; padding: 4px 8px; background: #000a; font: 12px ui-monospace, monospace; white-space: pre; display: none; pointer-events: none; }
+#pointer { position: fixed; pointer-events: none; display: none; }
+</style>
+</head>
+<body>
+<canvas id="screen" tabindex="0"></canvas>
+<img id="pointer" alt="">
+<div id="status">Connecting</div>
+<div id="stats"></div>
+<script>
+"use strict";
+// The display stream protocol is described in burrowd's h264 module. A
+// page served elsewhere can pass the stream's WebSocket URL as ?ws=.
+const params = new URLSearchParams(location.search);
+const canvas = document.getElementById("screen");
+const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
+const statusEl = document.getElementById("status");
+const statsEl = document.getElementById("stats");
+const pointerEl = document.getElementById("pointer");
+
+const KEYS = {
+  Escape: 1, Digit1: 2, Digit2: 3, Digit3: 4, Digit4: 5, Digit5: 6, Digit6: 7, Digit7: 8, Digit8: 9,
+  Digit9: 10, Digit0: 11, Minus: 12, Equal: 13, Backspace: 14, Tab: 15, KeyQ: 16, KeyW: 17, KeyE: 18,
+  KeyR: 19, KeyT: 20, KeyY: 21, KeyU: 22, KeyI: 23, KeyO: 24, KeyP: 25, BracketLeft: 26,
+  BracketRight: 27, Enter: 28, ControlLeft: 29, KeyA: 30, KeyS: 31, KeyD: 32, KeyF: 33, KeyG: 34,
+  KeyH: 35, KeyJ: 36, KeyK: 37, KeyL: 38, Semicolon: 39, Quote: 40, Backquote: 41, ShiftLeft: 42,
+  Backslash: 43, KeyZ: 44, KeyX: 45, KeyC: 46, KeyV: 47, KeyB: 48, KeyN: 49, KeyM: 50, Comma: 51,
+  Period: 52, Slash: 53, ShiftRight: 54, NumpadMultiply: 55, AltLeft: 56, Space: 57, CapsLock: 58,
+  F1: 59, F2: 60, F3: 61, F4: 62, F5: 63, F6: 64, F7: 65, F8: 66, F9: 67, F10: 68, NumLock: 69,
+  ScrollLock: 70, Numpad7: 71, Numpad8: 72, Numpad9: 73, NumpadSubtract: 74, Numpad4: 75,
+  Numpad5: 76, Numpad6: 77, NumpadAdd: 78, Numpad1: 79, Numpad2: 80, Numpad3: 81, Numpad0: 82,
+  NumpadDecimal: 83, IntlBackslash: 86, F11: 87, F12: 88, IntlRo: 89, NumpadEnter: 96,
+  ControlRight: 97, NumpadDivide: 98, PrintScreen: 99, AltRight: 100, Home: 102, ArrowUp: 103,
+  PageUp: 104, ArrowLeft: 105, ArrowRight: 106, End: 107, ArrowDown: 108, PageDown: 109,
+  Insert: 110, Delete: 111, NumpadEqual: 117, Pause: 119, IntlYen: 124, MetaLeft: 125,
+  MetaRight: 126, ContextMenu: 127,
+};
+
+let ws = null;
+let decoder = null;
+let codec = "";
+let waitingKey = true;
+let lastKeyRequest = 0;
+let width = 0, height = 0, control = false, isSized = false;
+let buttons = 0;
+const pressed = new Set();
+const stats = { frames: 0, bytes: 0, since: performance.now(), latency: 0 };
+const sentAt = new Map();
+
+function send(type, ...fields) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const size = fields.reduce((n, [bytes]) => n + bytes, 1);
+  const view = new DataView(new ArrayBuffer(size));
+  view.setUint8(0, type);
+  let at = 1;
+  for (const [bytes, value] of fields) {
+    if (bytes === 1) view.setUint8(at, value);
+    else if (bytes === 2) view.setInt16(at, value);
+    else view.setUint32(at, value);
+    at += bytes;
+  }
+  ws.send(view.buffer);
+}
+
+function requestKeyframe() {
+  const now = performance.now();
+  if (now - lastKeyRequest > 500) {
+    lastKeyRequest = now;
+    send(0x85);
+  }
+}
+
+function resetDecoder() {
+  if (decoder && decoder.state !== "closed") decoder.close();
+  decoder = null;
+  codec = "";
+  waitingKey = true;
+  sentAt.clear();
+}
+
+function codecOf(data) {
+  for (let i = 0; i + 6 < data.length; i++) {
+    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 0x1f) === 7) {
+      const hex = (b) => b.toString(16).padStart(2, "0");
+      return "avc1." + hex(data[i + 4]) + hex(data[i + 5]) + hex(data[i + 6]);
+    }
+  }
+  return null;
+}
+
+function makeDecoder(wanted) {
+  const made = new VideoDecoder({
+    output: (frame) => {
+      const seq = frame.timestamp;
+      ctx.drawImage(frame, 0, 0, width, height, 0, 0, width, height);
+      frame.close();
+      send(0x86, [4, seq]);
+      stats.frames++;
+      const at = sentAt.get(seq);
+      if (at !== undefined) {
+        stats.latency = performance.now() - at;
+        sentAt.delete(seq);
+      }
+    },
+    error: (err) => {
+      console.warn("decoder:", err.message);
+      resetDecoder();
+      requestKeyframe();
+    },
+  });
+  made.configure({ codec: wanted, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+  return made;
+}
+
+function onVideo(view, data) {
+  const isKey = (view.getUint8(1) & 1) === 1;
+  const seq = view.getUint32(2);
+  const payload = data.subarray(6);
+  stats.bytes += data.length;
+  if (waitingKey && !isKey) return requestKeyframe();
+  if (isKey) {
+    const wanted = codecOf(payload) || "avc1.42e034";
+    if (!decoder || decoder.state === "closed" || wanted !== codec) {
+      if (decoder && decoder.state !== "closed") decoder.close();
+      codec = wanted;
+      decoder = makeDecoder(wanted);
+    }
+    waitingKey = false;
+  }
+  sentAt.set(seq, performance.now());
+  try {
+    decoder.decode(new EncodedVideoChunk({ type: isKey ? "key" : "delta", timestamp: seq, data: payload }));
+  } catch (err) {
+    console.warn("decode:", err);
+    resetDecoder();
+    requestKeyframe();
+  }
+}
+
+function onMode(view) {
+  width = view.getUint16(1);
+  height = view.getUint16(3);
+  control = (view.getUint8(5) & 1) === 1;
+  resetDecoder();
+  if (!width || !height) {
+    statusEl.textContent = "The display is off";
+    statusEl.style.display = "";
+    return;
+  }
+  statusEl.style.display = "none";
+  canvas.width = width;
+  canvas.height = height;
+  layout();
+  // Another viewer, or the guest, may change the mode later: this page asks
+  // for its own size once per connection and when its window changes.
+  if (control && !isSized) {
+    isSized = true;
+    sendSize();
+  }
+}
+
+function onCursor(view, data) {
+  const w = view.getUint16(1), h = view.getUint16(3);
+  const hx = view.getUint16(5), hy = view.getUint16(7);
+  if (!w || !h) {
+    canvas.style.cursor = "none";
+    pointerEl.removeAttribute("src");
+    return;
+  }
+  const image = document.createElement("canvas");
+  image.width = w;
+  image.height = h;
+  image.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(data.buffer, data.byteOffset + 9, w * h * 4), w, h), 0, 0);
+  const url = image.toDataURL("image/png");
+  canvas.style.cursor = control ? `url(${url}) ${hx} ${hy}, default` : "default";
+  pointerEl.src = url;
+  pointerEl.dataset.hx = hx;
+  pointerEl.dataset.hy = hy;
+}
+
+function onCursorAt(view) {
+  if (control) return;
+  const visible = view.getUint8(5) === 1 && pointerEl.getAttribute("src");
+  pointerEl.style.display = visible ? "block" : "none";
+  const rect = canvas.getBoundingClientRect();
+  const scale = rect.width / (width || 1);
+  pointerEl.style.left = `${rect.left + view.getUint16(1) * scale - (pointerEl.dataset.hx || 0)}px`;
+  pointerEl.style.top = `${rect.top + view.getUint16(3) * scale - (pointerEl.dataset.hy || 0)}px`;
+}
+
+function connect() {
+  const url = params.get("ws") || (() => {
+    const u = new URL("h264", location.href);
+    u.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    u.search = "";
+    return u.href;
+  })();
+  ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    const kbps = Number(params.get("bitrate"));
+    if (kbps > 0) send(0x87, [4, kbps]);
+  };
+  ws.onmessage = (event) => {
+    const data = new Uint8Array(event.data);
+    const view = new DataView(event.data);
+    switch (data[0]) {
+      case 0x01: return onMode(view);
+      case 0x02: return onVideo(view, data);
+      case 0x03: return onCursor(view, data);
+      case 0x04: return onCursorAt(view);
+    }
+  };
+  ws.onclose = (event) => {
+    isSized = false;
+    resetDecoder();
+    width = height = 0;
+    statusEl.style.display = "";
+    if (event.code === 4000) {
+      statusEl.textContent = event.reason || "The node refused the stream";
+      return;
+    }
+    statusEl.textContent = "Reconnecting";
+    setTimeout(connect, 1000);
+  };
+}
+
+function layout() {
+  if (!width) return;
+  const scale = Math.min(innerWidth / width, innerHeight / height);
+  canvas.style.width = `${Math.floor(width * scale)}px`;
+  canvas.style.height = `${Math.floor(height * scale)}px`;
+}
+
+// For a session with control, the display follows the window: one guest
+// pixel per CSS pixel, or ?scale= of them.
+let resizeTimer = 0;
+function sendSize() {
+  if (!control || params.get("resize") === "0") return;
+  const scale = Number(params.get("scale")) || 1;
+  const w = Math.min(3840, Math.max(640, Math.round(innerWidth * scale))) & ~1;
+  const h = Math.min(2160, Math.max(480, Math.round(innerHeight * scale))) & ~1;
+  if (w !== width || h !== height) send(0x84, [2, w], [2, h]);
+}
+addEventListener("resize", () => {
+  layout();
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(sendSize, 250);
+});
+
+function framePoint(event) {
+  const rect = canvas.getBoundingClientRect();
+  const x = Math.round(((event.clientX - rect.left) / rect.width) * width);
+  const y = Math.round(((event.clientY - rect.top) / rect.height) * height);
+  return [Math.min(Math.max(x, 0), width - 1), Math.min(Math.max(y, 0), height - 1)];
+}
+
+function onPointer(event) {
+  if (!control || !width) return;
+  event.preventDefault();
+  // DOM buttons are left 1, right 2, middle 4; the stream's are left,
+  // middle, right.
+  const b = event.buttons;
+  buttons = (b & 1) | ((b & 4) >> 1) | ((b & 2) << 1);
+  const [x, y] = framePoint(event);
+  send(0x82, [2, x], [2, y], [1, buttons]);
+}
+canvas.addEventListener("pointermove", onPointer);
+canvas.addEventListener("pointerdown", (event) => {
+  canvas.focus();
+  canvas.setPointerCapture(event.pointerId);
+  onPointer(event);
+});
+canvas.addEventListener("pointerup", onPointer);
+canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+
+let wheelX = 0, wheelY = 0;
+canvas.addEventListener("wheel", (event) => {
+  if (!control) return;
+  event.preventDefault();
+  const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 400 : 1;
+  wheelX += event.deltaX * unit;
+  wheelY += event.deltaY * unit;
+  const dx = Math.trunc(wheelX / 50), dy = Math.trunc(wheelY / 50);
+  if (dx || dy) {
+    wheelX -= dx * 50;
+    wheelY -= dy * 50;
+    send(0x83, [2, dx], [2, -dy]);
+  }
+}, { passive: false });
+
+function onKey(event, down) {
+  if (!control) return;
+  const code = KEYS[event.code];
+  if (!code) return;
+  event.preventDefault();
+  if (down) pressed.add(code);
+  else if (!pressed.delete(code)) return;
+  send(0x81, [2, code], [1, down ? 1 : 0]);
+}
+addEventListener("keydown", (event) => onKey(event, true));
+addEventListener("keyup", (event) => onKey(event, false));
+addEventListener("blur", () => {
+  for (const code of pressed) send(0x81, [2, code], [1, 0]);
+  pressed.clear();
+});
+
+setInterval(() => {
+  const now = performance.now();
+  const seconds = (now - stats.since) / 1000;
+  window.burrowStats = {
+    fps: stats.frames / seconds,
+    kbps: (stats.bytes * 8) / 1000 / seconds,
+    decodeMs: stats.latency,
+    codec,
+    width,
+    height,
+    control,
+  };
+  if (params.has("stats")) {
+    statsEl.style.display = "block";
+    const s = window.burrowStats;
+    statsEl.textContent = `${width}x${height} ${codec}\n${s.fps.toFixed(1)} fps  ${(s.kbps / 1000).toFixed(2)} Mbps  decode ${s.decodeMs.toFixed(1)} ms`;
+  }
+  stats.frames = 0;
+  stats.bytes = 0;
+  stats.since = now;
+}, 1000);
+
+if (!("VideoDecoder" in window)) {
+  statusEl.textContent = "This browser cannot decode H.264 here: WebCodecs needs a recent browser and a page served from localhost or over HTTPS.";
+} else {
+  connect();
+}
+</script>
+</body>
+</html>

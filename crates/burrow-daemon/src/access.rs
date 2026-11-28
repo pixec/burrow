@@ -209,6 +209,7 @@ pub struct AccessApi {
     pub api: Arc<NodeApi>,
     pub keys: SharedKeys,
     pub sessions: Arc<Sessions>,
+    pub encoders: Arc<crate::h264::Encoders>,
 }
 
 impl AccessApi {
@@ -482,6 +483,10 @@ impl Access for AccessApi {
         };
         let held = self.admit(&claims, &start.sandbox_id, op).await?;
         let socket = self.api.sandboxes.display_socket(&start.sandbox_id).await?;
+        let helper = match start.protocol() {
+            api::DisplayProtocol::H264 => Some(self.encoders.start().await?),
+            api::DisplayProtocol::Unspecified | api::DisplayProtocol::Rfb => None,
+        };
         let viewer = crate::display::watch(&socket)
             .await
             .map_err(|err| Status::unavailable(format!("{}'s display: {err}", start.sandbox_id)))?;
@@ -499,6 +504,12 @@ impl Access for AccessApi {
                 }
             })
         }));
+        if let Some(helper) = helper {
+            return Ok(Response::new(Box::pin(until_ended(
+                relay_h264(inbound, viewer, access, helper),
+                held,
+            ))));
+        }
         let name = self
             .api
             .sandboxes
@@ -515,6 +526,35 @@ impl Access for AccessApi {
             held,
         ))))
     }
+}
+
+/// Serves `viewer` as H.264 over a Display call, a message each way per
+/// stream message.
+fn relay_h264(
+    mut inbound: tonic::Streaming<api::DisplayInput>,
+    viewer: crate::display::Viewer,
+    access: crate::rfb::Access,
+    helper: crate::h264::Helper,
+) -> impl Stream<Item = Result<api::DisplayOutput, Status>> + Send + 'static {
+    let (to_session, from_client) = tokio::sync::mpsc::channel(256);
+    let (to_client, from_session) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Some(Ok(api::DisplayInput {
+            input: Some(api::display_input::Input::Data(data)),
+        })) = inbound.next().await
+        {
+            if to_session.send(data).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        if let Err(err) = crate::h264::serve(viewer, access, helper, from_client, to_client).await {
+            tracing::debug!(%err, "display session ended");
+        }
+    });
+    tokio_stream::wrappers::ReceiverStream::new(from_session)
+        .map(|data| Ok(api::DisplayOutput { data }))
 }
 
 /// Runs an RFB server for `viewer` over a Display call's byte stream.

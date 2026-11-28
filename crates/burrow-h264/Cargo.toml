@@ -1,0 +1,17 @@
+[package]
+name = "burrow-h264"
+description = "Burrow's H.264 encoder helper, which runs Cisco's OpenH264 binary for burrowd, and the protocol between them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "burrow-h264"
+path = "src/main.rs"
+
+# OpenH264 is loaded at run time from Cisco's own binary, never built from
+# source, so Cisco's patent licence for that binary covers the encoding.
+[dependencies]
+burrow-display = { workspace = true }
+libc = { workspace = true }
+openh264-sys2 = { version = "0.9.10", default-features = false, features = ["libloading"] }

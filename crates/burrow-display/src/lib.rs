@@ -16,7 +16,7 @@ pub mod wire;
 #[cfg(unix)]
 pub mod client;
 #[cfg(unix)]
-mod fdpass;
+pub mod fdpass;
 #[cfg(target_os = "linux")]
 pub mod server;
 

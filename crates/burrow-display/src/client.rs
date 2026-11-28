@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
@@ -134,6 +134,7 @@ pub struct Frame {
     ptr: *const u8,
     len: usize,
     mode: Mode,
+    fd: OwnedFd,
 }
 
 // SAFETY: the mapping is read-only and owned by this value alone.
@@ -182,11 +183,17 @@ impl Frame {
             ptr: ptr.cast(),
             len,
             mode,
+            fd,
         })
     }
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// The sealed memfd the frame is mapped from, to share with a helper.
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
     }
 
     /// Appends the pixels of `rect` to `out`, four bytes each in the frame's

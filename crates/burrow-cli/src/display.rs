@@ -1,7 +1,8 @@
-//! `burrow display`: a local port that relays VNC clients to a sandbox's
-//! display through its node's Access service. A client speaking RFB directly
-//! waits for the server to talk first, so a connection that opens with an
-//! HTTP request is a WebSocket client such as noVNC, and is unwrapped.
+//! `burrow display`: a local port that relays clients to a sandbox's display
+//! through its node's Access service. A client speaking RFB directly waits
+//! for the server to talk first, so a connection that opens with an HTTP
+//! request is a browser: `/` is the H.264 page, `/h264` its WebSocket, and a
+//! WebSocket anywhere else is a VNC client such as noVNC.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -46,6 +47,7 @@ pub async fn serve(
         None => first_free().await?,
     };
     let addr = listener.local_addr()?;
+    println!("http://{addr}/ in a browser, as H.264");
     println!("vnc://{addr}");
     println!("ws://{addr} for a WebSocket client such as noVNC");
     eprintln!(
@@ -111,12 +113,58 @@ async fn first_free() -> anyhow::Result<TcpListener> {
     Ok(TcpListener::bind(("127.0.0.1", 0)).await?)
 }
 
+/// What a connection asked for.
+enum Wanted {
+    Rfb { is_websocket: bool },
+    H264,
+}
+
 async fn relay(socket: TcpStream, grant: api::AccessGrant, insecure: bool) -> anyhow::Result<()> {
     socket.set_nodelay(true)?;
     let mut peek = [0u8; 4];
-    let is_websocket = matches!(
+    let is_http = matches!(
         tokio::time::timeout(SNIFF, socket.peek(&mut peek)).await,
         Ok(Ok(4)) if &peek == b"GET "
+    );
+    let (mut reader, mut writer) = socket.into_split();
+    let wanted = match is_http {
+        false => Wanted::Rfb {
+            is_websocket: false,
+        },
+        true => {
+            let request = read_request(&mut reader).await?;
+            if request.header("upgrade").is_none() {
+                return serve_page(&request, &mut writer).await;
+            }
+            let wanted = match request.path() == "/h264" {
+                true => {
+                    let host = request.header("host").unwrap_or_default();
+                    if request
+                        .header("origin")
+                        .is_some_and(|origin| origin != format!("http://{host}"))
+                    {
+                        writer
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                            .await?;
+                        anyhow::bail!("refused an H.264 WebSocket from another origin");
+                    }
+                    Wanted::H264
+                }
+                false => Wanted::Rfb { is_websocket: true },
+            };
+            accept_websocket(&request, &mut writer).await?;
+            wanted
+        }
+    };
+    let protocol = match wanted {
+        Wanted::H264 => api::DisplayProtocol::H264,
+        Wanted::Rfb { .. } => api::DisplayProtocol::Rfb,
+    };
+    let is_websocket = !matches!(
+        wanted,
+        Wanted::Rfb {
+            is_websocket: false
+        }
     );
     let channel = crate::connect(&grant.endpoint, insecure).await?;
     let mut access =
@@ -125,14 +173,22 @@ async fn relay(socket: TcpStream, grant: api::AccessGrant, insecure: bool) -> an
     tx.send(api::DisplayInput {
         input: Some(api::display_input::Input::Start(api::DisplayStart {
             sandbox_id: grant.sandbox_id,
+            protocol: protocol.into(),
         })),
     })
     .await?;
-    let mut output = access.display(ReceiverStream::new(rx)).await?.into_inner();
-    let (mut reader, mut writer) = socket.into_split();
-    if is_websocket {
-        accept_websocket(&mut reader, &mut writer).await?;
-    }
+    let mut output = match access.display(ReceiverStream::new(rx)).await {
+        Ok(output) => output.into_inner(),
+        Err(status) => {
+            if is_websocket {
+                let reason = status.message().as_bytes();
+                let mut close = 4000u16.to_be_bytes().to_vec();
+                close.extend_from_slice(&reason[..reason.len().min(120)]);
+                let _ = writer.write_all(&ws_frame(0x8, &close)).await;
+            }
+            return Err(status.into());
+        }
+    };
     let upstream = async move {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -170,34 +226,68 @@ async fn relay(socket: TcpStream, grant: api::AccessGrant, insecure: bool) -> an
     }
 }
 
-async fn accept_websocket<R, W>(reader: &mut R, writer: &mut W) -> anyhow::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut request = Vec::new();
-    let mut byte = [0u8; 1];
-    while !request.ends_with(b"\r\n\r\n") {
-        if request.len() > MAX_HTTP_REQUEST || reader.read(&mut byte).await? == 0 {
-            anyhow::bail!("not a WebSocket request");
-        }
-        request.push(byte[0]);
+/// The page that plays the H.264 stream.
+const PAGE: &str = include_str!("display.html");
+
+struct HttpRequest(String);
+
+impl HttpRequest {
+    fn path(&self) -> &str {
+        let target = self.0.split(' ').nth(1).unwrap_or("/");
+        target.split('?').next().unwrap_or(target)
     }
-    let request = String::from_utf8_lossy(&request);
-    let header = |name: &str| {
-        request.lines().find_map(|line| {
+
+    fn header(&self, name: &str) -> Option<String> {
+        self.0.lines().skip(1).find_map(|line| {
             let (key, value) = line.split_once(':')?;
             key.trim()
                 .eq_ignore_ascii_case(name)
                 .then(|| value.trim().to_string())
         })
+    }
+}
+
+async fn read_request<R: AsyncRead + Unpin>(reader: &mut R) -> anyhow::Result<HttpRequest> {
+    let mut request = Vec::new();
+    let mut byte = [0u8; 1];
+    while !request.ends_with(b"\r\n\r\n") {
+        if request.len() > MAX_HTTP_REQUEST || reader.read(&mut byte).await? == 0 {
+            anyhow::bail!("not an HTTP request");
+        }
+        request.push(byte[0]);
+    }
+    Ok(HttpRequest(String::from_utf8_lossy(&request).into_owned()))
+}
+
+async fn serve_page<W: AsyncWrite + Unpin>(
+    request: &HttpRequest,
+    writer: &mut W,
+) -> anyhow::Result<()> {
+    let response = match request.path() {
+        "/" | "/index.html" => format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+             Cache-Control: no-store\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n{PAGE}",
+            PAGE.len()
+        ),
+        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
     };
-    let key = header("sec-websocket-key")
+    writer.write_all(response.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn accept_websocket<W: AsyncWrite + Unpin>(
+    request: &HttpRequest,
+    writer: &mut W,
+) -> anyhow::Result<()> {
+    let key = request
+        .header("sec-websocket-key")
         .ok_or_else(|| anyhow::anyhow!("a WebSocket request without Sec-WebSocket-Key"))?;
     let accept = base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(
         format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
     ));
-    let protocol = header("sec-websocket-protocol")
+    let protocol = request
+        .header("sec-websocket-protocol")
         .filter(|offered| offered.split(',').any(|p| p.trim() == "binary"))
         .map(|_| "Sec-WebSocket-Protocol: binary\r\n")
         .unwrap_or_default();
@@ -280,7 +370,9 @@ mod tests {
         input.extend_from_slice(&[0x88, 0x80, 0, 0, 0, 0]);
         let mut reader = &input[..];
         let mut written = Vec::new();
-        accept_websocket(&mut reader, &mut written).await.unwrap();
+        let request = read_request(&mut reader).await.unwrap();
+        assert_eq!(request.path(), "/");
+        accept_websocket(&request, &mut written).await.unwrap();
         let response = String::from_utf8(written).unwrap();
         assert!(response.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
         assert!(response.contains("Sec-WebSocket-Protocol: binary\r\n"));

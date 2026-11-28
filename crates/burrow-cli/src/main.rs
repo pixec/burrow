@@ -525,10 +525,11 @@ enum Command {
     Secret(SecretCommand),
     /// List the VMs a sandbox has run, newest first.
     Sessions { id: String },
-    /// Open a sandbox's display to a VNC client: listens on a local port,
-    /// prints its vnc:// address, and relays each connection to the node
-    /// that holds the sandbox. A browser client such as noVNC can connect to
-    /// the same port over WebSocket.
+    /// Open a sandbox's display: listens on a local port and relays each
+    /// connection to the node that holds the sandbox. The same port serves a
+    /// VNC client at its vnc:// address, a WebSocket VNC client such as
+    /// noVNC, and at its http:// address a page that streams the display to
+    /// the browser as H.264.
     Display {
         id: String,
         /// Watch only: the session's keyboard, pointer and resize requests

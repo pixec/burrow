@@ -3263,12 +3263,18 @@ class AccessServicer:
         raise NotImplementedError('Method not implemented!')
 
     def Display(self, request_iterator, context):
-        """A sandbox's display as an RFB (VNC) session, carried as bytes both ways:
-        the first message names the sandbox, and every later one, either way, is
-        the next part of the RFB byte stream. Any VNC client works at the other
-        end of a byte relay such as `burrow display`. The server offers no RFB
-        authentication, since the token has already admitted the caller. A
-        "display:view" token is sent frames and has its keyboard, pointer and
+        """A sandbox's display. The first message names the sandbox and the
+        protocol; every later one, either way, carries that protocol's data.
+
+        RFB is a VNC session carried as a byte stream, so any VNC client works at
+        the other end of a byte relay such as `burrow display`. The server offers
+        no RFB authentication, since the token has already admitted the caller.
+
+        H264 is a browser stream: each message is one message of the display
+        stream protocol, which maps one to one onto WebSocket binary messages. A
+        node without Cisco's OpenH264 binary refuses it with FAILED_PRECONDITION.
+
+        A "display:view" token is sent frames and has its keyboard, pointer and
         resize requests dropped; "display:control" adds them.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)

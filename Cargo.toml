@@ -5,6 +5,7 @@ members = [
     "crates/burrow-common",
     "crates/burrow-vmm",
     "crates/burrow-display",
+    "crates/burrow-h264",
     "crates/burrow-net",
     "crates/burrow-proxy",
     "crates/burrow-store",
@@ -22,6 +23,7 @@ default-members = [
     "crates/burrow-common",
     "crates/burrow-vmm",
     "crates/burrow-display",
+    "crates/burrow-h264",
     "crates/burrow-net",
     "crates/burrow-proxy",
     "crates/burrow-store",
@@ -41,6 +43,7 @@ burrow-proto = { path = "crates/burrow-proto" }
 burrow-common = { path = "crates/burrow-common" }
 burrow-vmm = { path = "crates/burrow-vmm" }
 burrow-display = { path = "crates/burrow-display" }
+burrow-h264 = { path = "crates/burrow-h264" }
 burrow-net = { path = "crates/burrow-net" }
 burrow-proxy = { path = "crates/burrow-proxy" }
 burrow-store = { path = "crates/burrow-store" }

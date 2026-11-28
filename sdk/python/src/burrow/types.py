@@ -497,11 +497,13 @@ class Share:
 class DisplayAccess:
     """A token for a sandbox's display on the node that holds it.
 
-    The node's Access service serves the display as an RFB (VNC) session over
-    its `Display` call: send `DisplayInput(start=DisplayStart(sandbox_id=...))`
-    with the token as a Bearer credential, then relay RFB bytes both ways.
-    `burrow display` is such a relay. The token is a bearer credential; treat
-    it as a secret.
+    The node's Access service serves the display over its `Display` call, with
+    the token as a Bearer credential. Send
+    `DisplayInput(start=DisplayStart(sandbox_id=...))` and relay RFB (VNC)
+    bytes both ways, or set `protocol=DISPLAY_PROTOCOL_H264` and relay each
+    message to and from a browser WebSocket as one binary message, for the
+    H.264 page `burrow display` serves. Keep the relay on a server: the token
+    is a bearer credential; treat it as a secret.
     """
 
     # Where the Access service is, e.g. "https://node-a.example.com:7073".

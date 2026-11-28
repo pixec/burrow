@@ -508,6 +508,14 @@ pub struct ServeArgs {
     /// sandbox, so clients have to be able to reach it.
     #[arg(long, default_value = "0.0.0.0:7073", env = "BURROWD_ACCESS_LISTEN")]
     pub access_listen: std::net::SocketAddr,
+    /// The H.264 encoder helper that streams displays to browsers. Defaults
+    /// to `burrow-h264` beside burrowd.
+    #[arg(long)]
+    pub h264_encoder: Option<PathBuf>,
+    /// Cisco's prebuilt OpenH264 binary, which the encoder loads. Without
+    /// it a display is served as RFB only.
+    #[arg(long, default_value = burrow_h264::LIBRARY)]
+    pub openh264: PathBuf,
     /// URL clients reach --access-listen at, scheme included, e.g.
     /// `https://node-a.example.com:7073`. Handed out with every token for
     /// this node. Defaults to --advertise's host on --access-listen's port,
@@ -2452,6 +2460,14 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         sessions: Arc::clone(&api.access_sessions),
         api: Arc::clone(&api),
         keys: Arc::clone(&access_keys),
+        encoders: Arc::new(crate::h264::Encoders::new(
+            args.h264_encoder.clone().unwrap_or_else(|| {
+                std::env::current_exe()
+                    .unwrap_or_default()
+                    .with_file_name("burrow-h264")
+            }),
+            args.openh264.clone(),
+        )),
     };
     let access_server = serve_access(&args, args.access_listen, access)?;
     node_info.access_endpoint = args.access_advertisement();

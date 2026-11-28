@@ -8,11 +8,7 @@ use std::os::unix::net::UnixStream;
 const MAX_FDS: usize = 4;
 
 /// Writes all of `bytes`, with `fd` as `SCM_RIGHTS` on the first segment.
-pub(crate) fn send(
-    sock: &UnixStream,
-    mut bytes: &[u8],
-    mut fd: Option<BorrowedFd<'_>>,
-) -> io::Result<()> {
+pub fn send(sock: &UnixStream, mut bytes: &[u8], mut fd: Option<BorrowedFd<'_>>) -> io::Result<()> {
     while !bytes.is_empty() {
         let mut iov = libc::iovec {
             iov_base: bytes.as_ptr() as *mut libc::c_void,
@@ -67,11 +63,7 @@ const RECV_FLAGS: libc::c_int = 0;
 
 /// Reads what has arrived into `buf`, queueing any descriptors that came
 /// with it. Returns 0 at end of stream.
-pub(crate) fn recv(
-    sock: &UnixStream,
-    buf: &mut [u8],
-    fds: &mut VecDeque<OwnedFd>,
-) -> io::Result<usize> {
+pub fn recv(sock: &UnixStream, buf: &mut [u8], fds: &mut VecDeque<OwnedFd>) -> io::Result<usize> {
     // SAFETY: CMSG_SPACE only computes a size.
     let space = unsafe { libc::CMSG_SPACE((MAX_FDS * size_of::<libc::c_int>()) as u32) } as usize;
     let mut control = vec![0u8; space];
