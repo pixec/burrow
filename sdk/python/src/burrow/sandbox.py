@@ -34,6 +34,7 @@ from .types import (
     CommandInfo,
     DeletedGroup,
     DeletedUser,
+    DisplayAccess,
     GuestGroup,
     GuestUser,
     LimitsOutcome,
@@ -965,6 +966,36 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         """Revokes the share; its address stops working at once."""
         self._assert_live()
         self._transport.unary("UnshareSandbox", api_pb2.SandboxRef(sandbox_id=self.id))
+
+    def display_access(
+        self, *, view_only: bool = False, ttl_secs: int = 0
+    ) -> DisplayAccess:
+        """A token for the sandbox's display, and the endpoint it works at.
+
+        The token carries "display:control" (frames, keyboard, pointer and
+        resolution), or "display:view" alone with `view_only=True`. It lasts
+        `ttl_secs`, five minutes when 0 and at most an hour; a session opened
+        with it runs until it ends or `burrow token revoke` ends it.
+
+        ```python
+        grant = sandbox.display_access(view_only=True)
+        print(grant.endpoint, grant.token)
+        ```
+        """
+        self._assert_live()
+        op = "display:view" if view_only else "display:control"
+        grant = self._transport.unary(
+            "IssueAccess",
+            api_pb2.IssueAccessRequest(sandbox_id=self.id, ops=[op], ttl_secs=ttl_secs),
+        )
+        return DisplayAccess(
+            endpoint=grant.endpoint,
+            token=grant.token,
+            sandbox_id=grant.sandbox_id,
+            node_id=grant.node_id,
+            expires_at=at(grant.expires_at_unix_ms),
+            view_only=view_only,
+        )
 
     def update_lifetime(
         self,

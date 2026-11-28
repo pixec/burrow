@@ -74,6 +74,8 @@ import type {
   CommandInfo,
   CommandState,
   CreateOptions,
+  DisplayAccess,
+  DisplayAccessOptions,
   ExposePortOptions,
   ForkOptions,
   GetCommandOptions,
@@ -1485,6 +1487,38 @@ export class Sandbox {
   /** Revokes the share; its address stops working at once. */
   async unshare(options: CallOptions = {}): Promise<void> {
     await this.call("UnshareSandbox", { sandboxId: this.id }, options);
+  }
+
+  /**
+   * A token for the sandbox's display, and the endpoint it works at. It
+   * carries `display:control` (frames, keyboard, pointer and resolution), or
+   * `display:view` alone with `viewOnly`. A session opened with it runs until
+   * it ends or the sandbox's tokens are revoked.
+   *
+   * ```ts
+   * const grant = await sandbox.displayAccess({ viewOnly: true });
+   * console.log(grant.endpoint, grant.token);
+   * ```
+   */
+  async displayAccess(options: DisplayAccessOptions = {}): Promise<DisplayAccess> {
+    const viewOnly = options.viewOnly ?? false;
+    const grant = await this.call<any>(
+      "IssueAccess",
+      {
+        sandboxId: this.id,
+        ops: [viewOnly ? "display:view" : "display:control"],
+        ttlSecs: options.ttlSecs ?? 0,
+      },
+      options,
+    );
+    return {
+      endpoint: grant.endpoint ?? "",
+      token: grant.token ?? "",
+      sandboxId: grant.sandboxId ?? "",
+      nodeId: grant.nodeId ?? "",
+      expiresAt: dateOf(grant.expiresAtUnixMs),
+      viewOnly,
+    };
   }
 
   /**

@@ -167,8 +167,8 @@ service Burrow {
   rpc QueryUsage(QueryUsageRequest) returns (QueryUsageResponse);
 }
 
-// Exec and files for one sandbox, served by the node that holds it rather
-// than by the orchestrator. Authenticated by a token from IssueAccess, which
+// Exec, files and the display for one sandbox, served by the node that holds
+// it rather than by the orchestrator. Authenticated by a token from IssueAccess, which
 // names the sandbox and the node: a token is refused for any other sandbox,
 // and by any other node, including after the sandbox moves.
 service Access {
@@ -180,12 +180,37 @@ service Access {
   rpc Attach(stream AttachInput) returns (stream ExecOutput);
   rpc Watch(WatchRequest) returns (stream WatchEvent);
   rpc Fs(FsRequest) returns (FsResponse);
+  // A sandbox's display as an RFB (VNC) session, carried as bytes both ways:
+  // the first message names the sandbox, and every later one, either way, is
+  // the next part of the RFB byte stream. Any VNC client works at the other
+  // end of a byte relay such as `burrow display`. The server offers no RFB
+  // authentication, since the token has already admitted the caller. A
+  // "display:view" token is sent frames and has its keyboard, pointer and
+  // resize requests dropped; "display:control" adds them.
+  rpc Display(stream DisplayInput) returns (stream DisplayOutput);
+}
+
+message DisplayInput {
+  oneof input {
+    DisplayStart start = 1;
+    bytes data = 2;
+  }
+}
+
+message DisplayStart {
+  string sandbox_id = 1;
+}
+
+message DisplayOutput {
+  bytes data = 1;
 }
 
 message IssueAccessRequest {
   string sandbox_id = 1;
-  // What the token may do: "exec", "files:read" (download, list, watch) and
-  // "files:write" (upload). Empty grants all three.
+  // What the token may do: "exec", "files:read" (download, list, watch),
+  // "files:write" (upload), "display:view" (the display's frames) and
+  // "display:control" (frames, keyboard, pointer and resolution). Empty
+  // grants the first three; a display op is granted only when named.
   repeated string ops = 2;
   // Guest user every exec under this token runs as. Empty is root, which may
   // also run a command as anyone else. File transfers are not bound by it,

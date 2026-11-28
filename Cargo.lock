@@ -674,10 +674,12 @@ name = "burrow-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "burrow-proto",
  "clap",
  "nix 0.32.0",
  "serde_json",
+ "sha1",
  "tokio",
  "tokio-stream",
  "tonic",

@@ -494,6 +494,29 @@ class Share:
 
 
 @dataclass
+class DisplayAccess:
+    """A token for a sandbox's display on the node that holds it.
+
+    The node's Access service serves the display as an RFB (VNC) session over
+    its `Display` call: send `DisplayInput(start=DisplayStart(sandbox_id=...))`
+    with the token as a Bearer credential, then relay RFB bytes both ways.
+    `burrow display` is such a relay. The token is a bearer credential; treat
+    it as a secret.
+    """
+
+    # Where the Access service is, e.g. "https://node-a.example.com:7073".
+    endpoint: str
+    token: str
+    # The id the Display call names; the node does not resolve names.
+    sandbox_id: str
+    node_id: str
+    expires_at: datetime
+    # True when the token carries display:view alone, so the session's
+    # keyboard, pointer and resize requests are dropped.
+    view_only: bool
+
+
+@dataclass
 class GuestUser:
     username: str
     uid: int

@@ -1084,6 +1084,33 @@ export interface Share {
   transparentIp: boolean;
 }
 
+/**
+ * A token for a sandbox's display on the node that holds it.
+ *
+ * The node's Access service serves the display as an RFB (VNC) session over
+ * its `Display` call: send `{ start: { sandboxId } }` with the token as a
+ * Bearer credential, then relay RFB bytes both ways. `burrow display` is such
+ * a relay. The token is a bearer credential; treat it as a secret.
+ */
+export interface DisplayAccess {
+  /** Where the Access service is, e.g. `https://node-a.example.com:7073`. */
+  endpoint: string;
+  token: string;
+  /** The id the Display call names; the node does not resolve names. */
+  sandboxId: string;
+  nodeId: string;
+  expiresAt: Date;
+  /** The token carries `display:view` alone: keyboard, pointer and resize are dropped. */
+  viewOnly: boolean;
+}
+
+export interface DisplayAccessOptions extends CallOptions {
+  /** Frames only. Omitted, the token carries `display:control`. */
+  viewOnly?: boolean;
+  /** Seconds the token lasts, at most 3600. Omitted or 0 is five minutes. */
+  ttlSecs?: number;
+}
+
 export interface ShareOptions extends CallOptions {
   /** Guest TCP ports reachable through the share. Omitted shares every port. */
   ports?: number[];

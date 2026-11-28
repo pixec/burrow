@@ -189,6 +189,29 @@ impl Frame {
         self.mode
     }
 
+    /// Appends the pixels of `rect` to `out`, four bytes each in the frame's
+    /// format, row by row. A rect that does not fit the frame appends nothing.
+    pub fn copy_rect(&self, rect: crate::Rect, out: &mut Vec<u8>) {
+        if !rect.fits(self.mode.width, self.mode.height) {
+            return;
+        }
+        let row = rect.width as usize * 4;
+        out.reserve(row * rect.height as usize);
+        for y in rect.y..rect.y + rect.height {
+            let start = self.mode.offset as usize
+                + y as usize * self.mode.stride as usize
+                + rect.x as usize * 4;
+            let at = out.len();
+            // SAFETY: `map` checked that every visible row lies inside the
+            // mapping, and the rect lies inside the visible frame; the spare
+            // capacity was reserved above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.ptr.add(start), out.as_mut_ptr().add(at), row);
+                out.set_len(at + row);
+            }
+        }
+    }
+
     /// The visible frame as packed 8-bit RGB, row by row.
     pub fn to_rgb(&self) -> Vec<u8> {
         let Mode {

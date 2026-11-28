@@ -1,11 +1,12 @@
-//! The Access service: exec and files for sandboxes on this node, called by
-//! clients directly with a token from the orchestrator's IssueAccess.
+//! The Access service: exec, files and the display for sandboxes on this
+//! node, called by clients directly with a token from the orchestrator's
+//! IssueAccess.
 //!
 //! The traffic skips the orchestrator, but nothing else does. Each call is
 //! checked against the token here, and then runs through the same handler
 //! the orchestrator's relay reaches, so the sandbox's exec and file policies
 //! hold either way. The node token never enters into it: an Access token
-//! reaches these five calls and nothing else the node serves.
+//! reaches these calls and nothing else the node serves.
 //!
 //! Revocation works like a lock: RevokeAccess stamps the sandbox, to the
 //! millisecond, every token issued at or before the stamp is refused from then
@@ -21,7 +22,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use burrow_common::access::{Claims, OP_EXEC, OP_FILES_READ, OP_FILES_WRITE, Verifier};
+use burrow_common::access::{
+    Claims, OP_DISPLAY_CONTROL, OP_DISPLAY_VIEW, OP_EXEC, OP_FILES_READ, OP_FILES_WRITE, Verifier,
+};
 use burrow_proto::api::v1 as api;
 use burrow_proto::api::v1::access_server::{Access, AccessServer};
 use burrow_proto::node::v1::node_service_server::NodeService;
@@ -454,6 +457,88 @@ impl Access for AccessApi {
         let stream = self.api.watch_as(req, claims.user).await?;
         Ok(Response::new(Box::pin(until_ended(stream, held))))
     }
+
+    type DisplayStream = BoxStream<api::DisplayOutput>;
+
+    async fn display(
+        &self,
+        req: Request<tonic::Streaming<api::DisplayInput>>,
+    ) -> Result<Response<Self::DisplayStream>, Status> {
+        let claims = self.claims(&req)?;
+        let mut inbound = req.into_inner();
+        let first = inbound
+            .next()
+            .await
+            .transpose()?
+            .ok_or_else(|| Status::invalid_argument("Display stream closed before Start"))?;
+        let Some(api::display_input::Input::Start(start)) = first.input else {
+            return Err(Status::invalid_argument(
+                "first Display message must be Start",
+            ));
+        };
+        let (op, access) = match claims.allows(OP_DISPLAY_CONTROL) {
+            true => (OP_DISPLAY_CONTROL, crate::rfb::Access::Control),
+            false => (OP_DISPLAY_VIEW, crate::rfb::Access::View),
+        };
+        let held = self.admit(&claims, &start.sandbox_id, op).await?;
+        let socket = self.api.sandboxes.display_socket(&start.sandbox_id).await?;
+        let viewer = crate::display::watch(&socket)
+            .await
+            .map_err(|err| Status::unavailable(format!("{}'s display: {err}", start.sandbox_id)))?;
+        let name = self
+            .api
+            .sandboxes
+            .get(&start.sandbox_id)
+            .await?
+            .record()
+            .name;
+        let name = match name.is_empty() {
+            true => start.sandbox_id.clone(),
+            false => name,
+        };
+        Ok(Response::new(Box::pin(until_ended(
+            relay_rfb(inbound, viewer, access, name),
+            held,
+        ))))
+    }
+}
+
+/// Runs an RFB server for `viewer` over a Display call's byte stream.
+fn relay_rfb(
+    mut inbound: tonic::Streaming<api::DisplayInput>,
+    viewer: crate::display::Viewer,
+    access: crate::rfb::Access,
+    name: String,
+) -> impl Stream<Item = Result<api::DisplayOutput, Status>> + Send + 'static {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (server, client) = tokio::io::duplex(256 * 1024);
+    let (mut from_server, mut to_server) = tokio::io::split(client);
+    tokio::spawn(async move {
+        if let Err(err) = crate::rfb::serve(server, viewer, access, &name).await {
+            tracing::debug!(%err, "display session ended");
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(Ok(api::DisplayInput {
+            input: Some(api::display_input::Input::Data(data)),
+        })) = inbound.next().await
+        {
+            if to_server.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+        let _ = to_server.shutdown().await;
+    });
+    async_stream::stream! {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match from_server.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => yield Ok(api::DisplayOutput { data: buf[..n].to_vec() }),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -486,6 +571,13 @@ mod tests {
             _: Request<api::WatchRequest>,
         ) -> Result<Response<Self::WatchStream>, Status> {
             Err(Status::unimplemented("watch"))
+        }
+        type DisplayStream = BoxStream<api::DisplayOutput>;
+        async fn display(
+            &self,
+            _: Request<tonic::Streaming<api::DisplayInput>>,
+        ) -> Result<Response<Self::DisplayStream>, Status> {
+            Err(Status::unimplemented("display"))
         }
         async fn fs(
             &self,
@@ -573,6 +665,10 @@ mod tests {
         assert!(permit(&held, "sbx_a", OP_FILES_READ).is_ok());
         assert!(permit(&held, "sbx_a", OP_FILES_WRITE).is_err());
         assert!(permit(&held, "sbx_a", OP_EXEC).is_err());
+        assert!(permit(&held, "sbx_a", OP_DISPLAY_VIEW).is_err());
+        let view = claims(&[OP_DISPLAY_VIEW]);
+        assert!(permit(&view, "sbx_a", OP_DISPLAY_VIEW).is_ok());
+        assert!(permit(&view, "sbx_a", OP_DISPLAY_CONTROL).is_err());
     }
 
     #[tokio::test]

@@ -1,9 +1,9 @@
 //! Tokens for a node's Access service.
 //!
-//! The orchestrator signs them and nodes check them, so exec and file traffic
-//! can go straight to the node that holds a sandbox. A token is a JWT signed
-//! with Ed25519, and nothing else is accepted: the algorithm is fixed here
-//! rather than read from the token, which is what keeps `alg: none` and
+//! The orchestrator signs them and nodes check them, so exec, file and display
+//! traffic can go straight to the node that holds a sandbox. A token is a JWT
+//! signed with Ed25519, and nothing else is accepted: the algorithm is fixed
+//! here rather than read from the token, which is what keeps `alg: none` and
 //! key-confusion tokens out. Nodes hold only public keys, so a node that is
 //! taken over can mint nothing for any other.
 //!
@@ -25,7 +25,19 @@ pub const OP_EXEC: &str = "exec";
 pub const OP_FILES_READ: &str = "files:read";
 /// Upload.
 pub const OP_FILES_WRITE: &str = "files:write";
-pub const ALL_OPS: [&str; 3] = [OP_EXEC, OP_FILES_READ, OP_FILES_WRITE];
+/// The display's frames.
+pub const OP_DISPLAY_VIEW: &str = "display:view";
+/// The display's frames, and its keyboard, pointer and resolution.
+pub const OP_DISPLAY_CONTROL: &str = "display:control";
+/// What a token is granted when its request names nothing.
+pub const DEFAULT_OPS: [&str; 3] = [OP_EXEC, OP_FILES_READ, OP_FILES_WRITE];
+pub const ALL_OPS: [&str; 5] = [
+    OP_EXEC,
+    OP_FILES_READ,
+    OP_FILES_WRITE,
+    OP_DISPLAY_VIEW,
+    OP_DISPLAY_CONTROL,
+];
 
 pub const ISSUER: &str = "burrow";
 pub const DEFAULT_TTL_SECS: u32 = 300;

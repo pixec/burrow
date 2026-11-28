@@ -3188,8 +3188,8 @@ class Burrow:
 
 
 class AccessStub:
-    """Exec and files for one sandbox, served by the node that holds it rather
-    than by the orchestrator. Authenticated by a token from IssueAccess, which
+    """Exec, files and the display for one sandbox, served by the node that holds
+    it rather than by the orchestrator. Authenticated by a token from IssueAccess, which
     names the sandbox and the node: a token is refused for any other sandbox,
     and by any other node, including after the sandbox moves.
     """
@@ -3220,11 +3220,16 @@ class AccessStub:
                 request_serializer=api__pb2.FsRequest.SerializeToString,
                 response_deserializer=api__pb2.FsResponse.FromString,
                 _registered_method=True)
+        self.Display = channel.stream_stream(
+                '/burrow.api.v1.Access/Display',
+                request_serializer=api__pb2.DisplayInput.SerializeToString,
+                response_deserializer=api__pb2.DisplayOutput.FromString,
+                _registered_method=True)
 
 
 class AccessServicer:
-    """Exec and files for one sandbox, served by the node that holds it rather
-    than by the orchestrator. Authenticated by a token from IssueAccess, which
+    """Exec, files and the display for one sandbox, served by the node that holds
+    it rather than by the orchestrator. Authenticated by a token from IssueAccess, which
     names the sandbox and the node: a token is refused for any other sandbox,
     and by any other node, including after the sandbox moves.
     """
@@ -3257,6 +3262,19 @@ class AccessServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Display(self, request_iterator, context):
+        """A sandbox's display as an RFB (VNC) session, carried as bytes both ways:
+        the first message names the sandbox, and every later one, either way, is
+        the next part of the RFB byte stream. Any VNC client works at the other
+        end of a byte relay such as `burrow display`. The server offers no RFB
+        authentication, since the token has already admitted the caller. A
+        "display:view" token is sent frames and has its keyboard, pointer and
+        resize requests dropped; "display:control" adds them.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_AccessServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -3280,6 +3298,11 @@ def add_AccessServicer_to_server(servicer, server):
                     request_deserializer=api__pb2.FsRequest.FromString,
                     response_serializer=api__pb2.FsResponse.SerializeToString,
             ),
+            'Display': grpc.stream_stream_rpc_method_handler(
+                    servicer.Display,
+                    request_deserializer=api__pb2.DisplayInput.FromString,
+                    response_serializer=api__pb2.DisplayOutput.SerializeToString,
+            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'burrow.api.v1.Access', rpc_method_handlers)
@@ -3289,8 +3312,8 @@ def add_AccessServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class Access:
-    """Exec and files for one sandbox, served by the node that holds it rather
-    than by the orchestrator. Authenticated by a token from IssueAccess, which
+    """Exec, files and the display for one sandbox, served by the node that holds
+    it rather than by the orchestrator. Authenticated by a token from IssueAccess, which
     names the sandbox and the node: a token is refused for any other sandbox,
     and by any other node, including after the sandbox moves.
     """
@@ -3393,6 +3416,33 @@ class Access:
             '/burrow.api.v1.Access/Fs',
             api__pb2.FsRequest.SerializeToString,
             api__pb2.FsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Display(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_stream(
+            request_iterator,
+            target,
+            '/burrow.api.v1.Access/Display',
+            api__pb2.DisplayInput.SerializeToString,
+            api__pb2.DisplayOutput.FromString,
             options,
             channel_credentials,
             insecure,

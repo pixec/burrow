@@ -35,6 +35,7 @@ mod objstore;
 mod oci;
 mod publicip;
 mod resizer;
+mod rfb;
 mod rootdisk;
 mod sandbox;
 mod sandboxproxy;

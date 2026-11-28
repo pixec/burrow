@@ -3,17 +3,21 @@
 //! A VM given a display serves it on [`burrow_vmm::DISPLAY_UDS`] in its
 //! working directory: frames as a memfd and damage notices, input and
 //! resolution changes the other way ([`burrow_display::wire`]).
-//! [`FrameSource`] is what the rest of the node reads a display through.
+//! [`FrameSource`] is what the rest of the node reads a display through, and
+//! [`watch`] shares one connection among every viewer of a display, since the
+//! device serves one client at a time.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use burrow_display::Rect;
 use burrow_display::client::{Client, Frame, Received, Sender};
-use burrow_display::gpu::Mode;
+use burrow_display::gpu::{CursorImage, CursorPosition, Mode};
 use burrow_display::input::InputEvent;
 use burrow_display::wire::{DeviceMessage, HostMessage};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 /// What a display's frames and input go through.
 pub trait FrameSource {
@@ -32,7 +36,8 @@ pub trait FrameSource {
 pub struct SocketSource {
     sender: Sender,
     received: mpsc::UnboundedReceiver<std::io::Result<Received>>,
-    frame: Option<Frame>,
+    frame: Option<Arc<Frame>>,
+    preferred: (u32, u32),
 }
 
 impl SocketSource {
@@ -43,6 +48,7 @@ impl SocketSource {
             .await
             .map_err(std::io::Error::other)??;
         let sender = client.sender()?;
+        let preferred = client.preferred_mode();
         let (tx, received) = mpsc::unbounded_channel();
         std::thread::Builder::new()
             .name("display-reader".into())
@@ -59,6 +65,7 @@ impl SocketSource {
             sender,
             received,
             frame: None,
+            preferred,
         })
     }
 
@@ -86,6 +93,34 @@ impl SocketSource {
             };
         }
     }
+
+    /// The next message from the device, with the frame kept current.
+    async fn recv(&mut self) -> std::io::Result<Event> {
+        loop {
+            let message = self
+                .received
+                .recv()
+                .await
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))??;
+            return Ok(match message {
+                Received::Mode(frame) => {
+                    let frame = Arc::new(frame);
+                    self.frame = Some(Arc::clone(&frame));
+                    Event::Frame(Some(frame))
+                }
+                Received::Other(DeviceMessage::Disabled) => {
+                    self.frame = None;
+                    Event::Frame(None)
+                }
+                Received::Other(DeviceMessage::Damage(rects)) => Event::Damage(rects.into()),
+                Received::Other(DeviceMessage::Cursor(position)) => Event::Cursor(position),
+                Received::Other(DeviceMessage::CursorImage(image)) => {
+                    Event::CursorImage(Arc::new(image))
+                }
+                Received::Other(_) => continue,
+            });
+        }
+    }
 }
 
 impl Drop for SocketSource {
@@ -96,7 +131,7 @@ impl Drop for SocketSource {
 
 impl FrameSource for SocketSource {
     fn mode(&self) -> Option<Mode> {
-        self.frame.as_ref().map(Frame::mode)
+        self.frame.as_ref().map(|frame| frame.mode())
     }
 
     async fn next_damage(&mut self) -> std::io::Result<Vec<Rect>> {
@@ -113,7 +148,7 @@ impl FrameSource for SocketSource {
                 message.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
             match message? {
                 Received::Mode(frame) => {
-                    self.frame = Some(frame);
+                    self.frame = Some(Arc::new(frame));
                     return Ok(Vec::new());
                 }
                 Received::Other(DeviceMessage::Disabled) => {
@@ -127,7 +162,7 @@ impl FrameSource for SocketSource {
     }
 
     fn rgb(&self) -> Option<Vec<u8>> {
-        self.frame.as_ref().map(Frame::to_rgb)
+        self.frame.as_ref().map(|frame| frame.to_rgb())
     }
 
     async fn input(&self, events: Vec<InputEvent>) -> std::io::Result<()> {
@@ -136,6 +171,182 @@ impl FrameSource for SocketSource {
 
     async fn resize(&self, width: u32, height: u32) -> std::io::Result<()> {
         self.sender.send(&HostMessage::Resize { width, height })
+    }
+}
+
+/// What a display's viewers are told, in the order it happened.
+#[derive(Clone)]
+pub enum Event {
+    /// The frame was replaced, or switched off.
+    Frame(Option<Arc<Frame>>),
+    Damage(Arc<[Rect]>),
+    Cursor(CursorPosition),
+    CursorImage(Arc<CursorImage>),
+}
+
+enum Command {
+    Input(Vec<InputEvent>),
+    Resize(u32, u32),
+}
+
+/// One viewer's share of a display.
+pub struct Viewer {
+    pub events: broadcast::Receiver<Event>,
+    /// The frame when the viewer joined; later frames arrive as events.
+    pub frame: Option<Arc<Frame>>,
+    pub cursor: Option<CursorPosition>,
+    pub cursor_image: Option<Arc<CursorImage>>,
+    /// The display's preferred mode when it was first watched.
+    pub preferred: (u32, u32),
+    commands: mpsc::Sender<Command>,
+}
+
+impl Viewer {
+    pub async fn input(&self, events: Vec<InputEvent>) {
+        let _ = self.commands.send(Command::Input(events)).await;
+    }
+
+    pub async fn resize(&self, width: u32, height: u32) {
+        let _ = self.commands.send(Command::Resize(width, height)).await;
+    }
+}
+
+#[derive(Default)]
+struct Current {
+    frame: Option<Arc<Frame>>,
+    cursor: Option<CursorPosition>,
+    cursor_image: Option<Arc<CursorImage>>,
+}
+
+/// A display being watched: what a new viewer starts from, and where it
+/// hears what changes. Both are updated under one lock, so a viewer joins
+/// between two events and misses neither.
+struct Shared {
+    current: Mutex<Current>,
+    events: broadcast::Sender<Event>,
+    preferred: (u32, u32),
+}
+
+struct Hub {
+    shared: Weak<Shared>,
+    commands: mpsc::WeakSender<Command>,
+}
+
+static HUBS: LazyLock<Mutex<HashMap<PathBuf, Hub>>> = LazyLock::new(Mutex::default);
+/// Held while a display is connected to for its first viewer: the device
+/// takes each new connection in place of the last, so two at once would cut
+/// one viewer's connection off.
+static CONNECTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Events a slow viewer may fall behind by before it is sent a whole frame.
+const BACKLOG: usize = 1024;
+
+/// Joins the viewers of the display at `socket`, connecting to it and asking
+/// for its frames if nobody watches it yet. The connection ends when the last
+/// viewer goes, or the VM does.
+pub async fn watch(socket: &Path) -> std::io::Result<Viewer> {
+    let _connecting = CONNECTING.lock().await;
+    if let Some(viewer) = join(socket) {
+        return Ok(viewer);
+    }
+    let source = SocketSource::connect(socket).await?;
+    source.subscribe()?;
+    let (events, _) = broadcast::channel(BACKLOG);
+    let shared = Arc::new(Shared {
+        current: Mutex::default(),
+        events,
+        preferred: source.preferred,
+    });
+    let (commands, received) = mpsc::channel(64);
+    HUBS.lock().unwrap().insert(
+        socket.to_path_buf(),
+        Hub {
+            shared: Arc::downgrade(&shared),
+            commands: commands.downgrade(),
+        },
+    );
+    let viewer = viewer_of(&shared, commands);
+    tokio::spawn(relay(socket.to_path_buf(), source, received, shared));
+    Ok(viewer)
+}
+
+/// Offers the display at `socket` a new resolution, through its viewers'
+/// connection when it has one.
+pub async fn resize(socket: &Path, width: u32, height: u32) -> std::io::Result<()> {
+    if let Some(viewer) = join(socket) {
+        viewer.resize(width, height).await;
+        return Ok(());
+    }
+    SocketSource::connect(socket)
+        .await?
+        .resize(width, height)
+        .await
+}
+
+fn join(socket: &Path) -> Option<Viewer> {
+    let hubs = HUBS.lock().unwrap();
+    let hub = hubs.get(socket)?;
+    let shared = hub.shared.upgrade()?;
+    let commands = hub.commands.upgrade()?;
+    Some(viewer_of(&shared, commands))
+}
+
+fn viewer_of(shared: &Shared, commands: mpsc::Sender<Command>) -> Viewer {
+    let current = shared.current.lock().unwrap();
+    Viewer {
+        events: shared.events.subscribe(),
+        frame: current.frame.clone(),
+        cursor: current.cursor,
+        cursor_image: current.cursor_image.clone(),
+        preferred: shared.preferred,
+        commands,
+    }
+}
+
+async fn relay(
+    socket: PathBuf,
+    mut source: SocketSource,
+    mut commands: mpsc::Receiver<Command>,
+    shared: Arc<Shared>,
+) {
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let sent = match command {
+                    None => break,
+                    Some(Command::Input(events)) => source.input(events).await,
+                    Some(Command::Resize(width, height)) => source.resize(width, height).await,
+                };
+                if let Err(err) = sent {
+                    tracing::debug!(socket = %socket.display(), %err, "display connection ended");
+                    break;
+                }
+            }
+            event = source.recv() => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(err) => {
+                        tracing::debug!(socket = %socket.display(), %err, "display connection ended");
+                        break;
+                    }
+                };
+                let mut current = shared.current.lock().unwrap();
+                match &event {
+                    Event::Frame(frame) => current.frame = frame.clone(),
+                    Event::Cursor(position) => current.cursor = Some(*position),
+                    Event::CursorImage(image) => current.cursor_image = Some(Arc::clone(image)),
+                    Event::Damage(_) => {}
+                }
+                let _ = shared.events.send(event);
+            }
+        }
+    }
+    let mut hubs = HUBS.lock().unwrap();
+    if hubs
+        .get(&socket)
+        .is_some_and(|hub| std::ptr::eq(hub.shared.as_ptr(), Arc::as_ptr(&shared)))
+    {
+        hubs.remove(&socket);
     }
 }
 

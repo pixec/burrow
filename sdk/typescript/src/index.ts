@@ -55,6 +55,8 @@ export type {
   CommandState,
   CreateOptions,
   DiskCapacity,
+  DisplayAccess,
+  DisplayAccessOptions,
   DisplayResolution,
   DrainOptions,
   EventKind,

@@ -6368,27 +6368,27 @@ impl SandboxManager {
         id: &str,
         display: &common::Display,
     ) -> Result<common::Sandbox, Status> {
-        use crate::display::FrameSource as _;
-
         let wanted = crate::oci::Display::from_proto(display)?;
+        let socket = self.display_socket(id).await?;
+        crate::display::resize(&socket, wanted.width, wanted.height)
+            .await
+            .map_err(|err| Status::unavailable(format!("{id}'s display: {err}")))?;
+        let sandbox = self.get(id).await?;
+        sandbox.base_record.lock().unwrap().display = Some(wanted.to_proto());
+        self.persist(&sandbox).await;
+        Ok(sandbox.record())
+    }
+
+    /// Where a sandbox's display is served, for a sandbox whose template
+    /// gives it one.
+    pub async fn display_socket(&self, id: &str) -> Result<std::path::PathBuf, Status> {
         let sandbox = self.get(id).await?;
         if sandbox.base_record.lock().unwrap().display.is_none() {
             return Err(Status::failed_precondition(format!(
                 "{id}'s template has no display"
             )));
         }
-        let socket = sandbox.workdir.join(burrow_vmm::DISPLAY_UDS);
-        let unavailable =
-            |err: std::io::Error| Status::unavailable(format!("{id}'s display: {err}"));
-        crate::display::SocketSource::connect(&socket)
-            .await
-            .map_err(unavailable)?
-            .resize(wanted.width, wanted.height)
-            .await
-            .map_err(unavailable)?;
-        sandbox.base_record.lock().unwrap().display = Some(wanted.to_proto());
-        self.persist(&sandbox).await;
-        Ok(sandbox.record())
+        Ok(sandbox.workdir.join(burrow_vmm::DISPLAY_UDS))
     }
 
     /// Records how a Windows sandbox activates.

@@ -3901,7 +3901,7 @@ impl Burrow for ApiService {
             )));
         }
         let mut ops = if req.ops.is_empty() {
-            access::ALL_OPS.map(String::from).to_vec()
+            access::DEFAULT_OPS.map(String::from).to_vec()
         } else {
             req.ops
         };

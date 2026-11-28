@@ -8,6 +8,7 @@ use burrow_proto::api::v1 as api;
 use burrow_proto::api::v1::burrow_client::BurrowClient;
 use burrow_proto::common::v1 as common;
 
+mod display;
 mod term;
 
 type Client = BurrowClient<
@@ -524,6 +525,21 @@ enum Command {
     Secret(SecretCommand),
     /// List the VMs a sandbox has run, newest first.
     Sessions { id: String },
+    /// Open a sandbox's display to a VNC client: listens on a local port,
+    /// prints its vnc:// address, and relays each connection to the node
+    /// that holds the sandbox. A browser client such as noVNC can connect to
+    /// the same port over WebSocket.
+    Display {
+        id: String,
+        /// Watch only: the session's keyboard, pointer and resize requests
+        /// are dropped.
+        #[arg(long)]
+        view_only: bool,
+        /// The local address to listen on. The first free port from 5900 on
+        /// the loopback address when left out.
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+    },
     /// Tokens for calling a sandbox's node directly, without the orchestrator.
     #[command(subcommand)]
     Token(TokenCommand),
@@ -2097,8 +2113,8 @@ enum TokenCommand {
     /// Issue a token and print it with the endpoint it works at.
     Issue {
         id: String,
-        /// What it may do: exec, files:read or files:write. Repeatable; all
-        /// three when left out.
+        /// What it may do: exec, files:read, files:write, display:view or
+        /// display:control. Repeatable; the first three when left out.
         #[arg(long = "op")]
         ops: Vec<String>,
         /// Guest user every exec under it runs as, and every file transfer.
@@ -2669,6 +2685,25 @@ async fn main() -> anyhow::Result<()> {
             println!("deleted {name}");
         }
         Command::Sessions { id } => list_sessions(&mut client, id).await?,
+        Command::Display {
+            id,
+            view_only,
+            listen,
+        } => {
+            if *RELAYED.get().unwrap_or(&false) {
+                anyhow::bail!(
+                    "a display is reached through the node's Access endpoint, not the orchestrator"
+                );
+            }
+            display::serve(
+                client.clone(),
+                id,
+                view_only,
+                listen,
+                *INSECURE.get().unwrap_or(&false),
+            )
+            .await?
+        }
         Command::Token(TokenCommand::Issue { id, ops, user, ttl }) => {
             let grant = client
                 .issue_access(api::IssueAccessRequest {
