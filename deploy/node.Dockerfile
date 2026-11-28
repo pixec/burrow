@@ -60,10 +60,12 @@ RUN set -eu; \
     sh /build/firecracker/build.sh /build/src.tar.gz /build/burrow-display /build/firecracker-bin; \
     rm -rf /build/src.tar.gz /usr/local/cargo/registry /usr/local/cargo/git
 
-# Cloud Hypervisor's kernel again, from the same release's source, with the
-# virtio-gpu driver built in (deploy/kernel/display.config) for templates
-# with a display. Every other template keeps the release's own build.
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS display-kernel
+# Cloud Hypervisor's kernels, built from the release's source with its
+# ch_defconfig: `ch-linux` as configured there, and `ch-linux-display` with
+# the virtio-gpu driver built in (deploy/kernel/display.config) for templates
+# with a display. The second build reuses the first one's tree, so only what
+# the display options touch is compiled again.
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS ch-kernel
 ARG CH_KERNEL
 ARG CH_KERNEL_SRC_SHA256=4ff4bab32e96518732866e269e121ace46bd6abd789a5ce0d84d2c7f237928ab
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -83,6 +85,8 @@ RUN set -eu; \
         aarch64) image=arch/arm64/boot/Image ;; \
     esac; \
     make ch_defconfig; \
+    make -j"$(nproc)" "$(basename "$image")"; \
+    cp "$image" /build/ch-linux; \
     scripts/kconfig/merge_config.sh -m .config /build/display.config; \
     make olddefconfig; \
     make -j"$(nproc)" "$(basename "$image")"; \
@@ -112,18 +116,15 @@ ARG CH_EDK2_SHA256_AARCH64=13cf4eddc44f3fac4e223b54bcf958de99539297fee8b61cca260
 
 # Guest kernels, one per hypervisor's default. An OCI image carries no kernel,
 # so a template takes one of these when it is built (`burrow pull --kernel`):
-# the Firecracker CI kernel for Firecracker, and Cloud Hypervisor's own build
-# (KVM, virtio-mem, vsock, virtio-blk, ext4 and PVH built in, modules off) for
-# Cloud Hypervisor. burrowd finds them by these names under
-# /usr/local/share/burrow/kernels. Firecracker CI publishes no checksums, so
-# these are of the files as fetched; Cloud Hypervisor's match the release's
-# own asset digests. Bump each with its version.
+# the Firecracker CI kernel for Firecracker, and Cloud Hypervisor's own
+# configuration (KVM, virtio-mem, vsock, virtio-blk, ext4 and PVH built in,
+# modules off), built in the ch-kernel stage, for Cloud Hypervisor. burrowd
+# finds them by these names under /usr/local/share/burrow/kernels.
+# Firecracker CI publishes no checksums, so these are of the files as
+# fetched. Bump them with FC_KERNEL.
 ARG FC_KERNEL=v1.15/vmlinux-6.1.155
 ARG FC_KERNEL_SHA256_X86_64=e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
 ARG FC_KERNEL_SHA256_AARCH64=e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591
-ARG CH_KERNEL
-ARG CH_KERNEL_SHA256_X86_64=edfeb8a8a6c04ff2979e9f1c700feaa29b8f564f952261834ef0b7d2e673a853
-ARG CH_KERNEL_SHA256_AARCH64=8f8f3d5a983809f87a4e1e9a13053a3361fda47ef04e09c771a41c5e037cb6c2
 
 # e2fsprogs builds the ext4 images that OCI imports and volumes are made of
 # without mounting them (mkfs.ext4 -d).
@@ -165,22 +166,17 @@ RUN set -eu; \
         esac; \
     fi; \
     case "$arch" in \
-        x86_64) fc_want="$FC_KERNEL_SHA256_X86_64"; \
-                ch_asset=vmlinux-x86_64; ch_want="$CH_KERNEL_SHA256_X86_64" ;; \
-        aarch64) fc_want="$FC_KERNEL_SHA256_AARCH64"; \
-                 ch_asset=Image-arm64; ch_want="$CH_KERNEL_SHA256_AARCH64" ;; \
+        x86_64) fc_want="$FC_KERNEL_SHA256_X86_64" ;; \
+        aarch64) fc_want="$FC_KERNEL_SHA256_AARCH64" ;; \
         *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
     esac; \
     dir=/usr/local/share/burrow/kernels; \
     mkdir -p "$dir"; \
     curl -fsSL -o "$dir/firecracker-ci" \
         "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${FC_KERNEL%%/*}/${arch}/${FC_KERNEL#*/}"; \
-    echo "${fc_want}  $dir/firecracker-ci" | sha256sum -c -; \
-    curl -fsSL -o "$dir/ch-linux" \
-        "https://github.com/cloud-hypervisor/linux/releases/download/${CH_KERNEL}/${ch_asset}"; \
-    echo "${ch_want}  $dir/ch-linux" | sha256sum -c -
+    echo "${fc_want}  $dir/firecracker-ci" | sha256sum -c -
 
-COPY --from=display-kernel /build/ch-linux-display /usr/local/share/burrow/kernels/ch-linux-display
+COPY --from=ch-kernel /build/ch-linux /build/ch-linux-display /usr/local/share/burrow/kernels/
 
 # Development harness: burrowd, burrow-guest and the rootfs builder are bind-mounted
 # from the host build, so a rebuild is zigbuild + restart with no image work.
