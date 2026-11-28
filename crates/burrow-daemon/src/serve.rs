@@ -896,6 +896,56 @@ fn warn_if_firecracker_lacks_huge_pages(hypervisors: &[burrow_vmm::Hypervisor]) 
     }
 }
 
+/// Warns when the data directory is not on dm-crypt, where it can be told,
+/// and when the node swaps: guest memory, disks and the TPMs' state are kept
+/// there, and swap writes out whatever memory the kernel likes, guests' and
+/// keys included.
+fn warn_unless_encrypted_at_rest(data_dir: &std::path::Path) {
+    use std::os::unix::fs::MetadataExt as _;
+    let sys = std::path::Path::new("/sys");
+    if let Ok(meta) = std::fs::metadata(data_dir)
+        && is_dm_crypt(sys, meta.dev()) == Some(false)
+    {
+        tracing::warn!(
+            data_dir = %data_dir.display(),
+            "the data directory is not on dm-crypt: put it on a LUKS volume so the guest data \
+             kept there is encrypted at rest"
+        );
+    }
+    if let Ok(swaps) = std::fs::read_to_string("/proc/swaps")
+        && swaps.lines().skip(1).any(|line| !line.trim().is_empty())
+    {
+        tracing::warn!(
+            "swap is on: guest memory and the keys sealing it can be written to the swap \
+             device; turn swap off on a node"
+        );
+    }
+}
+
+/// Whether the block device `dev` (Linux's encoding) is dm-crypt or sits on
+/// it, read from `sys`; `None` when `dev` is no block device, as an overlay or
+/// a network filesystem is not.
+fn is_dm_crypt(sys: &std::path::Path, dev: u64) -> Option<bool> {
+    fn crypt(dir: &std::path::Path, depth: u32) -> bool {
+        let uuid = std::fs::read_to_string(dir.join("dm/uuid")).unwrap_or_default();
+        if uuid.starts_with("CRYPT-") {
+            return true;
+        }
+        depth < 8
+            && std::fs::read_dir(dir.join("slaves"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|slave| {
+                    std::fs::canonicalize(slave.path()).is_ok_and(|dir| crypt(&dir, depth + 1))
+                })
+    }
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    let dir = std::fs::canonicalize(sys.join(format!("dev/block/{major}:{minor}"))).ok()?;
+    Some(crypt(&dir, 0))
+}
+
 /// The bracketed choice in a sysfs setting such as `always [madvise] never`.
 fn selected(setting: &str) -> Option<&str> {
     let (_, rest) = setting.split_once('[')?;
@@ -1886,6 +1936,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .collect();
     node_info.hypervisors = hypervisors.iter().map(|h| h.to_string()).collect();
     warn_if_firecracker_lacks_huge_pages(&hypervisors);
+    warn_unless_encrypted_at_rest(&args.data_dir);
     node_info.is_nested_virt_supported = hypervisors
         .iter()
         .any(|h| burrow_vmm::HypervisorExt::capabilities(*h).is_nested_virt_supported)
@@ -2494,6 +2545,32 @@ mod tests {
         std::fs::write(loop0.join("dio"), "1\n").unwrap();
         assert_eq!(loop_direct_io(&sys, 0x700), Some(true));
         assert_eq!(loop_direct_io(&sys, (259 << 8) | 3), None);
+        std::fs::remove_dir_all(&sys).unwrap();
+    }
+
+    /// A filesystem on dm-crypt, or on LVM over it, is encrypted; one on a
+    /// plain disk is not; one on no block device cannot be told.
+    #[test]
+    fn dm_crypt_is_found_under_the_data_directory() {
+        let sys = std::env::temp_dir().join(format!("burrow-crypt-{}", std::process::id()));
+        let crypt = sys.join("devices/virtual/block/dm-0");
+        let lvm = sys.join("devices/virtual/block/dm-1");
+        let disk = sys.join("devices/pci/block/vdb");
+        for dir in [&crypt, &lvm, &disk] {
+            std::fs::create_dir_all(dir.join("dm")).unwrap();
+            std::fs::create_dir_all(dir.join("slaves")).unwrap();
+        }
+        std::fs::write(crypt.join("dm/uuid"), "CRYPT-LUKS2-abc-data\n").unwrap();
+        std::fs::write(lvm.join("dm/uuid"), "LVM-xyz\n").unwrap();
+        std::os::unix::fs::symlink(&crypt, lvm.join("slaves/dm-0")).unwrap();
+        std::fs::create_dir_all(sys.join("dev/block")).unwrap();
+        std::os::unix::fs::symlink(&crypt, sys.join("dev/block/253:0")).unwrap();
+        std::os::unix::fs::symlink(&lvm, sys.join("dev/block/253:1")).unwrap();
+        std::os::unix::fs::symlink(&disk, sys.join("dev/block/252:16")).unwrap();
+        assert_eq!(is_dm_crypt(&sys, 253 << 8), Some(true));
+        assert_eq!(is_dm_crypt(&sys, (253 << 8) | 1), Some(true));
+        assert_eq!(is_dm_crypt(&sys, (252 << 8) | 16), Some(false));
+        assert_eq!(is_dm_crypt(&sys, 0x2c), None);
         std::fs::remove_dir_all(&sys).unwrap();
     }
 

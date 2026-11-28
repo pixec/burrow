@@ -1182,7 +1182,7 @@ impl SnapshotStore {
             return Err(Status::not_found(format!("no snapshot {id} on this node")));
         }
         if is_local {
-            tokio::fs::remove_dir_all(&dir)
+            crate::sandbox::remove_shredded(&dir)
                 .await
                 .map_err(|err| Status::internal(format!("removing snapshot: {err}")))?;
         }

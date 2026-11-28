@@ -566,7 +566,7 @@ pub async fn discard_broken(dir: &Path) -> std::io::Result<bool> {
     if !is_broken(dir, agent()).await {
         return Ok(false);
     }
-    tokio::fs::remove_dir_all(dir).await?;
+    crate::sandbox::remove_shredded(dir).await?;
     Ok(true)
 }
 
@@ -606,7 +606,7 @@ pub async fn discard_restored(dir: &Path, restored: &Restored) -> std::io::Resul
     if (own.dev(), own.ino()) != restored.file {
         return Ok(false);
     }
-    tokio::fs::remove_dir_all(dir).await?;
+    crate::sandbox::remove_shredded(dir).await?;
     Ok(true)
 }
 

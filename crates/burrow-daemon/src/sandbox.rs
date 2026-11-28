@@ -431,7 +431,7 @@ impl NodeConfig {
     /// Removes a VM's working directory, and under the jail the directory
     /// the chroot sits in.
     pub(crate) async fn remove_workdir(&self, workdir: &Path) -> std::io::Result<()> {
-        tokio::fs::remove_dir_all(self.tree_of(workdir)).await
+        remove_shredded(self.tree_of(workdir)).await
     }
 
     /// The directory holding everything of a VM's whose working directory
@@ -2558,7 +2558,9 @@ impl RunningSandbox {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name();
             if Layout::diff_index(&name.to_string_lossy()).is_some() {
-                let _ = tokio::fs::remove_file(entry.path()).await;
+                let path = entry.path();
+                let _ =
+                    tokio::task::spawn_blocking(move || burrow_vmm::memfile::shred(&path)).await;
             }
         }
     }
@@ -2719,7 +2721,8 @@ impl RunningSandbox {
         self.memory_chain.lock().await.clear();
         let layout = self.layout();
         for file in layout.files() {
-            let _ = tokio::fs::remove_file(self.workdir.join(file)).await;
+            let path = self.workdir.join(file);
+            let _ = tokio::task::spawn_blocking(move || burrow_vmm::memfile::shred(&path)).await;
         }
         if let (Some(hydrator), Some(memory)) =
             (self.durable.hydration.lock().unwrap().take(), layout.memory)
@@ -7654,7 +7657,7 @@ impl SandboxManager {
         let _no_builds = crate::warm::hold_builds().await;
         self.warm_shapes.lock().unwrap().remove(template);
         let warm = crate::warm::warm_dir(&self.config.builds_dir(), template);
-        if let Err(err) = tokio::fs::remove_dir_all(&warm).await
+        if let Err(err) = remove_shredded(&warm).await
             && err.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(template, %err, "could not discard the warm snapshots");
@@ -8067,7 +8070,7 @@ impl SandboxManager {
         for index in evictions {
             let (template, warm) = &entries[index];
             let _no_builds = crate::warm::hold_builds().await;
-            if let Err(err) = tokio::fs::remove_dir_all(&warm.dir).await {
+            if let Err(err) = remove_shredded(&warm.dir).await {
                 tracing::warn!(template, %err, "could not evict a warm snapshot");
                 continue;
             }
@@ -13719,6 +13722,14 @@ pub(crate) fn own_tree(
         own(&entry.path(), mode)?;
     }
     Ok(())
+}
+
+/// Removes a directory holding guest memory, shredding the memory first:
+/// see [`burrow_vmm::memfile::shred`].
+pub(crate) async fn remove_shredded(dir: &Path) -> std::io::Result<()> {
+    let tree = dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || burrow_vmm::memfile::shred_memory(&tree)).await;
+    tokio::fs::remove_dir_all(dir).await
 }
 
 /// Refuses nested virtualization from a template whose kernel could not

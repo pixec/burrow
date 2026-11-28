@@ -512,11 +512,117 @@ fn judge(extents: &[(u64, u64)]) -> (bool, bool) {
     (is_page_granular, is_zero_page_kept)
 }
 
+/// Removes a memory file, first giving its blocks back to the filesystem, so
+/// guest memory does not linger in blocks a later file reuses. A filesystem
+/// mounted with `discard`, or trimmed, passes them on to the device. A file
+/// that is still linked elsewhere (a warm snapshot's memory in a sandbox
+/// restored from it, a fork's layers) is only unlinked: its blocks are still
+/// another file's.
+pub fn shred(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.len() > 0 => {
+            if let Err(err) = punch(path, meta.len()) {
+                tracing::debug!(path = %path.display(), %err, "could not punch a memory file");
+            }
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn punch(path: &Path, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    // SAFETY: `file` is open for writing; the range is the whole file.
+    let punched = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            0,
+            len as libc::off_t,
+        )
+    };
+    if punched != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn punch(_path: &Path, _len: u64) -> io::Result<()> {
+    Ok(())
+}
+
+/// Whether `name` in a VM's working directory or a snapshot's holds guest
+/// memory, whole or in part.
+pub fn is_memory_file(name: &str) -> bool {
+    name == crate::firecracker::SNAPSHOT_MEM_FILE
+        || name == crate::cloud_hypervisor::MEMORY_FILE
+        || crate::Layout::diff_index(name).is_some()
+        || name == "memory-ranges"
+        || name.ends_with(".merging")
+        || name.ends_with(".sealing")
+}
+
+/// Shreds every memory file in `dir` and the directories under it, before
+/// the tree goes.
+pub fn shred_memory(dir: &Path) {
+    shred_under(dir, 0);
+}
+
+fn shred_under(dir: &Path, depth: u32) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if depth < 4 && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            shred_under(&entry.path(), depth + 1);
+            continue;
+        }
+        if is_memory_file(&entry.file_name().to_string_lossy())
+            && let Err(err) = shred(&entry.path())
+        {
+            tracing::warn!(path = %entry.path().display(), %err, "could not shred a memory file");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const RECORD: u64 = 128 * 1024;
+
+    /// A memory file goes with its blocks punched; one still linked from
+    /// elsewhere keeps its contents for the other link.
+    #[test]
+    fn a_shredded_memory_file_leaves_a_shared_one_intact() {
+        let dir = std::env::temp_dir().join(format!("burrow-shred-{}", std::process::id()));
+        let sub = dir.join("shape");
+        std::fs::create_dir_all(&sub).unwrap();
+        let own = sub.join(crate::Layout::diff(1));
+        std::fs::write(&own, vec![7u8; 8192]).unwrap();
+        let shared = dir.join(crate::firecracker::SNAPSHOT_MEM_FILE);
+        std::fs::write(&shared, vec![9u8; 8192]).unwrap();
+        let link = dir.join("elsewhere");
+        std::fs::hard_link(&shared, &link).unwrap();
+        std::fs::write(dir.join("root.ext4"), b"disk").unwrap();
+
+        shred_memory(&dir);
+        assert!(!own.exists());
+        assert!(!shared.exists());
+        assert_eq!(std::fs::read(&link).unwrap(), vec![9u8; 8192]);
+        assert!(dir.join("root.ext4").exists());
+        assert!(shred(&dir.join("absent")).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// ZFS with `recordsize=128K` and compression: data reported per record,
     /// and a record holding only zeroes stored as a hole.
