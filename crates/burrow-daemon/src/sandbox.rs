@@ -4995,7 +4995,7 @@ impl SandboxManager {
             ..Default::default()
         };
         let environment =
-            crate::oci::sandbox_environment(&self.config.data_dir, &workdir, &record.template)
+            crate::oci::sandbox_environment(&self.config.data_dir, &workdir, &build_key(&record))
                 .await;
         let spec = crate::spec::sandbox(
             &self.config,
