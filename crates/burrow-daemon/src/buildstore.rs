@@ -369,13 +369,13 @@ pub async fn remote_refs(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
     use crate::chunks::CHUNK_SIZE;
 
-    fn scratch(name: &str) -> PathBuf {
+    pub(crate) fn scratch(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("burrow-buildstore-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -385,7 +385,7 @@ mod tests {
 
     /// A disk of chunks of `fill` bytes, a hole in the second and a short
     /// last chunk.
-    fn disk(fill: &[u8]) -> Vec<u8> {
+    pub(crate) fn disk(fill: &[u8]) -> Vec<u8> {
         let chunk = CHUNK_SIZE as usize;
         let mut bytes = vec![0u8; chunk * (fill.len() + 1) + 4096];
         for (n, &byte) in fill.iter().enumerate() {
@@ -397,7 +397,7 @@ mod tests {
         bytes
     }
 
-    async fn build(data_dir: &Path, rootfs: &[u8], guest_os: &str) -> String {
+    pub(crate) async fn build(data_dir: &Path, rootfs: &[u8], guest_os: &str) -> String {
         let staging = crate::template::staging_dir(data_dir, "test")
             .await
             .unwrap();

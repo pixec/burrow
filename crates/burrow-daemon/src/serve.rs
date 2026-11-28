@@ -1068,6 +1068,7 @@ async fn registration_loop(
         burrow_net::pinning::PinnedKeys::load(&args.data_dir.join("mesh-pins"), &args.mesh_pins)
             .await;
     let mut report_seq = ReportSeq::open(&args.data_dir).await;
+    let mut migrated = false;
     loop {
         let mut client = match connect_orchestrator(&args.orchestrator, token.clone()).await {
             Ok(c) => c,
@@ -1146,6 +1147,21 @@ async fn registration_loop(
         // carries, so the first goes at once: waiting out the interval
         // refused every create for 5 s after the node started.
         sandboxes.announce_now();
+        if !std::mem::replace(&mut migrated, true)
+            && let Ok(store) = sandboxes.object_store()
+        {
+            let (store, data_dir) = (store.clone(), args.data_dir.clone());
+            tokio::spawn(async move {
+                if let Err(err) =
+                    crate::migrate_0_1::builds::upload_missing(&store, &data_dir).await
+                {
+                    tracing::warn!(
+                        err = err.message(),
+                        "could not look for builds made before the object store held builds"
+                    );
+                }
+            });
+        }
 
         let mut ca_warned: Option<std::time::Instant> = None;
         loop {
