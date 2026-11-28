@@ -1,5 +1,8 @@
 //! The EDID the guest reads for its one scanout: an EDID 1.4 base block whose
-//! preferred detailed timing is the display's mode.
+//! preferred detailed timing is the display's mode, and whose last
+//! descriptor is the largest mode a display may have. A guest driver that
+//! sizes its frame at boot for the modes it reads (Windows' viogpudo does)
+//! can then take any later resize.
 
 /// The block's length. No extension blocks follow it.
 pub const LEN: usize = 128;
@@ -65,7 +68,7 @@ pub fn generate(width: u32, height: u32) -> [u8; LEN] {
         0x20, 0x20,
     ]);
     edid[90..108].copy_from_slice(&text_descriptor(0xfc, b"Burrow"));
-    edid[108..126].copy_from_slice(&[0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    edid[108..126].copy_from_slice(&detailed_timing(crate::MAX_WIDTH, crate::MAX_HEIGHT));
     edid[127] = checksum(&edid[..127]);
     edid
 }
@@ -149,6 +152,14 @@ mod tests {
             assert_eq!(preferred(&edid), (w, h));
             assert_eq!((edid[18], edid[19]), (1, 4));
             assert_eq!(edid[126], 0);
+            let largest = &edid[108..126];
+            assert_eq!(
+                (
+                    u32::from(largest[2]) | (u32::from(largest[4] >> 4) << 8),
+                    u32::from(largest[5]) | (u32::from(largest[7] >> 4) << 8),
+                ),
+                (crate::MAX_WIDTH, crate::MAX_HEIGHT)
+            );
         }
     }
 
