@@ -71,8 +71,13 @@ pub async fn tree(dir: &Path) -> io::Result<()> {
         }
         // Sorted only so the order is the same every time.
         names.sort();
+        // A file unlinked since the listing, such as a fetch's marker once
+        // the fetch finishes, needs no sync: the directory's covers it.
         for path in &names {
-            sync_file_blocking(path)?;
+            match sync_file_blocking(path) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                synced => synced?,
+            }
         }
         sync_dir_blocking(&dir)
     })
