@@ -914,14 +914,22 @@ mod tests {
         let display = format!("{FULL}CONFIG_DRM_VIRTIO_GPU=y\nCONFIG_VIRTIO_INPUT=y\n");
         let mut kernels = Kernels {
             list: vec![
+                kernel("firecracker-ci", &[Hypervisor::Firecracker]),
                 kernel("ch-linux", &[Hypervisor::CloudHypervisor]),
-                kernel_of("ch-linux-display", &[Hypervisor::CloudHypervisor], &display),
+                kernel_of(
+                    "ch-linux-display",
+                    &[Hypervisor::Firecracker, Hypervisor::CloudHypervisor],
+                    &display,
+                ),
             ],
             defaults: HashMap::new(),
         };
         kernels
             .defaults
             .insert(Hypervisor::CloudHypervisor, "ch-linux".into());
+        kernels
+            .defaults
+            .insert(Hypervisor::Firecracker, "firecracker-ci".into());
         let pick = |name, has_display| {
             kernels
                 .choose(Hypervisor::CloudHypervisor, name, has_display)
@@ -933,7 +941,14 @@ mod tests {
         let err = pick("ch-linux", true).unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert!(err.message().contains("virtio-gpu"), "{}", err.message());
-        assert!(kernels.choose(Hypervisor::Firecracker, "", true).is_err());
+        let firecracker = |has_display| {
+            kernels
+                .choose(Hypervisor::Firecracker, "", has_display)
+                .map(|k| k.name.clone())
+                .unwrap()
+        };
+        assert_eq!(firecracker(false), "firecracker-ci");
+        assert_eq!(firecracker(true), "ch-linux-display");
     }
 
     fn scratch(name: &str) -> PathBuf {

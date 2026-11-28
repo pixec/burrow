@@ -35,6 +35,31 @@ RUN set -eu; \
     sh /build/cloud-hypervisor/build.sh /build/src.tar.xz /build/burrow-display /build/cloud-hypervisor-bin; \
     rm -f /build/src.tar.xz
 
+# Firecracker and its jailer, built the same way from the release's source
+# with the same display device (deploy/firecracker). Firecracker publishes no
+# vendored source, so the build fetches the crates its patched Cargo.lock pins
+# and then compiles offline. The toolchain is the one the release pins in its
+# rust-toolchain.toml, which its seccomp filters are written against. Bump
+# FIRECRACKER_VERSION and FC_SRC_SHA256 together, and rebase the patches.
+FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS firecracker
+ARG FIRECRACKER_VERSION=v1.16.1
+ARG FC_SRC_SHA256=4056d1440f9db53e49aa9fe848954cc8d80cbf202a2454a1a1d93830ff0fb304
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates clang curl git libclang-dev libseccomp-dev make musl-tools patch && \
+    rm -rf /var/lib/apt/lists/* && \
+    arch="$(uname -m)" && \
+    rustup target add "$arch-unknown-linux-musl" && \
+    cd "/usr/include/$arch-linux-musl" && \
+    ln -s "../$arch-linux-gnu/asm" asm && ln -s ../linux linux && ln -s ../asm-generic asm-generic
+COPY deploy/firecracker /build/firecracker
+COPY crates/burrow-display /build/burrow-display
+RUN set -eu; \
+    curl -fsSL -o /build/src.tar.gz \
+        "https://github.com/firecracker-microvm/firecracker/archive/refs/tags/${FIRECRACKER_VERSION}.tar.gz"; \
+    echo "${FC_SRC_SHA256}  /build/src.tar.gz" | sha256sum -c -; \
+    sh /build/firecracker/build.sh /build/src.tar.gz /build/burrow-display /build/firecracker-bin; \
+    rm -rf /build/src.tar.gz /usr/local/cargo/registry /usr/local/cargo/git
+
 # Cloud Hypervisor's kernel again, from the same release's source, with the
 # virtio-gpu driver built in (deploy/kernel/display.config) for templates
 # with a display. Every other template keeps the release's own build.
@@ -71,7 +96,6 @@ RUN set -eu; \
 # amd64/arm64 pair the release workflow builds.
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS base
 
-ARG FIRECRACKER_VERSION=v1.16.1
 # Set by BuildKit as amd64/arm64. Empty on the legacy builder, which is what
 # FC_ARCH is for.
 ARG TARGETARCH
@@ -79,13 +103,6 @@ ARG TARGETARCH
 # what Docker calls the same machine. Normally derived from TARGETARCH; set it
 # explicitly to build without BuildKit.
 ARG FC_ARCH=""
-
-# Published checksums, from the release's own
-# firecracker-<version>-<arch>.tgz.sha256.txt. This is the hypervisor every
-# sandbox on the machine runs under, fetched over the network at build time.
-# Bump both together with FIRECRACKER_VERSION.
-ARG FC_SHA256_X86_64=382a02a869e4d6d5cb14c40577f9545e8458021ea8b0b2d3fc10ec14d9c242e6
-ARG FC_SHA256_AARCH64=8d0e69f6d6f9a1724551f607f18504052c16c1828ee3d4d7b6e6c73380871e0e
 
 # UEFI firmware from Cloud Hypervisor's edk2 fork. Linux guests boot their
 # kernel directly and never load it; it is here for firmware-booted guests.
@@ -115,33 +132,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         wireguard-tools conntrack swtpm && \
     rm -rf /var/lib/apt/lists/*
 
-# The tarball is downloaded to a file rather than piped into tar: a pipe
-# extracts as it reads, so a tampered archive would already be unpacked by the
-# time any digest could be checked.
-RUN set -eu; \
-    arch="$FC_ARCH"; \
-    if [ -z "$arch" ]; then \
-        case "$TARGETARCH" in \
-            amd64) arch=x86_64 ;; \
-            arm64) arch=aarch64 ;; \
-            "") echo "neither FC_ARCH nor TARGETARCH is set: build with buildx," >&2; \
-                echo "or pass --build-arg FC_ARCH=x86_64|aarch64." >&2; exit 1 ;; \
-            *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-        esac; \
-    fi; \
-    case "$arch" in \
-        x86_64) want="$FC_SHA256_X86_64" ;; \
-        aarch64) want="$FC_SHA256_AARCH64" ;; \
-    esac; \
-    curl -fsSL -o /tmp/firecracker.tgz \
-        "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-${arch}.tgz"; \
-    echo "${want}  /tmp/firecracker.tgz" | sha256sum -c -; \
-    tar -xzf /tmp/firecracker.tgz -C /tmp; \
-    rm -f /tmp/firecracker.tgz; \
-    mv "/tmp/release-${FIRECRACKER_VERSION}-${arch}/firecracker-${FIRECRACKER_VERSION}-${arch}" /usr/local/bin/firecracker; \
-    mv "/tmp/release-${FIRECRACKER_VERSION}-${arch}/jailer-${FIRECRACKER_VERSION}-${arch}" /usr/local/bin/jailer; \
-    rm -rf "/tmp/release-${FIRECRACKER_VERSION}-${arch}"; \
-    firecracker --version
+COPY --from=firecracker /build/firecracker-bin/firecracker /build/firecracker-bin/jailer /usr/local/bin/
+RUN firecracker --version
 
 RUN set -eu; \
     arch="$FC_ARCH"; \

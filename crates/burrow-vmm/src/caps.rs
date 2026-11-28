@@ -51,7 +51,8 @@ impl HypervisorExt for Hypervisor {
                 is_memory_hotplug_supported: true,
                 is_acpi_memory_hotplug_supported: false,
                 is_nested_virt_supported: false,
-                is_display_supported: false,
+                // Burrow's display device, patched into the node's build.
+                is_display_supported: true,
             },
             // Cloud Hypervisor copies guest memory in at restore, and its
             // own on-demand mode cannot be pointed at burrow's page-fault

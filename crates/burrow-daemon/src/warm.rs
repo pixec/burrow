@@ -909,7 +909,15 @@ pub async fn build_warm_snapshot(
             // page-fault handler records faults, or replays a plan.
             if capabilities.is_lazy_memory_supported
                 && let Err(err) = profile_restore(
-                    &vm_id, &run_dir, hypervisor, config, &pool, shape, trust, guest_os,
+                    &vm_id,
+                    &run_dir,
+                    hypervisor,
+                    config,
+                    &pool,
+                    shape,
+                    trust,
+                    guest_os,
+                    environment.display,
                 )
                 .await
             {
@@ -1180,6 +1188,7 @@ async fn profile_restore(
     shape: Shape,
     trust: &Trust,
     guest_os: burrow_vmm::GuestOs,
+    display: Option<crate::oci::Display>,
 ) -> Result<(), Status> {
     let agent_timeout = config.agent_timeout(guest_os);
     // Not the snapshot's own address: a clone's handshake re-addresses its
@@ -1212,6 +1221,7 @@ async fn profile_restore(
             tap: &tap,
         },
         shape,
+        display,
     );
 
     // The profiling guest writes to the disk *after* the snapshot was taken,

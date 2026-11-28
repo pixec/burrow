@@ -261,9 +261,8 @@ class TemplateBuilder:
 
     def with_display(self, width: int, height: int) -> "TemplateBuilder":
         """Gives each sandbox a display of `width` x `height`, with a keyboard
-        and a tablet. A Linux template needs Cloud Hypervisor and a kernel
-        with virtio-gpu and virtio-input built in, which the node picks when
-        none is named. A build on a template with a display keeps it."""
+        and a tablet. A Linux template needs a kernel with virtio-gpu and
+        virtio-input built in, which the node picks when none is named. A build on a template with a display keeps it."""
         self._display = (width, height)
         return self
 

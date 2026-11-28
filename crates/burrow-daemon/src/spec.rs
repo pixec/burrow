@@ -146,11 +146,14 @@ pub(crate) fn warm(
 }
 
 /// The restore of a warm snapshot that records which pages a create faults
-/// on.
-/// Only a backend serving lazy memory profiles, and none of those has a
-/// display.
-pub(crate) fn profile(config: &NodeConfig, guest: &Guest, shape: Shape) -> MachineSpec {
-    let mut spec = shaped(config, guest, shape, None);
+/// on, with the devices the snapshot was taken with.
+pub(crate) fn profile(
+    config: &NodeConfig,
+    guest: &Guest,
+    shape: Shape,
+    display: Option<crate::oci::Display>,
+) -> MachineSpec {
+    let mut spec = shaped(config, guest, shape, display);
     spec.restore.memory.record_prefetch = Some(crate::warm::PREFETCH_PLAN.to_string());
     spec
 }

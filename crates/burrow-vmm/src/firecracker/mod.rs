@@ -282,6 +282,16 @@ impl MicroVm {
                 .await?;
         }
 
+        if let Some(display) = &self.spec.devices.display {
+            self.api
+                .set_display(&Display {
+                    width: display.width,
+                    height: display.height,
+                    socket: crate::DISPLAY_UDS.into(),
+                })
+                .await?;
+        }
+
         Ok(())
     }
 
@@ -553,6 +563,21 @@ impl MicroVm {
             let _ = self.process.kill().await;
             return Err(err);
         }
+        // The snapshot brings its own devices, and a display binds its
+        // socket while it loads.
+        let has_display = self.spec.workdir.join(crate::DISPLAY_UDS).exists();
+        if has_display != self.spec.devices.display.is_some() {
+            let _ = self.process.kill().await;
+            return Err(Error::Snapshot(format!(
+                "the snapshot's guest {} a display and this VM {}",
+                if has_display { "has" } else { "does not have" },
+                if has_display {
+                    "does not"
+                } else {
+                    "asks for one"
+                }
+            )));
+        }
         #[cfg(target_os = "linux")]
         if let Some(memory) = &self.memory {
             memory.restored();
@@ -679,6 +704,14 @@ impl Machine for MicroVm {
 
     fn workdir(&self) -> &Path {
         &self.spec.workdir
+    }
+
+    fn display(&self) -> Option<PathBuf> {
+        self.spec
+            .devices
+            .display
+            .as_ref()
+            .map(|_| self.spec.workdir.join(crate::DISPLAY_UDS))
     }
 
     fn boot_latency(&self) -> Duration {

@@ -89,6 +89,10 @@ impl FcApi {
         self.http.put("/vsock", vsock).await
     }
 
+    pub async fn set_display(&self, display: &Display) -> Result<()> {
+        self.http.put("/display", display).await
+    }
+
     pub async fn set_logger(&self, logger: &Logger) -> Result<()> {
         self.http.put("/logger", logger).await
     }

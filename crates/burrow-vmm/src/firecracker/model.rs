@@ -90,6 +90,14 @@ pub struct NetworkInterface {
     pub guest_mac: Option<String>,
 }
 
+/// Burrow's display device, which listens on `socket`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Display {
+    pub width: u32,
+    pub height: u32,
+    pub socket: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Vsock {
     /// Guest context id; 3 is the conventional first usable value.

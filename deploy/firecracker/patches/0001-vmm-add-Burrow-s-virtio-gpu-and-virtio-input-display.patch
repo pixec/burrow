@@ -1,0 +1,1715 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pixec <noreply@pixec.net>
+Subject: [PATCH] vmm: add Burrow's virtio-gpu and virtio-input display devices
+
+---
+ Cargo.lock                                    |   9 +
+ .../seccomp/aarch64-unknown-linux-musl.json   |  37 +
+ .../seccomp/x86_64-unknown-linux-musl.json    |  37 +
+ .../src/api_server/parsed_request.rs          |   2 +
+ .../src/api_server/request/display.rs         |  13 +
+ src/firecracker/src/api_server/request/mod.rs |   1 +
+ src/firecracker/src/main.rs                   |   4 +-
+ src/vmm/Cargo.toml                            |   1 +
+ src/vmm/src/builder.rs                        |  67 ++
+ src/vmm/src/device_manager/mod.rs             |   2 +
+ src/vmm/src/device_manager/pci_mngr.rs        |  51 +-
+ src/vmm/src/device_manager/persist.rs         |  45 +
+ src/vmm/src/devices/virtio/device.rs          |   2 +
+ src/vmm/src/devices/virtio/display.rs         | 791 ++++++++++++++++++
+ src/vmm/src/devices/virtio/mod.rs             |   1 +
+ src/vmm/src/devices/virtio/transport/mmio.rs  |   3 +
+ src/vmm/src/lib.rs                            |   9 +
+ src/vmm/src/persist.rs                        |  58 +-
+ src/vmm/src/resources.rs                      |  20 +
+ src/vmm/src/rpc_interface.rs                  |  14 +
+ src/vmm/src/vmm_config/display.rs             |  33 +
+ src/vmm/src/vmm_config/mod.rs                 |   2 +
+ 22 files changed, 1191 insertions(+), 11 deletions(-)
+ create mode 100644 src/firecracker/src/api_server/request/display.rs
+ create mode 100644 src/vmm/src/devices/virtio/display.rs
+ create mode 100644 src/vmm/src/vmm_config/display.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index ddbb3c9..1d11cf6 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -208,6 +208,14 @@ version = "3.20.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "5d20789868f4b01b2f2caec9f5c4e0213b41e3e5702a50157d699ae31ced2fcb"
+ 
++[[package]]
++name = "burrow-display"
++version = "0.1.0"
++dependencies = [
++ "libc",
++ "serde",
++]
++
+ [[package]]
+ name = "bytemuck"
+ version = "1.25.0"
+@@ -1627,6 +1635,7 @@ dependencies = [
+  "bitcode",
+  "bitflags 2.11.1",
+  "bitvec",
++ "burrow-display",
+  "byteorder",
+  "crc64",
+  "criterion",
+diff --git a/resources/seccomp/aarch64-unknown-linux-musl.json b/resources/seccomp/aarch64-unknown-linux-musl.json
+index 1e00472..636ac4c 100644
+--- a/resources/seccomp/aarch64-unknown-linux-musl.json
++++ b/resources/seccomp/aarch64-unknown-linux-musl.json
+@@ -3,6 +3,43 @@
+         "default_action": "trap",
+         "filter_action": "allow",
+         "filter": [
++            {
++                "syscall": "ppoll",
++                "comment": "Used by the display socket thread"
++            },
++            {
++                "syscall": "setsockopt",
++                "comment": "Used by the display socket thread to bound its writes",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 1,
++                        "comment": "SOL_SOCKET"
++                    },
++                    {
++                        "index": 2,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 21,
++                        "comment": "SO_SNDTIMEO"
++                    }
++                ]
++            },
++            {
++                "syscall": "fcntl",
++                "comment": "Used by the display socket thread to share the frame memfd",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 1030,
++                        "comment": "F_DUPFD_CLOEXEC"
++                    }
++                ]
++            },
+             {
+                 "syscall": "newfstatat",
+                 "comment": "Used when creating snapshots in vmm:persist::snapshot_memory_to_file through std::fs::File::metadata"
+diff --git a/resources/seccomp/x86_64-unknown-linux-musl.json b/resources/seccomp/x86_64-unknown-linux-musl.json
+index ea4d49e..a9705d0 100644
+--- a/resources/seccomp/x86_64-unknown-linux-musl.json
++++ b/resources/seccomp/x86_64-unknown-linux-musl.json
+@@ -3,6 +3,43 @@
+         "default_action": "trap",
+         "filter_action": "allow",
+         "filter": [
++            {
++                "syscall": "poll",
++                "comment": "Used by the display socket thread"
++            },
++            {
++                "syscall": "setsockopt",
++                "comment": "Used by the display socket thread to bound its writes",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 1,
++                        "comment": "SOL_SOCKET"
++                    },
++                    {
++                        "index": 2,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 21,
++                        "comment": "SO_SNDTIMEO"
++                    }
++                ]
++            },
++            {
++                "syscall": "fcntl",
++                "comment": "Used by the display socket thread to share the frame memfd",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 1030,
++                        "comment": "F_DUPFD_CLOEXEC"
++                    }
++                ]
++            },
+             {
+                 "syscall": "stat",
+                 "comment": "Used when creating snapshots in vmm:persist::snapshot_memory_to_file through std::fs::File::metadata"
+diff --git a/src/firecracker/src/api_server/parsed_request.rs b/src/firecracker/src/api_server/parsed_request.rs
+index 2946b19..09e535e 100644
+--- a/src/firecracker/src/api_server/parsed_request.rs
++++ b/src/firecracker/src/api_server/parsed_request.rs
+@@ -15,6 +15,7 @@ use super::request::actions::parse_put_actions;
+ use super::request::balloon::{parse_get_balloon, parse_patch_balloon, parse_put_balloon};
+ use super::request::boot_source::parse_put_boot_source;
+ use super::request::cpu_configuration::parse_put_cpu_config;
++use super::request::display::parse_put_display;
+ use super::request::drive::{parse_patch_drive, parse_put_drive};
+ use super::request::entropy::parse_put_entropy;
+ use super::request::instance_info::parse_get_instance_info;
+@@ -98,6 +99,7 @@ impl TryFrom<&Request> for ParsedRequest {
+             (Method::Put, "balloon", Some(body)) => parse_put_balloon(body),
+             (Method::Put, "boot-source", Some(body)) => parse_put_boot_source(body),
+             (Method::Put, "cpu-config", Some(body)) => parse_put_cpu_config(body),
++            (Method::Put, "display", Some(body)) => parse_put_display(body),
+             (Method::Put, "drives", Some(body)) => parse_put_drive(body, path_tokens.next()),
+             (Method::Put, "pmem", Some(body)) => parse_put_pmem(body, path_tokens.next()),
+             (Method::Put, "logger", Some(body)) => parse_put_logger(body),
+diff --git a/src/firecracker/src/api_server/request/display.rs b/src/firecracker/src/api_server/request/display.rs
+new file mode 100644
+index 0000000..bb9ce40
+--- /dev/null
++++ b/src/firecracker/src/api_server/request/display.rs
+@@ -0,0 +1,13 @@
++// Copyright 2026 Pixec
++// SPDX-License-Identifier: Apache-2.0
++
++use vmm::rpc_interface::VmmAction;
++use vmm::vmm_config::display::DisplayConfig;
++
++use super::super::parsed_request::{ParsedRequest, RequestError};
++use super::Body;
++
++pub(crate) fn parse_put_display(body: &Body) -> Result<ParsedRequest, RequestError> {
++    let cfg = serde_json::from_slice::<DisplayConfig>(body.raw())?;
++    Ok(ParsedRequest::new_sync(VmmAction::SetDisplay(cfg)))
++}
+diff --git a/src/firecracker/src/api_server/request/mod.rs b/src/firecracker/src/api_server/request/mod.rs
+index 9be4617..1643b07 100644
+--- a/src/firecracker/src/api_server/request/mod.rs
++++ b/src/firecracker/src/api_server/request/mod.rs
+@@ -5,6 +5,7 @@ pub mod actions;
+ pub mod balloon;
+ pub mod boot_source;
+ pub mod cpu_configuration;
++pub mod display;
+ pub mod drive;
+ pub mod entropy;
+ pub mod hotplug;
+diff --git a/src/firecracker/src/main.rs b/src/firecracker/src/main.rs
+index 39c989c..a5b471b 100644
+--- a/src/firecracker/src/main.rs
++++ b/src/firecracker/src/main.rs
+@@ -52,7 +52,9 @@ const DEFAULT_API_SOCK_PATH: &str = "/run/firecracker.socket";
+ const FIRECRACKER_VERSION: &str = if cfg!(feature = "fuzzing") {
+     concat!(env!("CARGO_PKG_VERSION"), "+fuzzing")
+ } else {
+-    env!("CARGO_PKG_VERSION")
++    // Burrow's display device changes the snapshot format, so a build with it
++    // never claims to restore what a stock build wrote, or the reverse.
++    concat!(env!("CARGO_PKG_VERSION"), "+burrow")
+ };
+ const MMDS_CONTENT_ARG: &str = "metadata";
+ 
+diff --git a/src/vmm/Cargo.toml b/src/vmm/Cargo.toml
+index 9486e00..eb9c7b5 100644
+--- a/src/vmm/Cargo.toml
++++ b/src/vmm/Cargo.toml
+@@ -23,6 +23,7 @@ base64 = "0.22.1"
+ bitcode = { version = "0.6.9", features = ["serde"] }
+ bitflags = "2.11.1"
+ bitvec = { version = "1.0.1", features = ["atomic", "serde"] }
++burrow-display = { path = "../../../burrow-display" }
+ byteorder = "1.5.0"
+ crc64 = "2.0.0"
+ derive_more = { version = "2.1.1", default-features = false, features = [
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index 45dd386..a86487e 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -32,6 +32,7 @@ use crate::device_manager::{
+ use crate::devices::virtio::balloon::Balloon;
+ use crate::devices::virtio::block::device::Block;
+ use crate::devices::virtio::device::VirtioDevice;
++use crate::devices::virtio::display::{DisplayDevices, GPU_DEV_ID, Gpu};
+ use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
+ use crate::devices::virtio::net::Net;
+ use crate::devices::virtio::pmem::device::Pmem;
+@@ -48,6 +49,7 @@ use crate::resources::VmResources;
+ use crate::seccomp::BpfThreadMap;
+ use crate::snapshot::Persist;
+ use crate::utils::mib_to_bytes;
++use crate::vmm_config::display::DisplayConfig;
+ use crate::vmm_config::instance_info::{InstanceInfo, VmState};
+ use crate::vmm_config::machine_config::MachineConfigError;
+ use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
+@@ -117,6 +119,8 @@ pub enum StartMicrovmError {
+     SetVmResources(MachineConfigError),
+     /// Cannot create the entropy device: {0}
+     CreateEntropyDevice(crate::devices::virtio::rng::EntropyError),
++    /// Cannot create the display: {0}
++    Display(#[from] crate::devices::virtio::display::DisplayError),
+     /// Failed to allocate guest resource: {0}
+     AllocateResources(#[from] vm_allocator::Error),
+     /// Error starting GDB debug session: {0}
+@@ -285,6 +289,16 @@ pub fn build_microvm_for_boot(
+         )?;
+     }
+ 
++    if let Some(display) = &vm_resources.display {
++        attach_display_devices(
++            &mut device_manager,
++            &vm,
++            &mut boot_cmdline,
++            display,
++            event_manager,
++        )?;
++    }
++
+     #[cfg(target_arch = "aarch64")]
+     device_manager.attach_legacy_devices_aarch64(
+         &kvm_vm,
+@@ -358,6 +372,7 @@ pub fn build_microvm_for_boot(
+     // Execution panics if filters cannot be loaded, use --no-seccomp if skipping filters
+     // altogether is the desired behaviour.
+     // Keep this as the last step before resuming vcpus.
++    serve_display(&vmm.lock().unwrap().device_manager, seccomp_filters)?;
+     crate::seccomp::apply_filter(
+         seccomp_filters
+             .get("vmm")
+@@ -542,6 +557,8 @@ pub fn build_microvm_from_snapshot(
+     let vmm = Arc::new(Mutex::new(vmm));
+     vmm.lock().unwrap().instance_info.state = VmState::Paused;
+     event_manager.add_subscriber(vmm.clone());
++    serve_display(&vmm.lock().unwrap().device_manager, seccomp_filters)
++        .map_err(BuildMicrovmFromSnapshotError::CreateMicrovmAndVcpus)?;
+ 
+     // Load seccomp filters for the VMM thread.
+     // Keep this as the last step of the building process.
+@@ -623,6 +640,56 @@ fn attach_entropy_device(
+     )
+ }
+ 
++fn attach_display_devices(
++    device_manager: &mut DeviceManager,
++    vm: &Vm,
++    cmdline: &mut LoaderKernelCmdline,
++    config: &DisplayConfig,
++    event_manager: &mut EventManager,
++) -> Result<(), StartMicrovmError> {
++    let DisplayDevices {
++        gpu,
++        keyboard,
++        tablet,
++    } = DisplayDevices::new(config)?;
++    device_manager.attach_virtio_device(
++        vm,
++        GPU_DEV_ID.to_string(),
++        Arc::new(Mutex::new(gpu)),
++        cmdline,
++        event_manager,
++        false,
++    )?;
++    for input in [keyboard, tablet] {
++        let id = input.id().to_string();
++        device_manager.attach_virtio_device(
++            vm,
++            id,
++            Arc::new(Mutex::new(input)),
++            cmdline,
++            event_manager,
++            false,
++        )?;
++    }
++    Ok(())
++}
++
++/// Starts serving the display socket, if the VM has a display, on a thread
++/// confined like the VMM thread.
++fn serve_display(
++    device_manager: &DeviceManager,
++    seccomp_filters: &BpfThreadMap,
++) -> Result<(), StartMicrovmError> {
++    let filter = seccomp_filters
++        .get("vmm")
++        .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vmm".to_string()))?
++        .clone();
++    match device_manager.with_virtio_device(GPU_DEV_ID, |gpu: &mut Gpu| gpu.serve(filter)) {
++        Ok(served) => served.map_err(|e| StartMicrovmError::Display(e.into())),
++        Err(_) => Ok(()),
++    }
++}
++
+ fn allocate_virtio_mem_address(
+     vm: &KvmVm,
+     total_size_mib: usize,
+diff --git a/src/vmm/src/device_manager/mod.rs b/src/vmm/src/device_manager/mod.rs
+index 202c457..ff4fc6f 100644
+--- a/src/vmm/src/device_manager/mod.rs
++++ b/src/vmm/src/device_manager/mod.rs
+@@ -674,6 +674,8 @@ pub enum DevicePersistError {
+     VirtioMem(#[from] VirtioMemPersistError),
+     /// Could not activate device: {0}
+     DeviceActivation(#[from] ActivateError),
++    /// Display: {0}
++    Display(#[from] crate::devices::virtio::display::DisplayError),
+ }
+ 
+ /// Errors for (de)serialization of the device manager.
+diff --git a/src/vmm/src/device_manager/pci_mngr.rs b/src/vmm/src/device_manager/pci_mngr.rs
+index 8a62503..0d4a8ec 100644
+--- a/src/vmm/src/device_manager/pci_mngr.rs
++++ b/src/vmm/src/device_manager/pci_mngr.rs
+@@ -6,7 +6,7 @@ use std::fmt::Debug;
+ use std::ops::DerefMut;
+ use std::sync::{Arc, Mutex};
+ 
+-use event_manager::{MutEventSubscriber, SubscriberOps};
++use event_manager::SubscriberOps;
+ use serde::{Deserialize, Serialize};
+ 
+ use super::persist::MmdsState;
+@@ -18,6 +18,7 @@ use crate::devices::virtio::balloon::persist::{BalloonConstructorArgs, BalloonSt
+ use crate::devices::virtio::block::device::Block;
+ use crate::devices::virtio::block::persist::{BlockConstructorArgs, BlockState};
+ use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
++use crate::devices::virtio::display::{DisplayDeviceState, Gpu, Input, restore_display};
+ use crate::devices::virtio::mem::VirtioMem;
+ use crate::devices::virtio::mem::persist::{VirtioMemConstructorArgs, VirtioMemState};
+ use crate::devices::virtio::net::Net;
+@@ -174,10 +175,10 @@ impl PciDevices {
+         self.attach_common(vm, device_type, id, sbdf, virtio_device, event_manager)
+     }
+ 
+-    fn restore_pci_device<T: 'static + VirtioDevice + MutEventSubscriber + Debug>(
++    fn restore_pci_device(
+         &mut self,
+         vm: &Arc<KvmVm>,
+-        device: Arc<Mutex<T>>,
++        device: Arc<Mutex<dyn VirtioDevice>>,
+         device_id: &str,
+         transport_state: &VirtioPciDeviceState,
+         event_manager: &mut EventManager,
+@@ -187,7 +188,7 @@ impl PciDevices {
+         let virtio_device = Arc::new(Mutex::new(VirtioPciDevice::new_from_state(
+             device_id.to_string(),
+             vm,
+-            device.clone(),
++            device,
+             transport_state.clone(),
+         )?));
+ 
+@@ -254,6 +255,11 @@ pub struct PciDevicesState {
+     pub pmem_devices: Vec<VirtioDeviceState<PmemState>>,
+     /// Memory device state.
+     pub memory_device: Option<VirtioDeviceState<VirtioMemState>>,
++    /// Display device states: a GPU, a keyboard and a tablet. Written
++    /// beside the [`crate::persist::MicrovmState`] rather than in it, so a
++    /// snapshot of a VM without a display is laid out as stock Firecracker's.
++    #[serde(skip)]
++    pub display_devices: Vec<VirtioDeviceState<DisplayDeviceState>>,
+ }
+ 
+ pub struct PciDevicesConstructorArgs<'a> {
+@@ -419,6 +425,24 @@ impl<'a> Persist<'a> for PciDevices {
+                         transport_state,
+                     })
+                 }
++                VirtioDeviceType::Gpu => {
++                    let gpu = locked_virtio_dev.as_any().downcast_ref::<Gpu>().unwrap();
++                    state.display_devices.push(VirtioDeviceState {
++                        device_id: gpu.id().to_string(),
++                        sbdf,
++                        device_state: gpu.save(),
++                        transport_state,
++                    })
++                }
++                VirtioDeviceType::Input => {
++                    let input = locked_virtio_dev.as_any().downcast_ref::<Input>().unwrap();
++                    state.display_devices.push(VirtioDeviceState {
++                        device_id: input.id().to_string(),
++                        sbdf,
++                        device_state: input.save(),
++                        transport_state,
++                    })
++                }
+             }
+         }
+ 
+@@ -616,6 +640,25 @@ impl<'a> Persist<'a> for PciDevices {
+             )?
+         }
+ 
++        if !state.display_devices.is_empty() {
++            let entries: Vec<_> = state
++                .display_devices
++                .iter()
++                .map(|d| (d.device_id.as_str(), &d.device_state))
++                .collect();
++            let (config, devices) = restore_display(mem, &entries)?;
++            constructor_args.vm_resources.display = Some(config);
++            for (device, entry) in devices.into_iter().zip(&state.display_devices) {
++                pci_devices.restore_pci_device(
++                    constructor_args.vm,
++                    device,
++                    &entry.device_id,
++                    &entry.transport_state,
++                    constructor_args.event_manager,
++                )?
++            }
++        }
++
+         Ok(pci_devices)
+     }
+ }
+diff --git a/src/vmm/src/device_manager/persist.rs b/src/vmm/src/device_manager/persist.rs
+index 14ba16e..98a810a 100644
+--- a/src/vmm/src/device_manager/persist.rs
++++ b/src/vmm/src/device_manager/persist.rs
+@@ -24,6 +24,7 @@ use crate::devices::virtio::balloon::persist::{BalloonConstructorArgs, BalloonSt
+ use crate::devices::virtio::block::device::Block;
+ use crate::devices::virtio::block::persist::{BlockConstructorArgs, BlockState};
+ use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
++use crate::devices::virtio::display::{DisplayDeviceState, Gpu, Input, restore_display};
+ use crate::devices::virtio::mem::VirtioMem;
+ use crate::devices::virtio::mem::persist::{VirtioMemConstructorArgs, VirtioMemState};
+ use crate::devices::virtio::net::Net;
+@@ -144,6 +145,11 @@ pub struct DeviceStates {
+     pub pmem_devices: Vec<VirtioDeviceState<PmemState>>,
+     /// Memory device state.
+     pub memory_device: Option<VirtioDeviceState<VirtioMemState>>,
++    /// Display device states: a GPU, a keyboard and a tablet. Written
++    /// beside the [`crate::persist::MicrovmState`] rather than in it, so a
++    /// snapshot of a VM without a display is laid out as stock Firecracker's.
++    #[serde(skip)]
++    pub display_devices: Vec<VirtioDeviceState<DisplayDeviceState>>,
+ }
+ 
+ pub struct MMIODevManagerConstructorArgs<'a> {
+@@ -345,6 +351,24 @@ impl<'a> Persist<'a> for MMIODeviceManager {
+                         device_info,
+                     });
+                 }
++                VirtioDeviceType::Gpu => {
++                    let gpu = locked_device.as_any().downcast_ref::<Gpu>().unwrap();
++                    states.display_devices.push(VirtioDeviceState {
++                        device_id,
++                        device_state: gpu.save(),
++                        transport_state,
++                        device_info,
++                    });
++                }
++                VirtioDeviceType::Input => {
++                    let input = locked_device.as_any().downcast_ref::<Input>().unwrap();
++                    states.display_devices.push(VirtioDeviceState {
++                        device_id,
++                        device_state: input.save(),
++                        transport_state,
++                        device_info,
++                    });
++                }
+             };
+ 
+             Ok(())
+@@ -608,6 +632,27 @@ impl<'a> Persist<'a> for MMIODeviceManager {
+             )?;
+         }
+ 
++        if !state.display_devices.is_empty() {
++            let entries: Vec<_> = state
++                .display_devices
++                .iter()
++                .map(|d| (d.device_id.as_str(), &d.device_state))
++                .collect();
++            let (config, devices) = restore_display(mem, &entries)?;
++            constructor_args.vm_resources.display = Some(config);
++            for (device, entry) in devices.into_iter().zip(&state.display_devices) {
++                restore_helper(
++                    device,
++                    entry.device_state.is_activated(),
++                    false,
++                    &entry.device_id,
++                    &entry.transport_state,
++                    &entry.device_info,
++                    constructor_args.event_manager,
++                )?;
++            }
++        }
++
+         Ok(dev_manager)
+     }
+ }
+diff --git a/src/vmm/src/devices/virtio/device.rs b/src/vmm/src/devices/virtio/device.rs
+index 1cb591d..49bbeb1 100644
+--- a/src/vmm/src/devices/virtio/device.rs
++++ b/src/vmm/src/devices/virtio/device.rs
+@@ -68,6 +68,8 @@ pub enum VirtioDeviceType {
+     Vsock = virtio_ids::VIRTIO_ID_VSOCK as u8,
+     Mem = virtio_ids::VIRTIO_ID_MEM as u8,
+     Pmem = virtio_ids::VIRTIO_ID_PMEM as u8,
++    Gpu = virtio_ids::VIRTIO_ID_GPU as u8,
++    Input = virtio_ids::VIRTIO_ID_INPUT as u8,
+ }
+ 
+ /// Unique identifier for a virtio device: its type and string ID.
+diff --git a/src/vmm/src/devices/virtio/display.rs b/src/vmm/src/devices/virtio/display.rs
+new file mode 100644
+index 0000000..20304db
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/display.rs
+@@ -0,0 +1,791 @@
++// Copyright 2026 Pixec
++// SPDX-License-Identifier: Apache-2.0
++
++//! Burrow's display: a virtio-gpu 2D device with one scanout and virtio-input
++//! keyboard and tablet devices, all three backed by the `burrow-display`
++//! crate. The queues are served on the VMM thread; frames leave and input
++//! arrives on a Unix socket served by a thread of its own.
++
++use std::fmt;
++use std::io;
++use std::ops::Deref;
++use std::os::unix::net::UnixListener;
++use std::sync::{Arc, Mutex};
++
++use burrow_display::gpu::{self, Gpu as GpuModel, GpuState};
++use burrow_display::input::{self, Input as InputModel, InputState, Kind};
++use burrow_display::server::{Display, Hooks};
++use event_manager::{EventOps, Events, MutEventSubscriber};
++use serde::{Deserialize, Serialize};
++use vm_memory::{Bytes, GuestAddress};
++use vmm_sys_util::epoll::EventSet;
++use vmm_sys_util::eventfd::EventFd;
++
++use crate::devices::virtio::ActivateError;
++use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice, VirtioDeviceType};
++use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
++use crate::devices::virtio::persist::{PersistError, VirtioDeviceState};
++use crate::devices::virtio::queue::{FIRECRACKER_MAX_QUEUE_SIZE, Queue};
++use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
++use crate::impl_device_type;
++use crate::logger::error;
++use crate::vmm_config::display::DisplayConfig;
++use crate::vstate::memory::GuestMemoryMmap;
++
++pub const GPU_DEV_ID: &str = "gpu";
++pub const KEYBOARD_DEV_ID: &str = "keyboard";
++pub const TABLET_DEV_ID: &str = "tablet";
++
++const NUM_QUEUES: usize = 2;
++
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum DisplayError {
++    /// Display socket: {0}
++    Io(#[from] io::Error),
++    /// Display state: {0}
++    State(String),
++    /// Virtio state: {0}
++    VirtioState(#[from] PersistError),
++}
++
++struct Memory<'a>(&'a GuestMemoryMmap);
++
++impl burrow_display::GuestMemory for Memory<'_> {
++    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), burrow_display::MemoryError> {
++        self.0
++            .read_slice(buf, GuestAddress(addr))
++            .map_err(|_| burrow_display::MemoryError)
++    }
++}
++
++/// What a snapshot keeps of one of the display's devices.
++#[derive(Debug, Clone, Serialize, Deserialize)]
++pub enum DisplayDeviceState {
++    Gpu {
++        virtio_state: VirtioDeviceState,
++        config: DisplayConfig,
++        gpu: GpuState,
++    },
++    Input {
++        virtio_state: VirtioDeviceState,
++        input: InputState,
++    },
++}
++
++impl DisplayDeviceState {
++    pub fn is_activated(&self) -> bool {
++        match self {
++            Self::Gpu { virtio_state, .. } | Self::Input { virtio_state, .. } => {
++                virtio_state.activated
++            }
++        }
++    }
++}
++
++/// A restored display's configuration and devices.
++pub type Restored = (DisplayConfig, Vec<Arc<Mutex<dyn VirtioDevice>>>);
++
++/// Restores a display from its snapshot entries, `(device id, state)`,
++/// returning its configuration and the devices in the order given.
++pub fn restore_display(
++    mem: &GuestMemoryMmap,
++    entries: &[(&str, &DisplayDeviceState)],
++) -> Result<Restored, DisplayError> {
++    let states: Vec<_> = entries.iter().map(|(_, state)| *state).collect();
++    let DisplayDevices {
++        gpu,
++        keyboard,
++        tablet,
++    } = DisplayDevices::restore(mem, &states)?;
++    let config = gpu.config().clone();
++    let mut devices: Vec<(&str, Arc<Mutex<dyn VirtioDevice>>)> = vec![
++        (GPU_DEV_ID, Arc::new(Mutex::new(gpu))),
++        (KEYBOARD_DEV_ID, Arc::new(Mutex::new(keyboard))),
++        (TABLET_DEV_ID, Arc::new(Mutex::new(tablet))),
++    ];
++    let ordered = entries
++        .iter()
++        .map(|(id, _)| {
++            let at = devices
++                .iter()
++                .position(|(have, _)| have == id)
++                .ok_or_else(|| DisplayError::State(format!("no display device is named {id}")))?;
++            Ok(devices.swap_remove(at).1)
++        })
++        .collect::<Result<_, DisplayError>>()?;
++    Ok((config, ordered))
++}
++
++/// The three devices of one display, sharing its socket.
++#[derive(Debug)]
++pub struct DisplayDevices {
++    pub gpu: Gpu,
++    pub keyboard: Input,
++    pub tablet: Input,
++}
++
++impl DisplayDevices {
++    pub fn new(config: &DisplayConfig) -> Result<Self, DisplayError> {
++        Self::build(
++            config,
++            GpuModel::new(config.width, config.height),
++            [
++                InputModel::new(Kind::Keyboard),
++                InputModel::new(Kind::Tablet),
++            ],
++            None,
++        )
++    }
++
++    /// The devices as a snapshot left them: one GPU and two inputs.
++    pub fn restore(
++        mem: &GuestMemoryMmap,
++        states: &[&DisplayDeviceState],
++    ) -> Result<Self, DisplayError> {
++        let invalid = |e: gpu::StateError| DisplayError::State(e.to_string());
++        let mut gpu = None;
++        let mut inputs = Vec::new();
++        for state in states {
++            match state {
++                DisplayDeviceState::Gpu {
++                    virtio_state,
++                    config,
++                    gpu: model,
++                } => gpu = Some((virtio_state, config, model)),
++                DisplayDeviceState::Input {
++                    virtio_state,
++                    input,
++                } => inputs.push((virtio_state, input)),
++            }
++        }
++        let (Some((gpu_virtio, config, model)), [first, second]) = (gpu, inputs.as_slice()) else {
++            return Err(DisplayError::State(
++                "a display needs one GPU and two input devices".into(),
++            ));
++        };
++        let first_model = InputModel::restore(*first.1).map_err(invalid)?;
++        let second_model = InputModel::restore(*second.1).map_err(invalid)?;
++        let ((keyboard, keyboard_virtio), (tablet, tablet_virtio)) = match first_model.kind() {
++            Kind::Keyboard => ((first_model, first.0), (second_model, second.0)),
++            Kind::Tablet => ((second_model, second.0), (first_model, first.0)),
++        };
++        let queues = |state: &VirtioDeviceState, kind| {
++            state.build_queues_checked(mem, kind, NUM_QUEUES, FIRECRACKER_MAX_QUEUE_SIZE)
++        };
++        let mut devices = Self::build(
++            config,
++            GpuModel::restore(model.clone()).map_err(invalid)?,
++            [keyboard, tablet],
++            Some([
++                queues(gpu_virtio, VirtioDeviceType::Gpu)?,
++                queues(keyboard_virtio, VirtioDeviceType::Input)?,
++                queues(tablet_virtio, VirtioDeviceType::Input)?,
++            ]),
++        )?;
++        for (common, state) in [
++            (&mut devices.gpu.common, gpu_virtio),
++            (&mut devices.keyboard.common, keyboard_virtio),
++            (&mut devices.tablet.common, tablet_virtio),
++        ] {
++            common.avail_features = state.avail_features;
++            common.acked_features = state.acked_features;
++        }
++        Ok(devices)
++    }
++
++    fn build(
++        config: &DisplayConfig,
++        gpu: GpuModel<burrow_display::server::Memfd>,
++        inputs: [InputModel; 2],
++        queues: Option<[Vec<Queue>; 3]>,
++    ) -> Result<Self, DisplayError> {
++        let [gpu_queues, keyboard_queues, tablet_queues] =
++            queues.unwrap_or_else(|| std::array::from_fn(|_| fresh_queues()));
++        let host_evts = [
++            EventFd::new(libc::EFD_NONBLOCK)?,
++            EventFd::new(libc::EFD_NONBLOCK)?,
++            EventFd::new(libc::EFD_NONBLOCK)?,
++        ];
++        let wake = |evt: &EventFd| -> io::Result<Box<dyn Fn() + Send + Sync>> {
++            let evt = evt.try_clone()?;
++            Ok(Box::new(move || {
++                let _ = evt.write(1);
++            }))
++        };
++        let hooks = Hooks {
++            gpu: wake(&host_evts[0])?,
++            input: [wake(&host_evts[1])?, wake(&host_evts[2])?],
++        };
++        let display = Arc::new(Display::new(gpu, inputs, hooks)?);
++
++        match std::fs::remove_file(&config.socket) {
++            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
++            _ => {}
++        }
++        let listener = UnixListener::bind(&config.socket)?;
++
++        let [gpu_evt, keyboard_evt, tablet_evt] = host_evts;
++        Ok(Self {
++            gpu: Gpu {
++                common: Common::new(
++                    (1 << VIRTIO_F_VERSION_1) | (1 << gpu::F_EDID),
++                    gpu_queues,
++                    gpu_evt,
++                    Arc::clone(&display),
++                )?,
++                config: config.clone(),
++                listener: Some(listener),
++            },
++            keyboard: Input {
++                common: Common::new(
++                    1 << VIRTIO_F_VERSION_1,
++                    keyboard_queues,
++                    keyboard_evt,
++                    Arc::clone(&display),
++                )?,
++                kind: Kind::Keyboard,
++            },
++            tablet: Input {
++                common: Common::new(1 << VIRTIO_F_VERSION_1, tablet_queues, tablet_evt, display)?,
++                kind: Kind::Tablet,
++            },
++        })
++    }
++}
++
++fn fresh_queues() -> Vec<Queue> {
++    vec![Queue::new(FIRECRACKER_MAX_QUEUE_SIZE); NUM_QUEUES]
++}
++
++/// What the GPU and input devices hold alike.
++struct Common {
++    avail_features: u64,
++    acked_features: u64,
++    activate_evt: EventFd,
++    host_evt: EventFd,
++    device_state: DeviceState,
++    queues: Vec<Queue>,
++    queue_evts: Vec<EventFd>,
++    display: Arc<Display>,
++}
++
++impl fmt::Debug for Common {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("Common")
++            .field("avail_features", &self.avail_features)
++            .field("acked_features", &self.acked_features)
++            .field("activated", &self.device_state.is_activated())
++            .finish()
++    }
++}
++
++impl Common {
++    fn new(
++        features: u64,
++        queues: Vec<Queue>,
++        host_evt: EventFd,
++        display: Arc<Display>,
++    ) -> io::Result<Self> {
++        Ok(Self {
++            avail_features: features,
++            acked_features: 0,
++            activate_evt: EventFd::new(libc::EFD_NONBLOCK)?,
++            host_evt,
++            device_state: DeviceState::Inactive,
++            queue_evts: (0..NUM_QUEUES)
++                .map(|_| EventFd::new(libc::EFD_NONBLOCK))
++                .collect::<io::Result<_>>()?,
++            queues,
++            display,
++        })
++    }
++
++    fn mem(&self) -> Option<&GuestMemoryMmap> {
++        self.device_state.active_state().map(|s| &s.mem)
++    }
++
++    fn signal(&self, kind: VirtioInterruptType) {
++        if let Some(state) = self.device_state.active_state()
++            && let Err(e) = state.interrupt.trigger(kind)
++        {
++            error!("display: failed to signal the guest: {e:?}");
++        }
++    }
++
++    fn activate(
++        &mut self,
++        mem: GuestMemoryMmap,
++        interrupt: Arc<dyn VirtioInterrupt>,
++    ) -> Result<(), ActivateError> {
++        for queue in self.queues.iter_mut() {
++            queue
++                .initialize(&mem)
++                .map_err(ActivateError::QueueMemoryError)?;
++        }
++        self.activate_evt
++            .write(1)
++            .map_err(|_| ActivateError::EventFd)?;
++        self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
++        Ok(())
++    }
++
++    fn register(&self, ops: &mut EventOps) {
++        let events = [
++            (&self.queue_evts[0], QUEUE_0),
++            (&self.queue_evts[1], QUEUE_1),
++            (&self.host_evt, HOST),
++        ];
++        for (fd, data) in events {
++            if let Err(e) = ops.add(Events::with_data(fd, data, EventSet::IN)) {
++                error!("display: failed to register an event: {e}");
++            }
++        }
++    }
++
++    fn init(&self, ops: &mut EventOps) {
++        if self.device_state.is_activated() {
++            self.register(ops);
++        } else if let Err(e) = ops.add(Events::with_data(
++            &self.activate_evt,
++            ACTIVATE,
++            EventSet::IN,
++        )) {
++            error!("display: failed to register the activate event: {e}");
++        }
++    }
++
++    /// Takes the event, returning which one it was once the device is
++    /// running.
++    fn event(&mut self, events: Events, ops: &mut EventOps) -> Option<u32> {
++        let source = events.data();
++        let fd = match source {
++            ACTIVATE => &self.activate_evt,
++            QUEUE_0 => &self.queue_evts[0],
++            QUEUE_1 => &self.queue_evts[1],
++            HOST => &self.host_evt,
++            _ => return None,
++        };
++        let _ = fd.read();
++        if !self.device_state.is_activated() {
++            return None;
++        }
++        if source == ACTIVATE {
++            self.register(ops);
++            let _ = ops.remove(Events::with_data(
++                &self.activate_evt,
++                ACTIVATE,
++                EventSet::IN,
++            ));
++            return Some(HOST);
++        }
++        Some(source)
++    }
++}
++
++const ACTIVATE: u32 = 0;
++const QUEUE_0: u32 = 1;
++const QUEUE_1: u32 = 2;
++const HOST: u32 = 3;
++
++macro_rules! impl_virtio_common {
++    () => {
++        fn id(&self) -> &str {
++            self.dev_id()
++        }
++
++        fn queues(&self) -> &[Queue] {
++            &self.common.queues
++        }
++
++        fn queues_mut(&mut self) -> &mut [Queue] {
++            &mut self.common.queues
++        }
++
++        fn queue_events(&self) -> &[EventFd] {
++            &self.common.queue_evts
++        }
++
++        fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
++            self.common
++                .device_state
++                .active_state()
++                .expect("Device is not initialized")
++                .interrupt
++                .deref()
++        }
++
++        fn avail_features(&self) -> u64 {
++            self.common.avail_features
++        }
++
++        fn acked_features(&self) -> u64 {
++            self.common.acked_features
++        }
++
++        fn set_acked_features(&mut self, acked_features: u64) {
++            self.common.acked_features = acked_features;
++        }
++
++        fn is_activated(&self) -> bool {
++            self.common.device_state.is_activated()
++        }
++    };
++}
++
++#[derive(Debug)]
++pub struct Gpu {
++    common: Common,
++    config: DisplayConfig,
++    listener: Option<UnixListener>,
++}
++
++impl Gpu {
++    fn dev_id(&self) -> &str {
++        GPU_DEV_ID
++    }
++
++    pub fn config(&self) -> &DisplayConfig {
++        &self.config
++    }
++
++    /// Starts serving the display socket on a thread confined by `filter`.
++    pub fn serve(&mut self, filter: Arc<crate::seccomp::BpfProgram>) -> io::Result<()> {
++        let Some(listener) = self.listener.take() else {
++            return Ok(());
++        };
++        let display = Arc::clone(&self.common.display);
++        std::thread::Builder::new()
++            .name("fc_display".into())
++            .spawn(move || {
++                if let Err(e) = crate::seccomp::apply_filter(&filter) {
++                    error!("display: failed to apply the seccomp filter: {e}");
++                    return;
++                }
++                if let Err(e) = display.serve(&listener) {
++                    error!("display: the socket failed: {e}");
++                }
++            })?;
++        Ok(())
++    }
++
++    pub fn save(&self) -> DisplayDeviceState {
++        DisplayDeviceState::Gpu {
++            virtio_state: VirtioDeviceState::from_device(self),
++            config: self.config.clone(),
++            gpu: self.common.display.gpu.lock().unwrap().state(),
++        }
++    }
++
++    fn process_control(&mut self) {
++        let Some(mem) = self.common.mem().cloned() else {
++            return;
++        };
++        let mut used = false;
++        {
++            let mut gpu = self.common.display.gpu.lock().unwrap();
++            loop {
++                let head = match self.common.queues[0].pop() {
++                    Ok(Some(head)) => head,
++                    Ok(None) => break,
++                    Err(e) => {
++                        error!("display: {e}");
++                        break;
++                    }
++                };
++                let index = head.index;
++                let mut request = Vec::new();
++                let mut writable = Vec::new();
++                for desc in head {
++                    if desc.is_write_only() {
++                        writable.push(desc);
++                        continue;
++                    }
++                    let len = desc.len as usize;
++                    if request.len() + len > gpu::MAX_REQUEST {
++                        continue;
++                    }
++                    let start = request.len();
++                    request.resize(start + len, 0);
++                    if mem.read_slice(&mut request[start..], desc.addr).is_err() {
++                        request.truncate(start);
++                    }
++                }
++                let mut response = Vec::new();
++                gpu.process(&Memory(&mem), &request, &mut response);
++                let mut written = 0;
++                for desc in writable {
++                    if written == response.len() {
++                        break;
++                    }
++                    let n = (desc.len as usize).min(response.len() - written);
++                    if mem
++                        .write_slice(&response[written..written + n], desc.addr)
++                        .is_err()
++                    {
++                        break;
++                    }
++                    written += n;
++                }
++                if let Err(e) =
++                    self.common.queues[0].add_used(index, u32::try_from(written).unwrap_or(0))
++                {
++                    error!("display: {e}");
++                    break;
++                }
++                used = true;
++            }
++            if gpu.has_notices() {
++                self.common.display.notify();
++            }
++        }
++        self.common.queues[0].advance_used_ring_idx();
++        if used {
++            self.common.signal(VirtioInterruptType::Queue(0));
++        }
++    }
++
++    fn process_cursor(&mut self) {
++        let Some(mem) = self.common.mem().cloned() else {
++            return;
++        };
++        let mut used = false;
++        {
++            let mut gpu = self.common.display.gpu.lock().unwrap();
++            loop {
++                let head = match self.common.queues[1].pop() {
++                    Ok(Some(head)) => head,
++                    Ok(None) => break,
++                    Err(e) => {
++                        error!("display: {e}");
++                        break;
++                    }
++                };
++                let index = head.index;
++                if let Some(desc) = head.into_iter().find(|d| !d.is_write_only()) {
++                    let mut request = vec![0u8; (desc.len as usize).min(64)];
++                    if mem.read_slice(&mut request, desc.addr).is_ok() {
++                        gpu.process_cursor(&Memory(&mem), &request);
++                    }
++                }
++                if let Err(e) = self.common.queues[1].add_used(index, 0) {
++                    error!("display: {e}");
++                    break;
++                }
++                used = true;
++            }
++            if gpu.has_notices() {
++                self.common.display.notify();
++            }
++        }
++        self.common.queues[1].advance_used_ring_idx();
++        if used {
++            self.common.signal(VirtioInterruptType::Queue(1));
++        }
++    }
++
++    fn service(&mut self) {
++        let Some(mem) = self.common.mem() else {
++            return;
++        };
++        let mut gpu = self.common.display.gpu.lock().unwrap();
++        let config_changed = gpu.service(&Memory(mem));
++        if gpu.has_notices() {
++            self.common.display.notify();
++        }
++        drop(gpu);
++        if config_changed {
++            self.common.signal(VirtioInterruptType::Config);
++        }
++    }
++}
++
++impl VirtioDevice for Gpu {
++    impl_device_type!(VirtioDeviceType::Gpu);
++    impl_virtio_common!();
++
++    fn read_config(&self, offset: u64, data: &mut [u8]) {
++        self.common
++            .display
++            .gpu
++            .lock()
++            .unwrap()
++            .read_config(offset, data);
++    }
++
++    fn write_config(&mut self, offset: u64, data: &[u8]) {
++        self.common
++            .display
++            .gpu
++            .lock()
++            .unwrap()
++            .write_config(offset, data);
++    }
++
++    fn activate(
++        &mut self,
++        mem: GuestMemoryMmap,
++        interrupt: Arc<dyn VirtioInterrupt>,
++    ) -> Result<(), ActivateError> {
++        self.common.activate(mem, interrupt)?;
++        self.common.display.set_gpu_active(true);
++        Ok(())
++    }
++}
++
++impl MutEventSubscriber for Gpu {
++    fn init(&mut self, ops: &mut EventOps) {
++        self.common.init(ops);
++        if self.common.device_state.is_activated() {
++            // A subscription or resize that came before the restore finished.
++            let _ = self.common.host_evt.write(1);
++        }
++    }
++
++    fn process(&mut self, events: Events, ops: &mut EventOps) {
++        match self.common.event(events, ops) {
++            Some(QUEUE_0) => self.process_control(),
++            Some(QUEUE_1) => self.process_cursor(),
++            Some(HOST) => self.service(),
++            _ => {}
++        }
++    }
++}
++
++#[derive(Debug)]
++pub struct Input {
++    common: Common,
++    kind: Kind,
++}
++
++impl Input {
++    fn dev_id(&self) -> &str {
++        match self.kind {
++            Kind::Keyboard => KEYBOARD_DEV_ID,
++            Kind::Tablet => TABLET_DEV_ID,
++        }
++    }
++
++    pub fn save(&self) -> DisplayDeviceState {
++        DisplayDeviceState::Input {
++            virtio_state: VirtioDeviceState::from_device(self),
++            input: self.common.display.inputs[self.kind.index()]
++                .lock()
++                .unwrap()
++                .state(),
++        }
++    }
++
++    /// Moves queued host events into the buffers the guest has posted.
++    fn deliver(&mut self) {
++        let Some(mem) = self.common.mem().cloned() else {
++            return;
++        };
++        let mut used = false;
++        {
++            let mut input = self.common.display.inputs[self.kind.index()]
++                .lock()
++                .unwrap();
++            while let Some(event) = input.peek() {
++                let head = match self.common.queues[0].pop() {
++                    Ok(Some(head)) => head,
++                    Ok(None) => break,
++                    Err(e) => {
++                        error!("display: {e}");
++                        break;
++                    }
++                };
++                let index = head.index;
++                let mut written = 0;
++                if let Some(desc) = head
++                    .into_iter()
++                    .find(|d| d.is_write_only() && d.len as usize >= input::EVENT_SIZE)
++                    && mem.write_slice(&event.to_bytes(), desc.addr).is_ok()
++                {
++                    written = u32::try_from(input::EVENT_SIZE).unwrap_or(0);
++                }
++                if let Err(e) = self.common.queues[0].add_used(index, written) {
++                    error!("display: {e}");
++                    break;
++                }
++                input.pop();
++                used = true;
++            }
++        }
++        self.common.queues[0].advance_used_ring_idx();
++        if used {
++            self.common.signal(VirtioInterruptType::Queue(0));
++        }
++    }
++
++    /// LED state from the guest, which nothing shows.
++    fn drain_status(&mut self) {
++        let mut used = false;
++        loop {
++            match self.common.queues[1].pop() {
++                Ok(Some(head)) => {
++                    if self.common.queues[1].add_used(head.index, 0).is_err() {
++                        break;
++                    }
++                    used = true;
++                }
++                Ok(None) => break,
++                Err(e) => {
++                    error!("display: {e}");
++                    break;
++                }
++            }
++        }
++        self.common.queues[1].advance_used_ring_idx();
++        if used {
++            self.common.signal(VirtioInterruptType::Queue(1));
++        }
++    }
++}
++
++impl VirtioDevice for Input {
++    impl_device_type!(VirtioDeviceType::Input);
++    impl_virtio_common!();
++
++    fn read_config(&self, offset: u64, data: &mut [u8]) {
++        self.common.display.inputs[self.kind.index()]
++            .lock()
++            .unwrap()
++            .read_config(offset, data);
++    }
++
++    fn write_config(&mut self, offset: u64, data: &[u8]) {
++        self.common.display.inputs[self.kind.index()]
++            .lock()
++            .unwrap()
++            .write_config(offset, data);
++    }
++
++    fn activate(
++        &mut self,
++        mem: GuestMemoryMmap,
++        interrupt: Arc<dyn VirtioInterrupt>,
++    ) -> Result<(), ActivateError> {
++        self.common.activate(mem, interrupt)
++    }
++
++    fn prepare_save(&mut self) {
++        self.common.display.inputs[self.kind.index()]
++            .lock()
++            .unwrap()
++            .clear_pending();
++    }
++}
++
++impl MutEventSubscriber for Input {
++    fn init(&mut self, ops: &mut EventOps) {
++        self.common.init(ops);
++    }
++
++    fn process(&mut self, events: Events, ops: &mut EventOps) {
++        match self.common.event(events, ops) {
++            Some(QUEUE_0) | Some(HOST) => self.deliver(),
++            Some(QUEUE_1) => self.drain_status(),
++            _ => {}
++        }
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/mod.rs b/src/vmm/src/devices/virtio/mod.rs
+index b17db5b..376f0e7 100644
+--- a/src/vmm/src/devices/virtio/mod.rs
++++ b/src/vmm/src/devices/virtio/mod.rs
+@@ -15,6 +15,7 @@ use crate::devices::virtio::net::TapError;
+ pub mod balloon;
+ pub mod block;
+ pub mod device;
++pub mod display;
+ pub mod generated;
+ mod iov_deque;
+ pub mod iovec;
+diff --git a/src/vmm/src/devices/virtio/transport/mmio.rs b/src/vmm/src/devices/virtio/transport/mmio.rs
+index 9c51960..ac671c1 100644
+--- a/src/vmm/src/devices/virtio/transport/mmio.rs
++++ b/src/vmm/src/devices/virtio/transport/mmio.rs
+@@ -280,6 +280,8 @@ impl BusDevice for MmioTransport {
+                         }
+                     }
+                     0x70 => self.device_status,
++                    // No shared memory regions: a length of all ones says so.
++                    0xb0..=0xbc => 0xffff_ffff,
+                     0xfc => self.config_generation,
+                     _ => {
+                         warn!("unknown virtio mmio register read: {:#x}", offset);
+@@ -344,6 +346,7 @@ impl BusDevice for MmioTransport {
+                     0x94 => self.update_queue_field(|q| hi(&mut q.avail_ring_address, v)),
+                     0xa0 => self.update_queue_field(|q| lo(&mut q.used_ring_address, v)),
+                     0xa4 => self.update_queue_field(|q| hi(&mut q.used_ring_address, v)),
++                    0xac => {}
+                     _ => {
+                         warn!("unknown virtio mmio register write: {:#x}", offset);
+                     }
+diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
+index 98884fd..f714476 100644
+--- a/src/vmm/src/lib.rs
++++ b/src/vmm/src/lib.rs
+@@ -137,6 +137,7 @@ use crate::devices::virtio::balloon::{
+ use crate::devices::virtio::block::BlockError;
+ use crate::devices::virtio::block::device::Block;
+ use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
++use crate::devices::virtio::display::Gpu;
+ use crate::devices::virtio::mem::device::VirtioMem;
+ use crate::devices::virtio::mem::{VIRTIO_MEM_DEV_ID, VirtioMemError, VirtioMemStatus};
+ use crate::devices::virtio::net::Net;
+@@ -351,6 +352,7 @@ impl Vmm {
+         let mut vsock = None;
+         let mut entropy = None;
+         let mut memory_hotplug = None;
++        let mut display = None;
+         let mut mmds_ipv4_address = None;
+         let mut mmds_ref = None;
+ 
+@@ -398,6 +400,12 @@ impl Vmm {
+                         memory_hotplug = Some(MemoryHotplugConfig::from(m));
+                     }
+                 }
++                VirtioDeviceType::Gpu => {
++                    if let Some(g) = device.as_any().downcast_ref::<Gpu>() {
++                        display = Some(g.config().clone());
++                    }
++                }
++                VirtioDeviceType::Input => {}
+             });
+ 
+         let mmds_config = mmds_ref.map(|mmds| {
+@@ -429,6 +437,7 @@ impl Vmm {
+             // serial_config is marked serde(skip) so that it doesnt end up in snapshots
+             serial_config: None,
+             memory_hotplug,
++            display,
+         }
+     }
+ 
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index feb53c0..6122df7 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -26,6 +26,7 @@ use crate::cpu_config::x86_64::cpuid::CpuidTrait;
+ #[cfg(target_arch = "x86_64")]
+ use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
+ use crate::device_manager::{DevicePersistError, DevicesState};
++use crate::devices::virtio::display::DisplayDeviceState;
+ use crate::logger::{info, warn};
+ use crate::resources::VmResources;
+ use crate::seccomp::BpfThreadMap;
+@@ -98,6 +99,21 @@ pub struct MicrovmState {
+     pub device_states: DevicesState,
+ }
+ 
++/// The display devices' states, kept out of [`MicrovmState`].
++#[derive(Debug, Serialize, Deserialize)]
++struct DisplayStates {
++    mmio: Vec<crate::device_manager::persist::VirtioDeviceState<DisplayDeviceState>>,
++    pci: Vec<crate::device_manager::pci_mngr::VirtioDeviceState<DisplayDeviceState>>,
++}
++
++/// What a snapshot of a VM with a display holds: its state, then its display
++/// devices'. One without a display holds a [`MicrovmState`] alone.
++#[derive(Debug, Serialize, Deserialize)]
++struct DisplayedMicrovmState<S> {
++    state: S,
++    display: DisplayStates,
++}
++
+ /// This describes the mapping between Firecracker base virtual address and
+ /// offset in the buffer or file backend for a guest memory region. It is used
+ /// to tell an external process/thread where to populate the guest memory data
+@@ -202,8 +218,27 @@ fn snapshot_state_to_file(
+         .open(snapshot_path)
+         .map_err(|err| SnapshotBackingFile("open", err))?;
+ 
+-    let snapshot = Snapshot::new(microvm_state);
+-    snapshot.save(&mut snapshot_file)?;
++    let display = DisplayStates {
++        mmio: microvm_state
++            .device_states
++            .mmio_state
++            .display_devices
++            .clone(),
++        pci: microvm_state
++            .device_states
++            .pci_state
++            .display_devices
++            .clone(),
++    };
++    if display.mmio.is_empty() && display.pci.is_empty() {
++        Snapshot::new(microvm_state).save(&mut snapshot_file)?;
++    } else {
++        Snapshot::new(DisplayedMicrovmState {
++            state: microvm_state,
++            display,
++        })
++        .save(&mut snapshot_file)?;
++    }
+     snapshot_file
+         .flush()
+         .map_err(|err| SnapshotBackingFile("flush", err))?;
+@@ -491,10 +526,21 @@ pub enum SnapshotStateFromFileError {
+ fn snapshot_state_from_file(
+     snapshot_path: &Path,
+ ) -> Result<MicrovmState, SnapshotStateFromFileError> {
+-    let mut snapshot_reader = File::open(snapshot_path)?;
+-    let snapshot = Snapshot::load(&mut snapshot_reader)?;
+-
+-    Ok(snapshot.data)
++    let buf = std::fs::read(snapshot_path)?;
++    // bitcode decodes a buffer whole, so a snapshot that carries display
++    // states never reads as one that does not, nor the other way round.
++    let err = match Snapshot::<MicrovmState>::load(&mut buf.as_slice()) {
++        Ok(snapshot) => return Ok(snapshot.data),
++        Err(err) => err,
++    };
++    let Ok(snapshot) = Snapshot::<DisplayedMicrovmState<MicrovmState>>::load(&mut buf.as_slice())
++    else {
++        return Err(err.into());
++    };
++    let DisplayedMicrovmState { mut state, display } = snapshot.data;
++    state.device_states.mmio_state.display_devices = display.mmio;
++    state.device_states.pci_state.display_devices = display.pci;
++    Ok(state)
+ }
+ 
+ /// Error type for [`guest_memory_from_file`].
+diff --git a/src/vmm/src/resources.rs b/src/vmm/src/resources.rs
+index 6425417..45f3d43 100644
+--- a/src/vmm/src/resources.rs
++++ b/src/vmm/src/resources.rs
+@@ -21,6 +21,7 @@ use crate::vmm_config::balloon::*;
+ use crate::vmm_config::boot_source::{
+     BootConfig, BootSource, BootSourceConfig, BootSourceConfigError,
+ };
++use crate::vmm_config::display::{DisplayConfig, DisplayConfigError};
+ use crate::vmm_config::drive::*;
+ use crate::vmm_config::entropy::*;
+ use crate::vmm_config::instance_info::InstanceInfo;
+@@ -68,6 +69,8 @@ pub enum ResourcesError {
+     PmemConfig(#[from] PmemConfigError),
+     /// Memory hotplug config error: {0}
+     MemoryHotplugConfig(#[from] MemoryHotplugConfigError),
++    /// Display config error: {0}
++    DisplayConfig(#[from] DisplayConfigError),
+ }
+ 
+ #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+@@ -100,6 +103,8 @@ pub struct VmmConfig {
+     #[serde(skip)]
+     pub serial_config: Option<SerialConfig>,
+     pub memory_hotplug: Option<MemoryHotplugConfig>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub display: Option<DisplayConfig>,
+ }
+ 
+ /// A data structure that encapsulates the device configurations
+@@ -124,6 +129,8 @@ pub struct VmResources {
+     pub pmem: PmemBuilder,
+     /// The memory hotplug configuration.
+     pub memory_hotplug: Option<MemoryHotplugConfig>,
++    /// The display configuration.
++    pub display: Option<DisplayConfig>,
+     /// The optional Mmds data store.
+     // This is initialised on demand (if ever used), so that we don't allocate it unless it's
+     // actually used.
+@@ -239,6 +246,10 @@ impl VmResources {
+             resources.set_memory_hotplug_config(memory_hotplug_config)?;
+         }
+ 
++        if let Some(display_config) = vmm_config.display {
++            resources.set_display_config(display_config)?;
++        }
++
+         Ok(resources)
+     }
+ 
+@@ -404,6 +415,13 @@ impl VmResources {
+         Ok(())
+     }
+ 
++    /// Sets the display configuration.
++    pub fn set_display_config(&mut self, config: DisplayConfig) -> Result<(), DisplayConfigError> {
++        config.validate()?;
++        self.display = Some(config);
++        Ok(())
++    }
++
+     /// Setter for mmds config.
+     pub fn set_mmds_config(
+         &mut self,
+@@ -553,6 +571,7 @@ impl From<&VmResources> for VmmConfig {
+             // serial_config is marked serde(skip) so that it doesnt end up in snapshots.
+             serial_config: None,
+             memory_hotplug: resources.memory_hotplug.clone(),
++            display: resources.display.clone(),
+         }
+     }
+ }
+@@ -669,6 +688,7 @@ mod tests {
+             serial_out_path: None,
+             serial_rate_limiter_cfg: None,
+             memory_hotplug: Default::default(),
++            display: None,
+         }
+     }
+ 
+diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
+index 7693b30..8957640 100644
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -29,6 +29,7 @@ use crate::vmm_config::balloon::{
+     BalloonUpdateStatsConfig,
+ };
+ use crate::vmm_config::boot_source::{BootSourceConfig, BootSourceConfigError};
++use crate::vmm_config::display::{DisplayConfig, DisplayConfigError};
+ use crate::vmm_config::drive::{BlockDeviceConfig, BlockDeviceUpdateConfig, DriveError};
+ use crate::vmm_config::entropy::{EntropyDeviceConfig, EntropyDeviceError};
+ use crate::vmm_config::instance_info::InstanceInfo;
+@@ -124,6 +125,9 @@ pub enum VmmAction {
+     /// Set the memory hotplug device using `MemoryHotplugConfig` as input. This action can only be
+     /// called before the microVM has booted.
+     SetMemoryHotplugDevice(MemoryHotplugConfig),
++    /// Set the display using `DisplayConfig` as input. This action can only be called before
++    /// the microVM has booted.
++    SetDisplay(DisplayConfig),
+     /// Updates the memory hotplug device using `MemoryHotplugConfigUpdate` as input. This action
+     /// can only be called after the microVM has booted.
+     UpdateMemoryHotplugSize(MemoryHotplugSizeUpdate),
+@@ -178,6 +182,8 @@ pub enum VmmActionError {
+     MemoryHotplugConfig(#[from] MemoryHotplugConfigError),
+     /// Memory hotplug update error: {0}
+     MemoryHotplugUpdate(VmmError),
++    /// Display config error: {0}
++    DisplayConfig(#[from] DisplayConfigError),
+     /// Internal VMM error: {0}
+     InternalVmm(#[from] VmmError),
+     /// Load snapshot error: {0}
+@@ -499,6 +505,7 @@ impl<'a> PrebootApiController<'a> {
+             UpdateMachineConfiguration(config) => self.update_machine_config(config),
+             SetEntropyDevice(config) => self.set_entropy_device(config),
+             SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
++            SetDisplay(config) => self.set_display(config),
+             // Operations not allowed pre-boot.
+             CreateSnapshot(_)
+             | FlushMetrics
+@@ -622,6 +629,12 @@ impl<'a> PrebootApiController<'a> {
+         Ok(VmmData::Empty)
+     }
+ 
++    fn set_display(&mut self, cfg: DisplayConfig) -> Result<VmmData, VmmActionError> {
++        self.boot_path = true;
++        self.vm_resources.set_display_config(cfg)?;
++        Ok(VmmData::Empty)
++    }
++
+     // On success, this command will end the pre-boot stage and this controller
+     // will be replaced by a runtime controller.
+     fn start_microvm(&mut self) -> Result<VmmData, VmmActionError> {
+@@ -856,6 +869,7 @@ impl RuntimeApiController {
+             | SetMmdsConfiguration(_)
+             | SetEntropyDevice(_)
+             | SetMemoryHotplugDevice(_)
++            | SetDisplay(_)
+             | StartMicroVm
+             | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
+         }
+diff --git a/src/vmm/src/vmm_config/display.rs b/src/vmm/src/vmm_config/display.rs
+new file mode 100644
+index 0000000..db5f8b4
+--- /dev/null
++++ b/src/vmm/src/vmm_config/display.rs
+@@ -0,0 +1,33 @@
++// Copyright 2026 Pixec
++// SPDX-License-Identifier: Apache-2.0
++
++use serde::{Deserialize, Serialize};
++
++/// A display with a keyboard and a tablet, served on `socket`.
++#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct DisplayConfig {
++    /// Preferred width in pixels.
++    pub width: u32,
++    /// Preferred height in pixels.
++    pub height: u32,
++    /// Where the display socket is created, relative to the working directory.
++    pub socket: String,
++}
++
++/// Errors in a display configuration.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum DisplayConfigError {
++    /// {0}x{1} is not a mode the display can have
++    InvalidMode(u32, u32),
++}
++
++impl DisplayConfig {
++    /// Validates the configuration.
++    pub fn validate(&self) -> Result<(), DisplayConfigError> {
++        match burrow_display::is_valid_mode(self.width, self.height) {
++            true => Ok(()),
++            false => Err(DisplayConfigError::InvalidMode(self.width, self.height)),
++        }
++    }
++}
+diff --git a/src/vmm/src/vmm_config/mod.rs b/src/vmm/src/vmm_config/mod.rs
+index b67a486..71ae1fa 100644
+--- a/src/vmm/src/vmm_config/mod.rs
++++ b/src/vmm/src/vmm_config/mod.rs
+@@ -16,6 +16,8 @@ use crate::vmm_config::pmem::PmemConfig;
+ pub mod balloon;
+ /// Wrapper for configuring the microVM boot source.
+ pub mod boot_source;
++/// Wrapper for configuring the display device.
++pub mod display;
+ /// Wrapper for configuring the block devices.
+ pub mod drive;
+ /// Wrapper for configuring the entropy device attached to the microVM.

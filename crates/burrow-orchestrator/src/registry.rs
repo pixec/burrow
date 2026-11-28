@@ -268,7 +268,8 @@ pub fn version_of<'a>(info: &'a NodeInfo, hypervisor: &str) -> &'a str {
 /// `arch`. Empty wants accept anything.
 pub fn can_restore(info: &NodeInfo, arch: &str, hypervisor: &str, version: &str) -> bool {
     (arch.is_empty() || info.arch == arch)
-        && (version.is_empty() || version_of(info, hypervisor) == version)
+        && (version.is_empty()
+            || burrow_common::hypervisor::restores_under(version, version_of(info, hypervisor)))
         && offers(info, hypervisor)
 }
 
@@ -1074,7 +1075,10 @@ impl NodeRegistry {
             .filter(|e| {
                 (want.arch.is_empty() || e.info.arch == want.arch)
                     && (want.hypervisor_version.is_empty()
-                        || version_of(&e.info, &want.hypervisor) == want.hypervisor_version)
+                        || burrow_common::hypervisor::restores_under(
+                            &want.hypervisor_version,
+                            version_of(&e.info, &want.hypervisor),
+                        ))
             })
             .collect();
         if compatible.is_empty() {
@@ -1828,12 +1832,13 @@ mod tests {
     }
 
     /// A snapshot fetched from the object store only restores under the
-    /// Firecracker and architecture that wrote it, so placement of one is
-    /// limited to nodes that match, whatever their capacity.
+    /// Firecracker and architecture that wrote it, or Burrow's build of that
+    /// release, so placement of one is limited to nodes that match, whatever
+    /// their capacity.
     #[test]
     fn a_snapshot_is_placed_only_on_a_node_that_can_restore_it() {
         let registry = registry(&[("a", status(&[], &[], 9999)), ("b", status(&[], &[], 1000))]);
-        for (id, version) in [("a", "v1.15.0"), ("b", "v1.16.1")] {
+        for (id, version) in [("a", "v1.15.0"), ("b", "v1.16.1+burrow")] {
             registry.heartbeat(
                 id,
                 status(&[], &[], if id == "a" { 9999 } else { 1000 }),
@@ -1856,6 +1861,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(registry.place_for(&want).unwrap(), "b");
+        let burrow = Placement {
+            hypervisor_version: "v1.16.1+burrow".into(),
+            ..want.clone()
+        };
+        assert_eq!(registry.place_for(&burrow).unwrap(), "b");
         let none = registry.place_for(&Placement {
             hypervisor_version: "v2.0.0".into(),
             ..want

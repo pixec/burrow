@@ -35,6 +35,14 @@ impl Hypervisor {
     }
 }
 
+/// Whether a VMM reporting version `running` restores a snapshot that one
+/// reporting `written` took. Burrow's Firecracker, `<release>+burrow`, lays a
+/// snapshot without a display out as the stock `<release>` does, and a stock
+/// release never took one with a display.
+pub fn restores_under(written: &str, running: &str) -> bool {
+    written == running || running.strip_suffix("+burrow") == Some(written)
+}
+
 /// Host page tables over guest memory, per GiB of guest: KVM's stage-2
 /// tables and the VMM's own mapping of it, 8 bytes per 4 KiB page each.
 /// Measured 4 MiB per GiB under Firecracker, which tracks dirty pages and so
@@ -274,6 +282,15 @@ impl std::fmt::Display for GuestOs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn burrows_firecracker_restores_its_release_and_not_the_reverse() {
+        assert!(restores_under("v1.16.1", "v1.16.1"));
+        assert!(restores_under("v1.16.1", "v1.16.1+burrow"));
+        assert!(restores_under("v1.16.1+burrow", "v1.16.1+burrow"));
+        assert!(!restores_under("v1.16.1+burrow", "v1.16.1"));
+        assert!(!restores_under("v1.15.0", "v1.16.1+burrow"));
+    }
 
     #[test]
     fn an_override_only_raises_a_guests_agent_timeout() {

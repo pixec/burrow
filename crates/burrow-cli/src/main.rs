@@ -303,8 +303,8 @@ enum Command {
         #[arg(long)]
         kernel: Option<String>,
         /// Give each sandbox of the template a display of this resolution,
-        /// as WIDTHxHEIGHT, with a keyboard and a tablet. Cloud Hypervisor
-        /// only; the kernel defaults to one with virtio-gpu built in.
+        /// as WIDTHxHEIGHT, with a keyboard and a tablet. The kernel defaults
+        /// to one with virtio-gpu built in.
         #[arg(long, value_parser = parse_resolution)]
         display: Option<common::Display>,
     },
@@ -1781,8 +1781,8 @@ enum TemplatesCommand {
         #[arg(long)]
         kernel: Option<String>,
         /// Give each sandbox of the template a display of this resolution,
-        /// as WIDTHxHEIGHT, with a keyboard and a tablet. Cloud Hypervisor
-        /// only; the kernel defaults to one with virtio-gpu built in.
+        /// as WIDTHxHEIGHT, with a keyboard and a tablet. The kernel defaults
+        /// to one with virtio-gpu built in.
         #[arg(long, value_parser = parse_resolution)]
         display: Option<common::Display>,
     },

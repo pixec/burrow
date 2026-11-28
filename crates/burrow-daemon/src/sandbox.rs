@@ -12824,7 +12824,11 @@ impl SandboxManager {
             }
         }
         if manifest.arch != std::env::consts::ARCH
-            || (!boots && manifest.hypervisor_version != self.config.version(hypervisor))
+            || (!boots
+                && !burrow_common::hypervisor::restores_under(
+                    &manifest.hypervisor_version,
+                    self.config.version(hypervisor),
+                ))
         {
             return Err(Status::failed_precondition(format!(
                 "sandbox {id} was stored on {} under {hypervisor} {} and cannot restore on this \
