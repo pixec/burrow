@@ -88,6 +88,14 @@ struct Args {
     /// under --data-dir, created on first start.
     #[arg(long, env = "BURROW_SECRETS_KEY_FILE")]
     secrets_key_file: Option<std::path::PathBuf>,
+    /// The cluster key every sandbox's, snapshot's and volume's data key is
+    /// derived from, which seals guest data at rest: suspended memory on
+    /// nodes and everything with guest data in the object store. Every
+    /// replica must use the same one, so with several, mount it from one
+    /// place. Defaults to `data.key` under --data-dir, created on first
+    /// start. Losing it loses every sandbox's stored state: back it up.
+    #[arg(long, env = "BURROW_DATA_KEY_FILE")]
+    data_key_file: Option<std::path::PathBuf>,
     /// Ed25519 key, PKCS#8 PEM, that Access tokens are signed with. Every
     /// replica must use the same one, so with several, mount it from one
     /// place. Defaults to `access.key` under --data-dir, created on first
@@ -182,6 +190,8 @@ pub struct OrchestratorState {
     /// Credentials Kits ask for by service name, encrypted at rest. `None`
     /// without a durable store, in which case no secret can be bound.
     pub secrets: Option<secrets::Secrets>,
+    /// Derives the data keys nodes seal guest data at rest with.
+    pub data_key: Arc<burrow_common::datakey::ClusterKey>,
     /// Signs Access tokens. `None` when the key could not be opened, and
     /// then IssueAccess is refused and exec and files go through here.
     pub access: Option<burrow_common::access::Signer>,
@@ -599,6 +609,39 @@ impl NodeRegistry for NodeRegistryService {
             .await
             .map_err(|err| Status::unavailable(format!("recording events: {err}")))?;
         Ok(Response::new(nodepb::PushEventsResponse { committed_seq }))
+    }
+
+    async fn data_keys(
+        &self,
+        req: Request<nodepb::DataKeysRequest>,
+    ) -> Result<Response<nodepb::DataKeysResponse>, Status> {
+        let req = req.into_inner();
+        if req.node_id.is_empty() {
+            return Err(Status::invalid_argument("node_id is required"));
+        }
+        let keys = req
+            .refs
+            .into_iter()
+            .map(|r| {
+                let kind = burrow_common::datakey::Kind::parse(&r.kind).ok_or_else(|| {
+                    Status::invalid_argument(format!("{:?} is not a kind of data key", r.kind))
+                })?;
+                if r.id.is_empty() {
+                    return Err(Status::invalid_argument("a data key needs an id"));
+                }
+                let key = self.0.data_key.derive(kind, &r.id);
+                Ok(nodepb::DataKey {
+                    key: key.as_bytes().to_vec(),
+                    r#ref: Some(r),
+                })
+            })
+            .collect::<Result<Vec<_>, Status>>()?;
+        tracing::debug!(
+            node_id = req.node_id,
+            keys = keys.len(),
+            "handed out data keys"
+        );
+        Ok(Response::new(nodepb::DataKeysResponse { keys }))
     }
 }
 
@@ -1055,6 +1098,16 @@ async fn run(args: Args) -> anyhow::Result<()> {
         None => anyhow::bail!("the orchestrator has no store"),
     };
 
+    let data_key = Arc::new(
+        burrow_common::datakey::ClusterKey::open(
+            &args
+                .data_key_file
+                .clone()
+                .unwrap_or_else(|| args.data_dir.join("data.key")),
+        )
+        .context("opening the cluster data key")?,
+    );
+
     let access_key = args
         .access_key_file
         .clone()
@@ -1089,6 +1142,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         events: events::EventLog::new(store.clone()),
         store: store.clone(),
         control_plane_hosts: std::sync::Mutex::new(Vec::new()),
+        data_key,
         secrets,
         access,
         access_trusted,
@@ -1178,4 +1232,56 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .serve(args.listen)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every replica derives the same key for the same thing, and a node is
+    /// handed exactly the keys it asked for.
+    #[tokio::test]
+    async fn nodes_are_handed_the_data_keys_they_ask_for() {
+        let api = crate::api::tests::replica(sandboxes::SandboxRegistry::in_memory().await);
+        let registry = NodeRegistryService(Arc::clone(&api.0));
+        let refs = vec![
+            nodepb::DataKeyRef {
+                kind: "sandbox".into(),
+                id: "sbx_1".into(),
+            },
+            nodepb::DataKeyRef {
+                kind: "snapshot".into(),
+                id: "snp_1".into(),
+            },
+        ];
+        let keys = registry
+            .data_keys(Request::new(nodepb::DataKeysRequest {
+                node_id: "node_1".into(),
+                refs: refs.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .keys;
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].r#ref.as_ref(), Some(&refs[0]));
+        let derived = api
+            .0
+            .data_key
+            .derive(burrow_common::datakey::Kind::Sandbox, "sbx_1");
+        assert_eq!(keys[0].key, derived.as_bytes());
+        assert_ne!(keys[0].key, keys[1].key);
+
+        let refused = registry
+            .data_keys(Request::new(nodepb::DataKeysRequest {
+                node_id: "node_1".into(),
+                refs: vec![nodepb::DataKeyRef {
+                    kind: "template".into(),
+                    id: "t".into(),
+                }],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    }
 }

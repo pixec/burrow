@@ -239,6 +239,8 @@ pub struct NodeConfig {
     /// Seals the brokered credentials of a sandbox stored in `object_store`,
     /// shared by every node so whichever adopts it can open them.
     pub store_vault: Option<Arc<burrow_common::vault::Vault>>,
+    /// The data keys guest data at rest is sealed with, from the orchestrator.
+    pub data_keys: Arc<crate::keys::DataKeys>,
     /// What `firecracker_bin` reports, recorded on every snapshot: guest state
     /// only restores under the Firecracker that wrote it.
     pub firecracker_version: String,
@@ -3880,10 +3882,11 @@ impl SandboxManager {
                     .into_iter()
                     .map(|h| (h, config.version(h).to_string()))
                     .collect(),
+                Arc::clone(&config.data_keys),
             )),
             volumes: Arc::new(
                 crate::volume::VolumeStore::new(&config.data_dir)
-                    .with_object_store(config.object_store.clone()),
+                    .with_object_store(config.object_store.clone(), Arc::clone(&config.data_keys)),
             ),
             events: tokio::sync::broadcast::channel(1024).0,
             delivery: Arc::new(crate::delivery::Delivery::new(config.event_delivery)),
@@ -9923,6 +9926,11 @@ impl SandboxManager {
         &self.volumes
     }
 
+    /// The data keys guest data at rest is sealed with.
+    pub fn data_keys(&self) -> &Arc<crate::keys::DataKeys> {
+        &self.config.data_keys
+    }
+
     /// Takes a sandbox's state and keeps it as a snapshot object.
     ///
     /// The sandbox goes on running. A running source is checkpointed first so
@@ -11893,6 +11901,12 @@ impl SandboxManager {
         let Some(mut draft) = self.draft_manifest(sandbox, previous.as_ref()).await? else {
             return Ok(false);
         };
+        let store = &store.sealed(
+            self.config
+                .data_keys
+                .get(burrow_common::datakey::Kind::Sandbox, sandbox.id())
+                .await?,
+        );
         draft.tpm_digest = self.store_tpm(store, sandbox, None).await?;
         let uploaded = tokio::select! {
             () = token.cancelled() => return Ok(false),
@@ -11943,6 +11957,12 @@ impl SandboxManager {
             .map_err(|err| Status::internal(format!("capturing the disk: {err}")))?;
         let stamp = crate::durable::Stamp::of(&sandbox.disk_path())
             .map_err(|err| Status::internal(format!("reading the disk: {err}")))?;
+        let store = &store.sealed(
+            self.config
+                .data_keys
+                .get(burrow_common::datakey::Kind::Sandbox, sandbox.id())
+                .await?,
+        );
         let image = self.disk_image_of(sandbox).await;
         let uploaded = crate::durable::upload_disk_checkpoint(
             store,
@@ -12187,7 +12207,21 @@ impl SandboxManager {
         let Some(memory) = sandbox.layout().memory else {
             return;
         };
-        match crate::chunks::Hydrator::resume(store.clone(), &workdir.join(memory)) {
+        let path = workdir.join(memory);
+        let is_filling = crate::chunks::marker_path(&path).exists();
+        let resumed = match is_filling {
+            false => None,
+            true => match self
+                .config
+                .data_keys
+                .get(burrow_common::datakey::Kind::Sandbox, sandbox.id())
+                .await
+            {
+                Ok(key) => crate::chunks::Hydrator::resume(store.sealed(key), &path),
+                Err(err) => Some(Err(std::io::Error::other(err.message().to_string()))),
+            },
+        };
+        match resumed {
             Some(Ok(hydrator)) => {
                 hydrator.start();
                 *sandbox.durable.hydration.lock().unwrap() = Some(hydrator);
@@ -12584,6 +12618,12 @@ impl SandboxManager {
             Status::failed_precondition("this node has no object store to adopt sandboxes from")
         })?;
         let id = record.id.clone();
+        let store = &store.sealed(
+            self.config
+                .data_keys
+                .get(burrow_common::datakey::Kind::Sandbox, &id)
+                .await?,
+        );
         let releasing = self.releasing.lock().unwrap().get(&id).cloned();
         if let Some(gate) = releasing {
             drop(gate.lock().await);
@@ -13257,6 +13297,12 @@ impl SandboxManager {
         let Some(store) = self.config.object_store.clone() else {
             return Ok(());
         };
+        let store = store.sealed(
+            self.config
+                .data_keys
+                .get(burrow_common::datakey::Kind::Sandbox, sandbox.id())
+                .await?,
+        );
         self.require_vmm(sandbox).await?;
         let is_memory = sandbox.lifetime().is_memory_checkpointed
             && sandbox.layout().memory.is_some()
@@ -14403,6 +14449,7 @@ pub(crate) mod tests {
                 },
                 object_store: None,
                 store_vault: None,
+                data_keys: crate::keys::DataKeys::for_tests(),
                 firecracker_version: String::new(),
                 cloud_hypervisor_version: String::new(),
                 guest_upgrades: Vec::new(),

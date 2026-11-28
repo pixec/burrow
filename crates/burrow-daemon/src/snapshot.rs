@@ -70,7 +70,8 @@ const STAGING_PREFIX: &str = ".staging-";
 
 /// A manifest this build does not understand describes files it cannot safely
 /// restore, so the snapshot is ignored rather than guessed at.
-const MANIFEST_FORMAT: u32 = 1;
+/// 2 seals the guest data it stores under the snapshot's data key.
+const MANIFEST_FORMAT: u32 = 2;
 
 /// How long a staging directory may sit before it is read as a crash rather
 /// than a create still copying. Far longer than any snapshot takes to write.
@@ -347,6 +348,8 @@ pub struct SnapshotStore {
     /// Snapshots this node deleted on its own, expired or evicted, not yet
     /// reported to the orchestrator, which deletes their rows.
     swept: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// Seals what goes to `remote` under each snapshot's data key.
+    keys: std::sync::Arc<crate::keys::DataKeys>,
 }
 
 /// Everything a create needs from the sandbox it is snapshotting, gathered
@@ -377,6 +380,7 @@ impl SnapshotStore {
         data_dir: &Path,
         remote: Option<crate::objstore::ObjectStore>,
         versions: HashMap<burrow_vmm::Hypervisor, String>,
+        keys: std::sync::Arc<crate::keys::DataKeys>,
     ) -> Self {
         Self {
             root: data_dir.join("snapshots"),
@@ -387,11 +391,25 @@ impl SnapshotStore {
             fetching: Default::default(),
             publishing: Default::default(),
             swept: Default::default(),
+            keys,
         }
     }
 
     fn dir(&self, id: &str) -> PathBuf {
         self.root.join(id)
+    }
+
+    /// `remote`, sealing under snapshot `id`'s data key.
+    async fn sealed(
+        &self,
+        remote: &crate::objstore::ObjectStore,
+        id: &str,
+    ) -> Result<crate::objstore::ObjectStore, Status> {
+        let key = self
+            .keys
+            .get(burrow_common::datakey::Kind::Snapshot, id)
+            .await?;
+        Ok(remote.sealed(key))
     }
 
     /// Where snapshot `id` is on this node, whether or not it is there.
@@ -533,6 +551,7 @@ impl SnapshotStore {
         let Some(remote) = &self.remote else {
             return Ok(());
         };
+        let remote = &self.sealed(remote, id).await?;
         let dir = self.dir(id);
         let mut manifest = self.manifest(id).await?;
         let layout = manifest.layout()?;
@@ -549,7 +568,7 @@ impl SnapshotStore {
                 .await;
         }
 
-        let boot_digest = put_blob(remote, &dir.join(manifest.boot_file())).await?;
+        let boot_digest = put_blob(&remote.plain(), &dir.join(manifest.boot_file())).await?;
         let tpm = dir.join(crate::tpm::FILE);
         if tokio::fs::try_exists(&tpm).await.unwrap_or(false) {
             manifest.tpm_digest = put_blob(remote, &tpm).await?;
@@ -708,6 +727,7 @@ impl SnapshotStore {
                 "snapshot {id} in the object store was written by another build or is incomplete"
             )));
         }
+        let remote = &self.sealed(remote, id).await?;
         let layout = manifest.layout()?;
         let started = std::time::Instant::now();
         let dir = self.begin(id).await?;
@@ -771,7 +791,12 @@ impl SnapshotStore {
 
     /// The memory image of a snapshot that is still arriving, picking up a
     /// fill a restart interrupted.
-    fn hydrator(&self, id: &str, memory: &str) -> Result<Option<Arc<Hydrator>>, Status> {
+    fn hydrator(
+        &self,
+        id: &str,
+        memory: &str,
+        remote: Option<&crate::objstore::ObjectStore>,
+    ) -> Result<Option<Arc<Hydrator>>, Status> {
         let mut hydrators = self.hydrators.lock().unwrap();
         if let Some(hydrator) = hydrators.get(id) {
             if !hydrator.is_complete() {
@@ -780,7 +805,7 @@ impl SnapshotStore {
             hydrators.remove(id);
             return Ok(None);
         }
-        let Some(remote) = &self.remote else {
+        let Some(remote) = remote else {
             return Ok(None);
         };
         let path = self.dir(id).join(memory);
@@ -816,7 +841,7 @@ impl SnapshotStore {
     ) -> Result<crate::chunks::ImageIndex, Status> {
         let id = &manifest.id;
         self.fetch_blob(
-            remote,
+            &remote.plain(),
             manifest.boot_digest(),
             &dir.join(manifest.boot_file()),
         )
@@ -942,7 +967,7 @@ impl SnapshotStore {
                 .map_err(|err| Status::internal(format!("linking blob {digest}: {err}")));
         }
         if remote
-            .get_to_file(&blob_key(digest.as_str()), dest)
+            .get_to_file(&blob_key(&remote.blob_name(digest.as_str())), dest)
             .await?
             .is_none()
         {
@@ -1223,7 +1248,14 @@ impl SnapshotStore {
                 .map_err(|err| io(&name, err))?;
         }
         let memory = memory_file(layout)?;
-        let arriving = match self.hydrator(id, memory)? {
+        let remote = match (
+            &self.remote,
+            crate::chunks::marker_path(&dir.join(memory)).exists(),
+        ) {
+            (Some(remote), true) => Some(self.sealed(remote, id).await?),
+            _ => None,
+        };
+        let arriving = match self.hydrator(id, memory, remote.as_ref())? {
             Some(hydrator) => hydrator
                 .link_to(&dest.join(memory))
                 .map_err(|err| io(memory, err))?
@@ -1432,7 +1464,7 @@ pub async fn put_blob(
     let digest = crate::blobs::hash_file(path)
         .await
         .map_err(|err| Status::internal(format!("hashing {}: {err}", path.display())))?;
-    let key = blob_key(digest.as_str());
+    let key = blob_key(&remote.blob_name(digest.as_str()));
     if !remote.exists(&key).await? {
         remote.put_file(&key, path).await?;
     }
@@ -1609,7 +1641,15 @@ mod tests {
             std::process::id(),
             burrow_common::SnapshotId::generate()
         ));
-        (SnapshotStore::new(&dir, None, HashMap::new()), dir)
+        (
+            SnapshotStore::new(
+                &dir,
+                None,
+                HashMap::new(),
+                crate::keys::DataKeys::for_tests(),
+            ),
+            dir,
+        )
     }
 
     /// The shape is the one thing a restore cannot rediscover, so it has to
@@ -1800,7 +1840,12 @@ mod tests {
             "burrow-snapshots-upload-{}",
             burrow_common::SnapshotId::generate()
         ));
-        let store = SnapshotStore::new(&root, Some(remote.clone()), HashMap::new());
+        let store = SnapshotStore::new(
+            &root,
+            Some(remote.clone()),
+            HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
+        );
         let id = burrow_common::SnapshotId::generate().to_string();
         let dir = store.dir(&id);
         tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -1852,7 +1897,12 @@ mod tests {
             "burrow-snapshots-logs-{}",
             burrow_common::SnapshotId::generate()
         ));
-        let taken = SnapshotStore::new(&scratch.join("a"), Some(remote.clone()), HashMap::new());
+        let taken = SnapshotStore::new(
+            &scratch.join("a"),
+            Some(remote.clone()),
+            HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
+        );
         let id = burrow_common::SnapshotId::generate().to_string();
         let dir = taken.dir(&id);
         tokio::fs::create_dir_all(dir.join(COMMAND_LOGS))
@@ -1878,8 +1928,12 @@ mod tests {
         write_manifest(&dir, &written).await.unwrap();
         taken.upload(&id).await.unwrap();
 
-        let elsewhere =
-            SnapshotStore::new(&scratch.join("b"), Some(remote.clone()), HashMap::new());
+        let elsewhere = SnapshotStore::new(
+            &scratch.join("b"),
+            Some(remote.clone()),
+            HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
+        );
         let (dest, logs) = (scratch.join("sandbox"), scratch.join("logs"));
         tokio::fs::create_dir_all(&dest).await.unwrap();
         elsewhere.stage_into(&id, &dest, &logs).await.unwrap();
@@ -1919,7 +1973,12 @@ mod tests {
             base.set_len(4 << 20).unwrap();
             base.write_all_at(&[1; 4096], 0).unwrap();
         }
-        let taken = SnapshotStore::new(&scratch.join("a"), None, HashMap::new());
+        let taken = SnapshotStore::new(
+            &scratch.join("a"),
+            None,
+            HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
+        );
         let id = burrow_common::SnapshotId::generate().to_string();
         let dir = taken.begin(&id).await.unwrap();
         let disk = dir.join(burrow_vmm::VZ_DISK_FILE);
@@ -1960,14 +2019,23 @@ mod tests {
             is_disk_only: true,
         };
         taken.publish(&id, staged, 0).await.unwrap();
-        let taken = SnapshotStore::new(&scratch.join("a"), Some(remote.clone()), HashMap::new());
+        let taken = SnapshotStore::new(
+            &scratch.join("a"),
+            Some(remote.clone()),
+            HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
+        );
         taken.upload(&id).await.unwrap();
         let stored = taken.manifest(&id).await.unwrap();
         assert!(stored.is_disk_only && stored.is_durable);
         assert!(stored.kernel_digest.is_empty() && !stored.rootfs_digest.is_empty());
 
-        let elsewhere =
-            SnapshotStore::new(&scratch.join("b"), Some(remote.clone()), HashMap::new());
+        let elsewhere = SnapshotStore::new(
+            &scratch.join("b"),
+            Some(remote.clone()),
+            HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
+        );
         let fetched = elsewhere.machine_dir(&id).await.unwrap();
         for file in [burrow_vmm::VZ_DISK_FILE, burrow_vmm::VZ_AUX_FILE]
             .into_iter()
@@ -1994,7 +2062,12 @@ mod tests {
             "burrow-snapshots-refs-{}",
             burrow_common::SnapshotId::generate()
         ));
-        let store = SnapshotStore::new(&root, Some(remote.clone()), HashMap::new());
+        let store = SnapshotStore::new(
+            &root,
+            Some(remote.clone()),
+            HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
+        );
         let index = |digest: &str| crate::chunks::ImageIndex {
             size: crate::chunks::CHUNK_SIZE,
             chunk_size: crate::chunks::CHUNK_SIZE,

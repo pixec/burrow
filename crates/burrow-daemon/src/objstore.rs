@@ -35,6 +35,21 @@ use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
 use aws_smithy_http_client::tls;
 use tonic::Status;
 
+/// Names chunks: by SHA-256 in the clear, by a MAC under the data key when
+/// sealed.
+#[derive(Clone)]
+pub struct ChunkIds(Option<Arc<burrow_common::datakey::DataKey>>);
+
+impl ChunkIds {
+    pub fn of(&self, bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        match &self.0 {
+            None => hex::encode(sha2::Sha256::digest(bytes)),
+            Some(key) => key.chunk_id(bytes),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ObjectStore {
     client: Client,
@@ -49,6 +64,10 @@ pub struct ObjectStore {
     /// The first wait before an upload that failed whole is tried again.
     requeue_after: Duration,
     timeouts: Timeouts,
+    /// Seals what goes through this handle: a sandbox's, snapshot's or
+    /// volume's guest data, under its data key. `None` for what has no
+    /// guest data in it: template builds and images.
+    seal: Option<Arc<burrow_common::datakey::DataKey>>,
 }
 
 /// Where the store is, from the flags: `s3://bucket/prefix` and an endpoint,
@@ -202,6 +221,72 @@ impl ObjectStore {
             upload_parallelism: options.uploads_per_sandbox.max(1),
             requeue_after: REQUEUE_AFTER,
             timeouts,
+            seal: None,
+        }
+    }
+
+    /// This store, sealing chunks and files under `key`: the handle for one
+    /// sandbox's, snapshot's or volume's guest data. Chunks are stored under
+    /// ids keyed by it, so equal chunks under different keys share nothing,
+    /// and each is sealed with its object key as associated data, so a chunk
+    /// moved under another name fails to open.
+    pub fn sealed(&self, key: burrow_common::datakey::DataKey) -> Self {
+        Self {
+            seal: Some(Arc::new(key)),
+            ..self.clone()
+        }
+    }
+
+    /// This store, sealing nothing.
+    pub fn plain(&self) -> Self {
+        Self {
+            seal: None,
+            ..self.clone()
+        }
+    }
+
+    pub fn seal_key(&self) -> Option<&burrow_common::datakey::DataKey> {
+        self.seal.as_deref()
+    }
+
+    /// The name a blob with SHA-256 `digest` is kept under here: its digest
+    /// in the clear, keyed when sealed, so a sealed blob is one handle's own.
+    pub fn blob_name(&self, digest: &str) -> String {
+        match &self.seal {
+            None => digest.to_string(),
+            Some(key) => key.chunk_id(format!("blob {digest}").as_bytes()),
+        }
+    }
+
+    /// What names a chunk of `bytes` here.
+    pub fn chunk_ids(&self) -> ChunkIds {
+        ChunkIds(self.seal.clone())
+    }
+
+    fn seal_bytes(&self, key: &str, bytes: Vec<u8>) -> Result<Vec<u8>, Status> {
+        match &self.seal {
+            None => Ok(bytes),
+            Some(seal) => seal
+                .seal(key.as_bytes(), bytes)
+                .map_err(|err| Status::internal(format!("sealing {key}: {err}"))),
+        }
+    }
+
+    fn open_bytes(&self, key: &str, bytes: Vec<u8>) -> Result<Vec<u8>, Status> {
+        match &self.seal {
+            None => Ok(bytes),
+            Some(seal) => seal
+                .open(key.as_bytes(), &bytes)
+                .map_err(|err| Status::data_loss(err.to_string())),
+        }
+    }
+
+    /// Fetches a chunk put by [`Self::put_chunk`] through a handle with the
+    /// same key.
+    pub async fn get_chunk(&self, key: &str) -> Result<Option<Vec<u8>>, Status> {
+        match self.get_bytes(key).await? {
+            Some(bytes) => self.open_bytes(key, bytes).map(Some),
+            None => Ok(None),
         }
     }
 
@@ -229,6 +314,7 @@ impl ObjectStore {
             .acquire()
             .await
             .expect("the upload semaphore is never closed");
+        let bytes = self.seal_bytes(key, bytes)?;
         self.put_bytes(key, bytes).await
     }
 
@@ -288,7 +374,15 @@ impl ObjectStore {
         format!("{}{key}", self.prefix)
     }
 
+    /// Puts a file, sealed whole when this handle seals.
     pub async fn put_file(&self, key: &str, path: &Path) -> Result<(), Status> {
+        if self.seal.is_some() {
+            let bytes = tokio::fs::read(path).await.map_err(|err| {
+                Status::internal(format!("reading {} to upload: {err}", path.display()))
+            })?;
+            let sealed = self.seal_bytes(key, bytes)?;
+            return self.put_bytes(key, sealed).await;
+        }
         let body = ByteStream::from_path(path).await.map_err(|err| {
             Status::internal(format!("opening {} to upload: {err}", path.display()))
         })?;
@@ -404,6 +498,15 @@ impl ObjectStore {
     /// Streams an object into a file, created fresh. `None` when it does not
     /// exist.
     pub async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<()>, Status> {
+        if self.seal.is_some() {
+            let Some(bytes) = self.get_chunk(key).await? else {
+                return Ok(None);
+            };
+            tokio::fs::write(path, bytes)
+                .await
+                .map_err(|err| Status::internal(format!("writing {}: {err}", path.display())))?;
+            return Ok(Some(()));
+        }
         let Some(body) = self.get(key).await? else {
             return Ok(None);
         };

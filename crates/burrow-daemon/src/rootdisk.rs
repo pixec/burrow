@@ -813,6 +813,8 @@ pub async fn upload_image(
     store: &crate::objstore::ObjectStore,
     image: &Image,
 ) -> Result<(), Status> {
+    // An image is a template's, shared by every disk made from it.
+    let store = &store.plain();
     let key = remote_index_key(&image.digest);
     // Put again when it is there, which refreshes its age: the collector
     // takes the index of an image no manifest names once it is past the
@@ -861,6 +863,7 @@ pub async fn fetch_image(
     templates_dir: &Path,
     digest: &str,
 ) -> Result<Image, Status> {
+    let store = &store.plain();
     if let Some(image) = local_image(blobs, templates_dir, digest).await {
         return Ok(image);
     }
@@ -902,6 +905,7 @@ pub async fn remote_image_refs(
     grace: std::time::Duration,
     out: &mut std::collections::HashSet<String>,
 ) -> Result<usize, Status> {
+    let store = &store.plain();
     let cutoff = std::time::SystemTime::now() - grace;
     let mut removed = 0;
     for (key, modified) in store.list_aged("images/").await? {

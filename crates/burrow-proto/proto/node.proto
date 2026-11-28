@@ -13,6 +13,11 @@ service NodeRegistry {
   // let the lifecycle call that caused an event return until this has
   // acknowledged it.
   rpc PushEvents(PushEventsRequest) returns (PushEventsResponse);
+  // Data keys for guest data at rest: sandboxes' suspended memory and what
+  // goes to the object store. Derived from the cluster key, so every
+  // replica answers the same. A node asks as it needs one and keeps it in
+  // memory only.
+  rpc DataKeys(DataKeysRequest) returns (DataKeysResponse);
 }
 
 message PushEventsRequest {
@@ -27,6 +32,27 @@ message PushEventsResponse {
   // The highest node position committed for this node, including what an
   // earlier push already committed.
   uint64 committed_seq = 1;
+}
+
+message DataKeysRequest {
+  string node_id = 1;
+  repeated DataKeyRef refs = 2;
+}
+
+// What a key is for: `kind` is `sandbox`, `snapshot` or `volume`.
+message DataKeyRef {
+  string kind = 1;
+  string id = 2;
+}
+
+message DataKeysResponse {
+  // One per ref, in the order asked.
+  repeated DataKey keys = 1;
+}
+
+message DataKey {
+  DataKeyRef ref = 1;
+  bytes key = 2;
 }
 
 // Served by burrowd; called by the orchestrator to drive sandbox lifecycle.

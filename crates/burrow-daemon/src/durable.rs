@@ -62,7 +62,8 @@ use burrow_vmm::HypervisorExt;
 use crate::chunks::{Hydrator, ImageIndex, LayerId, Reuse};
 use crate::objstore::ObjectStore;
 
-const FORMAT: u32 = 1;
+/// 2 seals the guest data under its data key ([`ObjectStore::sealed`]).
+const FORMAT: u32 = 2;
 const MANIFEST: &str = "manifest.json";
 /// The last upload, as this node made or adopted it, in the working directory.
 const LOCAL: &str = "durable.json";
@@ -460,7 +461,7 @@ pub async fn upload(
         async move {
             match reused {
                 Some(digest) => Ok(digest),
-                None => crate::snapshot::put_blob(store, &path).await,
+                None => crate::snapshot::put_blob(&store.plain(), &path).await,
             }
         }
     };
@@ -799,8 +800,9 @@ pub async fn stage(
             .map_err(|err| Status::internal(format!("linking the image: {err}")))?;
         Ok::<_, Status>(image)
     };
+    let plain = store.plain();
     let (kernel, image, vmstate_fetched, working_set, disk_index, memory, tpm) = tokio::join!(
-        snapshots.fetch_blob(store, manifest.boot_digest(), &kernel_path),
+        snapshots.fetch_blob(&plain, manifest.boot_digest(), &kernel_path),
         rootfs,
         store.get_to_file(&vmstate_key, &vmstate_path),
         store.get_to_file(&working_set_key, &working_set_path),
@@ -968,7 +970,7 @@ pub async fn upload_disk_checkpoint(
             let kernel = stamp(boot_file)?;
             let digest = match previous.filter(|p| p.kernel == kernel) {
                 Some(previous) => previous.manifest.boot_digest().to_string(),
-                None => crate::snapshot::put_blob(store, &workdir.join(boot_file)).await?,
+                None => crate::snapshot::put_blob(&store.plain(), &workdir.join(boot_file)).await?,
             };
             (kernel, digest)
         }
@@ -1113,7 +1115,7 @@ pub async fn stage_disk(
             true => Ok(()),
             false => {
                 snapshots
-                    .fetch_blob(store, manifest.boot_digest(), &kernel_path)
+                    .fetch_blob(&store.plain(), manifest.boot_digest(), &kernel_path)
                     .await
             }
         }
@@ -1580,6 +1582,7 @@ pub(crate) mod tests {
             &root.join("data-b"),
             Some(store.clone()),
             HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
         );
         let dest = root.join("b");
         std::fs::create_dir_all(&dest).unwrap();
@@ -1682,6 +1685,7 @@ pub(crate) mod tests {
             &root.join("data-c"),
             Some(store.clone()),
             HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
         );
         collect_garbage(&store, &collector).await.unwrap();
         let other = root.join("data-b/builds").join("c".repeat(64));
@@ -1696,6 +1700,7 @@ pub(crate) mod tests {
             &root.join("data-b"),
             Some(store.clone()),
             HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
         );
         let dest = root.join("b");
         std::fs::create_dir_all(&dest).unwrap();
@@ -1734,8 +1739,12 @@ pub(crate) mod tests {
         objects.lock().unwrap().age("", 2 * GARBAGE_GRACE);
         *faults.failing_gets.lock().unwrap() = Some("sbx_1/manifest.json".into());
         let root = std::env::temp_dir().join(format!("burrow-gc-{}", uuid::Uuid::new_v4()));
-        let snapshots =
-            crate::snapshot::SnapshotStore::new(&root, Some(store.clone()), HashMap::new());
+        let snapshots = crate::snapshot::SnapshotStore::new(
+            &root,
+            Some(store.clone()),
+            HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
+        );
         assert!(collect_garbage(&store, &snapshots).await.is_err());
         assert!(store.exists(&vmstate).await.unwrap());
         *faults.failing_gets.lock().unwrap() = None;

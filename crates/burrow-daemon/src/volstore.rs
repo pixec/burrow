@@ -42,7 +42,8 @@ use crate::chunks::ImageIndex;
 use crate::durable::Stamp;
 use crate::objstore::ObjectStore;
 
-const FORMAT: u32 = 1;
+/// 2 seals the guest data under its data key ([`ObjectStore::sealed`]).
+const FORMAT: u32 = 2;
 /// What this node last uploaded, beside the volume's image.
 pub const LOCAL: &str = "durable.json";
 /// A clone of the image as it was last uploaded, the next upload's base.

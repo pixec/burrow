@@ -123,6 +123,8 @@ pub struct VolumeStore {
     /// image clean.
     preparing: Arc<tokio::sync::Mutex<()>>,
     object_store: Option<crate::objstore::ObjectStore>,
+    /// Seals each volume's data in `object_store` under its data key.
+    keys: Option<Arc<crate::keys::DataKeys>>,
     node_id: Arc<std::sync::OnceLock<Arc<Mutex<String>>>>,
     /// Held across a capture and its upload, one per volume, so uploads land
     /// in the order their captures were taken.
@@ -136,16 +138,36 @@ impl VolumeStore {
             claims: Arc::new(Mutex::new(HashMap::new())),
             preparing: Arc::default(),
             object_store: None,
+            keys: None,
             node_id: Arc::default(),
             uploads: Arc::default(),
         }
     }
 
-    pub fn with_object_store(self, store: Option<crate::objstore::ObjectStore>) -> Self {
+    pub fn with_object_store(
+        self,
+        store: Option<crate::objstore::ObjectStore>,
+        keys: Arc<crate::keys::DataKeys>,
+    ) -> Self {
         Self {
             object_store: store,
+            keys: Some(keys),
             ..self
         }
+    }
+
+    /// `store`, sealing under volume `name`'s data key.
+    async fn sealed(
+        &self,
+        store: &crate::objstore::ObjectStore,
+        name: &str,
+    ) -> Result<crate::objstore::ObjectStore, Status> {
+        let keys = self
+            .keys
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("this node has no data keys"))?;
+        let key = keys.get(burrow_common::datakey::Kind::Volume, name).await?;
+        Ok(store.sealed(key))
     }
 
     /// Where the node's id is once registration fills it in. A volume's
@@ -650,6 +672,7 @@ impl VolumeStore {
             .object_store
             .as_ref()
             .ok_or_else(|| Status::not_found(format!("no volume {name} on this node")))?;
+        let store = &self.sealed(store, name).await?;
         let held = crate::volstore::read(store, name)
             .await?
             .filter(|held| held.manifest.state != crate::volstore::STATE_DELETING)
@@ -766,6 +789,7 @@ impl VolumeStore {
         let Some(store) = &self.object_store else {
             return Ok(());
         };
+        let store = &self.sealed(store, name).await?;
         let node_id = self.node_id();
         if node_id.is_empty() {
             let _ = tokio::fs::remove_file(capture).await;
@@ -847,6 +871,7 @@ impl VolumeStore {
         let store = self.object_store.as_ref().ok_or_else(|| {
             Status::failed_precondition("this node has no object store to adopt volumes from")
         })?;
+        let store = &self.sealed(store, name).await?;
         let node_id = self.node_id();
         if node_id.is_empty() {
             return Err(Status::unavailable("this node has not registered yet"));
@@ -898,6 +923,7 @@ impl VolumeStore {
             .object_store
             .as_ref()
             .ok_or_else(|| Status::failed_precondition("this node has no object store"))?;
+        let store = &self.sealed(store, name).await?;
         if let Some(holder) = self.holder(name) {
             return Err(Status::failed_precondition(format!(
                 "volume {name} is attached to sandbox {holder}"
@@ -1653,7 +1679,7 @@ mod tests {
     async fn a_durable_volume_moves_to_another_node_and_the_old_copy_is_lost() {
         let objects = crate::objstore::fake::store(true).await;
         let (a, dir_a) = store_with("data", &[7u8; 8192]);
-        let a = a.with_object_store(Some(objects.clone()));
+        let a = a.with_object_store(Some(objects.clone()), crate::keys::DataKeys::for_tests());
         a.bind_node_id(Arc::new(Mutex::new("node-a".into())));
         a.sync("data").await.unwrap();
         let listed = a.get("data").await.unwrap();
@@ -1662,7 +1688,8 @@ mod tests {
         assert!(!a.is_changed("data").await);
 
         let dir_b = std::env::temp_dir().join(format!("burrow-volume-{}-b", std::process::id()));
-        let b = VolumeStore::new(&dir_b).with_object_store(Some(objects.clone()));
+        let b = VolumeStore::new(&dir_b)
+            .with_object_store(Some(objects.clone()), crate::keys::DataKeys::for_tests());
         b.bind_node_id(Arc::new(Mutex::new("node-b".into())));
         let refused = b.adopt("data", "node-c").await.unwrap_err();
         assert_eq!(refused.code(), tonic::Code::Aborted);
@@ -1689,13 +1716,14 @@ mod tests {
         use std::os::unix::fs::FileExt as _;
         let objects = crate::objstore::fake::store(true).await;
         let (a, dir_a) = store_with("remote", &[5u8; 8192]);
-        let a = a.with_object_store(Some(objects.clone()));
+        let a = a.with_object_store(Some(objects.clone()), crate::keys::DataKeys::for_tests());
         a.bind_node_id(Arc::new(Mutex::new("node-a".into())));
         a.sync("remote").await.unwrap();
         let first = a.generation("remote").await.unwrap();
 
         let dir_b = std::env::temp_dir().join(format!("burrow-volume-{}-rb", std::process::id()));
-        let b = VolumeStore::new(&dir_b).with_object_store(Some(objects.clone()));
+        let b = VolumeStore::new(&dir_b)
+            .with_object_store(Some(objects.clone()), crate::keys::DataKeys::for_tests());
         b.bind_node_id(Arc::new(Mutex::new("node-b".into())));
         assert!(!b.is_local("remote"));
         b.claim("sbx_r1", &[mount("remote", "/data", true)])

@@ -25,6 +25,7 @@ mod ipsw;
 mod journal;
 mod keep;
 mod kernels;
+mod keys;
 mod kit;
 mod macnode;
 mod metrics;

@@ -242,6 +242,13 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn data_keys(
+            &self,
+            _: tonic::Request<nodepb::DataKeysRequest>,
+        ) -> Result<tonic::Response<nodepb::DataKeysResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn push_events(
             &self,
             req: tonic::Request<nodepb::PushEventsRequest>,

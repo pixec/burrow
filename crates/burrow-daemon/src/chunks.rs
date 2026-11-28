@@ -116,18 +116,44 @@ pub fn decompress(digest: &str, packed: &[u8]) -> Result<Vec<u8>, Status> {
         .map_err(|err| Status::data_loss(format!("chunk {digest} does not decompress: {err}")))
 }
 
-/// Puts an image's index, as casync's `.caibx`.
+/// What ends a sealed handle's index, after the MAC over it.
+const INDEX_MAC: &[u8; 8] = b"BRWIMAC1";
+
+/// Puts an image's index, as casync's `.caibx`. A sealed handle's is left in
+/// the clear, for the collector to read the chunks it names, with a MAC
+/// under the data key after it, so no chunk of it can be moved or swapped.
 pub async fn put_index(store: &ObjectStore, key: &str, index: &ImageIndex) -> Result<(), Status> {
-    let bytes = crate::caibx::encode(index)
+    let mut bytes = crate::caibx::encode(index)
         .map_err(|err| Status::internal(format!("encoding index {key}: {err}")))?;
+    if let Some(seal) = store.seal_key() {
+        let mac = seal.mac(key.as_bytes(), &bytes);
+        bytes.extend_from_slice(&mac);
+        bytes.extend_from_slice(INDEX_MAC);
+    }
     store.put_bytes(key, bytes).await
 }
 
+/// Reads an index. A sealed handle refuses one without a MAC that checks;
+/// a plain one reads past it.
 pub async fn read_index(store: &ObjectStore, key: &str) -> Result<Option<ImageIndex>, Status> {
     let Some(bytes) = store.get_bytes(key).await? else {
         return Ok(None);
     };
-    crate::caibx::decode(&bytes)
+    let (body, mac) = match bytes.strip_suffix(INDEX_MAC) {
+        Some(rest) if rest.len() >= 32 => {
+            let (body, mac) = rest.split_at(rest.len() - 32);
+            (body, Some(mac))
+        }
+        _ => (bytes.as_slice(), None),
+    };
+    if let Some(seal) = store.seal_key()
+        && !mac.is_some_and(|mac| seal.verify_mac(key.as_bytes(), body, mac))
+    {
+        return Err(Status::data_loss(format!(
+            "index {key} does not carry a MAC that checks under its key"
+        )));
+    }
+    crate::caibx::decode(body)
         .map(Some)
         .map_err(|err| Status::data_loss(format!("index {key} is unreadable: {err}")))
 }
@@ -222,10 +248,6 @@ fn read_merged(layers: &[OpenLayer], start: u64, end: u64) -> std::io::Result<Ve
     Ok(buf)
 }
 
-fn digest_of(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
 /// Reads the chain's bytes from `start` to `end` and puts them as a chunk,
 /// unless they are zeroes or `known`. Returns their digest, `None` for
 /// zeroes, and whether they were put.
@@ -236,12 +258,13 @@ async fn put_chunk(
     start: u64,
     end: u64,
 ) -> Result<(Option<String>, bool), Status> {
+    let ids = store.chunk_ids();
     let read = tokio::task::spawn_blocking(move || {
         let bytes = read_merged(&layers, start, end)?;
         if bytes.iter().all(|&b| b == 0) {
             return Ok(None);
         }
-        let digest = digest_of(&bytes);
+        let digest = ids.of(&bytes);
         let packed = match known.contains(&digest) {
             true => None,
             false => Some(compress(&bytes)?),
@@ -268,7 +291,9 @@ pub async fn put_zeroes(store: &ObjectStore, index: &ImageIndex) -> Result<(), S
     for len in index.hole_lengths() {
         let packed = compress(&vec![0u8; len as usize])
             .map_err(|err| Status::internal(format!("compressing zeroes: {err}")))?;
+        // Zeroes are no one's data, and an index under any key names them.
         store
+            .plain()
             .put_chunk(&chunk_key(&crate::caibx::zero_id(len)), packed)
             .await?;
     }
@@ -534,7 +559,7 @@ pub async fn patch(
 /// Fetches one chunk and checks it is what its digest says.
 async fn fetch_chunk(store: &ObjectStore, digest: &str) -> Result<Vec<u8>, Status> {
     let bytes = get_chunk(store, digest).await?;
-    if digest_of(&bytes) != digest {
+    if store.chunk_ids().of(&bytes) != digest {
         return Err(Status::data_loss(format!(
             "chunk {digest} from the object store does not match its digest"
         )));
@@ -549,7 +574,7 @@ async fn get_chunk(store: &ObjectStore, digest: &str) -> Result<Vec<u8>, Status>
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match store.get_bytes(&chunk_key(digest)).await {
+        match store.get_chunk(&chunk_key(digest)).await {
             Ok(Some(packed)) => return decompress(digest, &packed),
             Ok(None) => {
                 return Err(Status::data_loss(format!(
@@ -1151,7 +1176,7 @@ mod tests {
         let mut rewritten = vec![2u8; 8192];
         rewritten[..4096].fill(9);
         rewritten.resize(CHUNK_SIZE as usize, 0);
-        assert_eq!(index.chunks[&1], digest_of(&rewritten));
+        assert_eq!(index.chunks[&1], store.chunk_ids().of(&rewritten));
         assert!(!index.chunks.contains_key(&3));
         assert!(store.exists(&chunk_key(&index.chunks[&1])).await.unwrap());
         assert!(!store.exists(&chunk_key("carried-0")).await.unwrap());
@@ -1172,6 +1197,95 @@ mod tests {
             .unwrap();
         let refused = refuse_old_format(&store).await.unwrap_err();
         assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn sealed_chunks_round_trip_and_share_nothing_across_keys() {
+        use burrow_common::datakey::{ClusterKey, Kind};
+        let plain = crate::objstore::fake::store(true).await;
+        let cluster = ClusterKey::from_bytes(&[3; 32]).unwrap();
+        let a = plain.sealed(cluster.derive(Kind::Sandbox, "sbx_a"));
+        let b = plain.sealed(cluster.derive(Kind::Sandbox, "sbx_b"));
+        let dir = std::env::temp_dir().join(format!("burrow-sealed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::File::create(dir.join("image")).unwrap();
+        file.set_len(2 * CHUNK_SIZE).unwrap();
+        file.write_all_at(b"guest secret", 4096).unwrap();
+
+        let ia = put_image(&a, &dir, &["image".into()], None, &HashSet::new())
+            .await
+            .unwrap();
+        let ib = put_image(&b, &dir, &["image".into()], None, &HashSet::new())
+            .await
+            .unwrap();
+        assert_ne!(ia.chunks[&0], ib.chunks[&0], "equal data, unrelated ids");
+        let stored = plain
+            .get_bytes(&chunk_key(&ia.chunks[&0]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.windows(12).any(|w| w == b"guest secret"));
+
+        put_index(&a, "sandboxes/sbx_a/1/memory.caibx", &ia)
+            .await
+            .unwrap();
+        let read = read_index(&a, "sandboxes/sbx_a/1/memory.caibx")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.chunks, ia.chunks);
+        // The collector reads it without the key.
+        assert!(
+            read_index(&plain, "sandboxes/sbx_a/1/memory.caibx")
+                .await
+                .is_ok()
+        );
+        // Another key does not take it.
+        assert!(
+            read_index(&b, "sandboxes/sbx_a/1/memory.caibx")
+                .await
+                .is_err()
+        );
+
+        let out = dir.join("out");
+        get_image(&a, &ia, &out).await.unwrap();
+        let mut back = [0u8; 12];
+        std::fs::File::open(&out)
+            .unwrap()
+            .read_exact_at(&mut back, 4096)
+            .unwrap();
+        assert_eq!(&back, b"guest secret");
+        assert!(get_image(&b, &ia, &dir.join("other")).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_sealed_index_whose_mac_does_not_check_is_refused() {
+        use burrow_common::datakey::{ClusterKey, Kind};
+        let plain = crate::objstore::fake::store(true).await;
+        let a = plain.sealed(
+            ClusterKey::from_bytes(&[3; 32])
+                .unwrap()
+                .derive(Kind::Volume, "v"),
+        );
+        let index = ImageIndex {
+            size: 2 * CHUNK_SIZE,
+            chunk_size: CHUNK_SIZE,
+            chunks: [(0, "ab".repeat(32)), (1, "cd".repeat(32))].into(),
+        };
+        put_index(&a, "volumes/v/1.caibx", &index).await.unwrap();
+        let swapped = ImageIndex {
+            chunks: [(0, "cd".repeat(32)), (1, "ab".repeat(32))].into(),
+            ..index.clone()
+        };
+        let mut bytes = crate::caibx::encode(&swapped).unwrap();
+        let stored = plain.get_bytes("volumes/v/1.caibx").await.unwrap().unwrap();
+        bytes.extend_from_slice(&stored[stored.len() - 40..]);
+        plain.put_bytes("volumes/v/1.caibx", bytes).await.unwrap();
+        assert!(read_index(&a, "volumes/v/1.caibx").await.is_err());
+        let bare = crate::caibx::encode(&swapped).unwrap();
+        plain.put_bytes("volumes/v/1.caibx", bare).await.unwrap();
+        assert!(read_index(&a, "volumes/v/1.caibx").await.is_err());
     }
 
     /// An index naming the zero chunk has it in the store, even when the

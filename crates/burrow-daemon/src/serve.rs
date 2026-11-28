@@ -1155,6 +1155,7 @@ async fn registration_loop(
         }
         info.id = resp.node_id.clone();
         *node_id.lock().unwrap() = resp.node_id.clone();
+        sandboxes.data_keys().set_node_id(&resp.node_id);
         report_seq.at_least(resp.report_seq);
         crate::access::apply_keys(&access_keys, &resp.access_keys);
         let interval = Duration::from_secs(resp.heartbeat_interval_secs.max(1) as u64);
@@ -1685,6 +1686,22 @@ fn endpoint_host(endpoint: &str) -> &str {
     }
 }
 
+/// The token this node presents to the orchestrator: its first node token,
+/// or its first api key where it has none.
+fn cluster_token(args: &ServeArgs) -> Option<String> {
+    let node = burrow_common::auth::load_tokens(
+        args.node_token.as_deref(),
+        args.node_token_file.as_deref(),
+    );
+    let tokens = match node.is_empty() {
+        true => {
+            burrow_common::auth::load_tokens(args.api_key.as_deref(), args.api_key_file.as_deref())
+        }
+        false => node,
+    };
+    tokens.first().cloned()
+}
+
 /// Dials the orchestrator with the cluster token attached.
 pub(crate) async fn connect_orchestrator(
     endpoint: &str,
@@ -2020,6 +2037,11 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
                 region: args.tailcat_region,
                 derp_map_url: args.tailcat_derp_map_url.clone(),
             },
+            data_keys: Arc::new(crate::keys::DataKeys::from_orchestrator(
+                &args.orchestrator,
+                cluster_token(&args),
+                &args.node_id,
+            )),
             object_store,
             store_vault,
             firecracker_version,

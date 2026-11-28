@@ -4,6 +4,7 @@ pub mod banner;
 pub mod build;
 pub mod cmdlog;
 pub mod cpu;
+pub mod datakey;
 pub mod disk;
 pub mod edge;
 pub mod features;

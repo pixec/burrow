@@ -570,6 +570,7 @@ pub(crate) mod tests {
             &a.join("collector"),
             Some(store.clone()),
             HashMap::new(),
+            crate::keys::DataKeys::for_tests(),
         );
         objects
             .lock()

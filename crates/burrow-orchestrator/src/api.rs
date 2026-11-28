@@ -4482,6 +4482,9 @@ pub(crate) mod tests {
             control_plane_hosts: std::sync::Mutex::new(vec!["a".into(), "b".into()]),
             events: crate::events::EventLog::new(None),
             secrets: None,
+            data_key: Arc::new(
+                burrow_common::datakey::ClusterKey::from_bytes(&[9; 32]).expect("a 32-byte key"),
+            ),
             access: None,
             access_trusted: Vec::new(),
             snapshots: crate::snapshots::SnapshotRegistry::default(),
