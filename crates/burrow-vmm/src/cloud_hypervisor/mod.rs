@@ -191,13 +191,13 @@ impl ChVm {
     ) -> Result<Self> {
         let started = Instant::now();
         mount_scratch(&spec, &config)?;
-        let (restore_dir, vm_config, last_host_port) = unpack(&spec, config.jail.as_ref()).await?;
+        let (restore_dir, vm_config, last_host_port, grant) =
+            unpack(&spec, config.jail.as_ref()).await?;
         let read_only = jail::absolute_paths(&vm_config);
         if let Some(tpm) = &spec.devices.tpm {
             crate::swtpm::start(tpm, false).await?;
         }
-        let source =
-            jail::vmm_workdir(&spec.workdir, config.jail.as_ref())?.join(restore_dir_of(&spec));
+        let source = jail::vmm_workdir(&spec.workdir, config.jail.as_ref())?.join(&restore_dir);
         let source_url = format!("file://{}", source.display());
         let spawned = match &config.jail {
             Some(_) => Self::spawn(&spec, &config, &[], read_only).await,
@@ -230,7 +230,8 @@ impl ChVm {
         .await;
         // Memory, config and state were all read in at startup, so nothing
         // here is needed any longer.
-        let _ = tokio::fs::remove_dir_all(&restore_dir).await;
+        drop(grant);
+        let _ = tokio::fs::remove_dir_all(spec.workdir.join(&restore_dir)).await;
         if let Err(err) = loaded {
             vm.stop().await;
             return Err(vm.explain(err).await);
@@ -650,12 +651,19 @@ async fn without_tpm_on_error(spec: &MachineSpec, spawned: Result<ChVm>) -> Resu
 }
 
 /// Lays a packed snapshot out the way a restore reads one, addressed to this
-/// sandbox, and returns the directory, the config as written there and the
-/// highest host port the snapshotted VMM used, open or not.
+/// sandbox, and returns the directory, relative to the working directory, the
+/// config as written there, the highest host port the snapshotted VMM used,
+/// open or not, and the VMM's read access to a warm snapshot's memory.
+///
+/// Sealed memory is opened into the tmpfs, so it reaches no disk in the
+/// clear. Memory in the clear, a warm snapshot's, is on disk already.
 ///
 /// Landlock follows this VMM rather than the one snapshotted: its rules name
 /// the jail's paths, which a VMM run unjailed does not have.
-async fn unpack(spec: &MachineSpec, jail: Option<&ChJail>) -> Result<(PathBuf, Value, u32)> {
+async fn unpack(
+    spec: &MachineSpec,
+    jail: Option<&ChJail>,
+) -> Result<(String, Value, u32, Option<crate::acl::Grant>)> {
     let packed: Packed =
         serde_json::from_slice(&tokio::fs::read(spec.workdir.join(STATE_FILE)).await?)?;
     let last_host_port = last_host_port(&packed);
@@ -667,67 +675,83 @@ async fn unpack(spec: &MachineSpec, jail: Option<&ChJail>) -> Result<(PathBuf, V
     jail::set_landlock(&mut vm_config, jail.is_some());
     let mut written = vm_config.clone();
     jail::address_nics(&mut written, jail.is_some());
-    let dir = spec.workdir.join(restore_dir_of(spec));
+    let memory = spec.workdir.join(MEMORY_FILE);
+    let is_sealed = crate::sealed::is_sealed(&memory)?;
+    if is_sealed && spec.seal.is_none() {
+        return Err(Error::Io(std::io::Error::other(
+            "the memory is sealed and the restore was given no key for it",
+        )));
+    }
+    let relative = match is_sealed {
+        true => format!("{}/{RESTORE_DIR}", crate::scratch::DIR),
+        false => RESTORE_DIR.to_string(),
+    };
+    let dir = spec.workdir.join(&relative);
     let _ = tokio::fs::remove_dir_all(&dir).await;
     tokio::fs::create_dir_all(&dir).await?;
     tokio::fs::write(dir.join("config.json"), serde_json::to_vec(&written)?).await?;
     tokio::fs::write(dir.join("state.json"), serde_json::to_vec(&state)?).await?;
-    let memory = spec.workdir.join(MEMORY_FILE);
     let ranges = dir.join("memory-ranges");
-    let is_sealed = crate::sealed::is_sealed(&memory)?;
-    if spec.seal.is_some() {
-        // Into the tmpfs, which goes with the VMM: opened from its seal, or
-        // the data of a warm snapshot's, which only burrowd may open.
-        let (from, to, keys) = (
-            memory.clone(),
-            ranges.clone(),
-            spec.restore.memory.keys.clone(),
-        );
-        tokio::task::spawn_blocking(move || match is_sealed {
-            true => crate::sealed::unseal(&from, &keys, &to),
-            false => crate::memfile::copy_preserving_holes(&from, &to),
-        })
-        .await
-        .map_err(std::io::Error::other)??;
-    } else if is_sealed {
-        return Err(Error::Io(std::io::Error::other(
-            "the memory is sealed and the restore was given no key for it",
-        )));
-    } else {
-        match jail {
-            // The VMM's own memory is linked in. A warm snapshot's is shared
-            // by every sandbox restored from it and only burrowd may open
-            // it, so the VMM is given a copy of its own, which shares the
-            // file's blocks where the filesystem can.
-            Some(jail) if !is_owned_by(&memory, jail).await? => {
-                let (from, to) = (memory.clone(), ranges.clone());
-                tokio::task::spawn_blocking(move || {
-                    crate::memfile::copy_preserving_holes(&from, &to)
-                })
-                .await
-                .map_err(std::io::Error::other)??;
-            }
-            _ => tokio::fs::hard_link(&memory, &ranges).await?,
-        }
+    // A warm snapshot's memory is shared by every sandbox restored from it,
+    // and only burrowd may open it.
+    let shared = match jail {
+        Some(jail) if !is_sealed && !is_owned_by(&memory, jail).await? => Some(jail),
+        _ => None,
+    };
+    if is_sealed {
+        let (memory, ranges) = (memory.clone(), ranges.clone());
+        let keys = spec.restore.memory.keys.clone();
+        tokio::task::spawn_blocking(move || crate::sealed::unseal(&memory, &keys, &ranges))
+            .await
+            .map_err(std::io::Error::other)??;
+    } else if shared.is_none() {
+        tokio::fs::hard_link(&memory, &ranges).await?;
     }
     if let Some(jail) = jail {
         own(&dir, jail).await?;
     }
-    Ok((dir, vm_config, last_host_port))
+    let grant = match shared {
+        Some(jail) => share(&memory, &ranges, jail).await?,
+        None => None,
+    };
+    Ok((relative, vm_config, last_host_port, grant))
+}
+
+/// Links a warm snapshot's memory into a restore and lets the VMM read it
+/// until the restore has, so every restore reads the one page cache. On a
+/// filesystem without ACLs the VMM is given a copy of its own, which shares
+/// the file's blocks where the filesystem can.
+async fn share(memory: &Path, ranges: &Path, jail: &ChJail) -> Result<Option<crate::acl::Grant>> {
+    let (memory, ranges, uid, gid) = (
+        memory.to_path_buf(),
+        ranges.to_path_buf(),
+        jail.uid,
+        jail.gid,
+    );
+    let grant = tokio::task::spawn_blocking(move || {
+        std::fs::hard_link(&memory, &ranges)?;
+        match crate::acl::Grant::read(&memory, uid) {
+            Ok(grant) => Ok(Some(grant)),
+            Err(err) if err.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                std::fs::remove_file(&ranges)?;
+                crate::memfile::copy_preserving_holes(&memory, &ranges)?;
+                std::os::unix::fs::chown(&ranges, Some(uid), Some(gid))?;
+                Ok(None)
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&ranges);
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    Ok(grant)
 }
 
 async fn is_owned_by(path: &Path, jail: &ChJail) -> Result<bool> {
     use std::os::unix::fs::MetadataExt as _;
     Ok(tokio::fs::metadata(path).await?.uid() == jail.uid)
-}
-
-/// Where a restore is unpacked to: in the tmpfs when the VM seals its
-/// memory, in the working directory else.
-fn restore_dir_of(spec: &MachineSpec) -> String {
-    match spec.seal {
-        Some(_) => format!("{}/{RESTORE_DIR}", crate::scratch::DIR),
-        None => RESTORE_DIR.to_string(),
-    }
 }
 
 /// Mounts the tmpfs a VM sealing its memory snapshots into and restores

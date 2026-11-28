@@ -12,6 +12,7 @@
 //! `Machine`, whose defaults refuse what a backend cannot do, and
 //! [`Vm`] dispatches to it.
 
+mod acl;
 mod caps;
 mod cgroup;
 mod child;
