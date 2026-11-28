@@ -58,3 +58,13 @@ def test_a_listing_names_the_tag_and_the_build_it_resolves_to():
     info = to_template_info(api_pb2.TemplateInfo(name="t", tag="v1", digest=DIGEST, status="ready"))
     assert (info.tag, info.digest, info.status) == ("v1", DIGEST, "ready")
     assert _to_sandbox_info(common_pb2.Sandbox(id="s", build_digest=DIGEST)).build_digest == DIGEST
+
+
+def test_an_image_build_asks_for_a_display():
+    recorder = Recorder()
+    build_template(
+        recorder, TemplateBuilder().from_image("debian:12").with_display(1024, 768), "desk"
+    )
+    request = recorder.requests[0]
+    assert request.from_image == "debian:12"
+    assert (request.display.width, request.display.height) == (1024, 768)

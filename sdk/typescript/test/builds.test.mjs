@@ -34,3 +34,11 @@ test("a disk import asks for a display and a sandbox reports it", () => {
   });
   assert.equal(toSandboxInfo({ id: "s" }).display, null);
 });
+
+test("an image build asks for a display", () => {
+  const request = new TemplateBuilder()
+    .fromImage("debian:12")
+    .withDisplay({ width: 1024, height: 768 })
+    .toRequest("desk", {});
+  assert.deepEqual([request.fromImage, request.display], ["debian:12", { width: 1024, height: 768 }]);
+});

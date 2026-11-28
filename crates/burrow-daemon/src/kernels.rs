@@ -30,6 +30,8 @@ pub struct Capabilities {
     pub is_vsock_built_in: bool,
     pub is_virtio_blk_built_in: bool,
     pub is_ext4_built_in: bool,
+    /// virtio-gpu and virtio-input, which a display is.
+    pub is_display_built_in: bool,
 }
 
 impl Capabilities {
@@ -40,6 +42,7 @@ impl Capabilities {
             is_vsock_built_in: self.is_vsock_built_in,
             is_virtio_blk_built_in: self.is_virtio_blk_built_in,
             is_ext4_built_in: self.is_ext4_built_in,
+            is_display_built_in: self.is_display_built_in,
         }
     }
 }
@@ -135,6 +138,7 @@ pub fn detect(image: &[u8], config: Option<&str>) -> Result<Detected, String> {
                 is_vsock_built_in: y("VIRTIO_VSOCKETS"),
                 is_virtio_blk_built_in: y("VIRTIO_BLK"),
                 is_ext4_built_in: y("EXT4_FS"),
+                is_display_built_in: y("DRM_VIRTIO_GPU") && y("VIRTIO_INPUT"),
             };
             (capabilities, y("VIRTIO_PCI"), y("PVH"))
         }
@@ -150,6 +154,7 @@ pub fn detect(image: &[u8], config: Option<&str>) -> Result<Detected, String> {
                 is_virtio_blk_built_in: has(b"\0virtio_blk\0"),
                 // The prefix of every message ext4 prints.
                 is_ext4_built_in: has(b"EXT4-fs ("),
+                is_display_built_in: has(b"\0virtio_gpu\0") && has(b"\0virtio_input\0"),
             };
             (capabilities, has(b"\0virtio-pci\0"), has_pvh_note(image))
         }
@@ -406,7 +411,8 @@ pub fn parse_default_kernel(value: &str) -> Result<(Hypervisor, String), String>
 }
 
 /// Where the node image puts the kernels it ships, and the names they go by.
-pub const SHIPPED: [(&str, Hypervisor, &str); 2] = [
+/// The first for a hypervisor is its default.
+pub const SHIPPED: [(&str, Hypervisor, &str); 3] = [
     (
         "firecracker-ci",
         Hypervisor::Firecracker,
@@ -416,6 +422,11 @@ pub const SHIPPED: [(&str, Hypervisor, &str); 2] = [
         "ch-linux",
         Hypervisor::CloudHypervisor,
         "/usr/local/share/burrow/kernels/ch-linux",
+    ),
+    (
+        "ch-linux-display",
+        Hypervisor::CloudHypervisor,
+        "/usr/local/share/burrow/kernels/ch-linux-display",
     ),
 ];
 
@@ -579,9 +590,48 @@ impl Kernels {
             .find(|k| k.name == name && k.hypervisors.contains(&hypervisor))
     }
 
-    /// The kernel a template under `hypervisor` is built with: `requested`
-    /// by name, or the hypervisor's default.
-    pub fn choose(&self, hypervisor: Hypervisor, requested: &str) -> Result<&Kernel, Status> {
+    /// The kernel a template under `hypervisor` with a display, if
+    /// `has_display`, is built with: `requested` by name, else the
+    /// hypervisor's default, else for a display the first kernel here with
+    /// one built in.
+    pub fn choose(
+        &self,
+        hypervisor: Hypervisor,
+        requested: &str,
+        has_display: bool,
+    ) -> Result<&Kernel, Status> {
+        let kernel = self.named(hypervisor, requested, has_display)?;
+        if has_display && !kernel.detected.capabilities.is_display_built_in {
+            return Err(Status::failed_precondition(format!(
+                "kernel {} has no virtio-gpu or virtio-input built in, which a display needs",
+                kernel.name
+            )));
+        }
+        Ok(kernel)
+    }
+
+    fn named(
+        &self,
+        hypervisor: Hypervisor,
+        requested: &str,
+        has_display: bool,
+    ) -> Result<&Kernel, Status> {
+        if requested.is_empty()
+            && has_display
+            && let Some(kernel) = self
+                .defaults
+                .get(&hypervisor)
+                .and_then(|name| self.for_hypervisor(hypervisor, name))
+                .filter(|k| k.detected.capabilities.is_display_built_in)
+                .or_else(|| {
+                    self.list.iter().find(|k| {
+                        k.hypervisors.contains(&hypervisor)
+                            && k.detected.capabilities.is_display_built_in
+                    })
+                })
+        {
+            return Ok(kernel);
+        }
         let name = match requested {
             "" => self.defaults.get(&hypervisor).ok_or_else(|| {
                 Status::failed_precondition(format!(
@@ -756,7 +806,9 @@ mod tests {
         let caps = detected.capabilities;
         assert!(caps.is_kvm_built_in && caps.is_vsock_built_in && caps.is_virtio_blk_built_in);
         assert!(caps.is_ext4_built_in && detected.is_virtio_pci_built_in);
-        assert!(!caps.is_virtio_mem_built_in);
+        assert!(!caps.is_virtio_mem_built_in && !caps.is_display_built_in);
+        let display = detect(&arm64(b"\0virtio_gpu\0\0virtio_input\0"), None).unwrap();
+        assert!(display.capabilities.is_display_built_in);
     }
 
     #[test]
@@ -804,12 +856,16 @@ mod tests {
     }
 
     fn kernel(name: &str, hypervisors: &[Hypervisor]) -> Kernel {
+        kernel_of(name, hypervisors, FULL)
+    }
+
+    fn kernel_of(name: &str, hypervisors: &[Hypervisor], config: &str) -> Kernel {
         Kernel {
             name: name.into(),
             path: name.into(),
             digest: format!("{name:0>64}"),
             hypervisors: hypervisors.to_vec(),
-            detected: Arc::new(detect(&arm64(b""), Some(FULL)).unwrap()),
+            detected: Arc::new(detect(&arm64(b""), Some(config)).unwrap()),
         }
     }
 
@@ -829,7 +885,7 @@ mod tests {
             let name = kernels.fallback_default(h).unwrap();
             kernels.defaults.insert(h, name);
         }
-        let pick = |h, name| kernels.choose(h, name).map(|k| k.name.clone());
+        let pick = |h, name| kernels.choose(h, name, false).map(|k| k.name.clone());
         assert_eq!(pick(Hypervisor::Firecracker, "").unwrap(), "firecracker-ci");
         assert_eq!(pick(Hypervisor::CloudHypervisor, "").unwrap(), "ch-linux");
         assert_eq!(
@@ -848,7 +904,36 @@ mod tests {
             "{}",
             err.message()
         );
-        assert!(kernels.choose(Hypervisor::Vz, "").is_err());
+        assert!(kernels.choose(Hypervisor::Vz, "", false).is_err());
+    }
+
+    /// A template with a display gets a kernel with virtio-gpu and
+    /// virtio-input, the hypervisor's default only when it has them.
+    #[test]
+    fn a_display_template_gets_a_kernel_with_the_display_drivers() {
+        let display = format!("{FULL}CONFIG_DRM_VIRTIO_GPU=y\nCONFIG_VIRTIO_INPUT=y\n");
+        let mut kernels = Kernels {
+            list: vec![
+                kernel("ch-linux", &[Hypervisor::CloudHypervisor]),
+                kernel_of("ch-linux-display", &[Hypervisor::CloudHypervisor], &display),
+            ],
+            defaults: HashMap::new(),
+        };
+        kernels
+            .defaults
+            .insert(Hypervisor::CloudHypervisor, "ch-linux".into());
+        let pick = |name, has_display| {
+            kernels
+                .choose(Hypervisor::CloudHypervisor, name, has_display)
+                .map(|k| k.name.clone())
+        };
+        assert_eq!(pick("", false).unwrap(), "ch-linux");
+        assert_eq!(pick("", true).unwrap(), "ch-linux-display");
+        assert_eq!(pick("ch-linux-display", false).unwrap(), "ch-linux-display");
+        let err = pick("ch-linux", true).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("virtio-gpu"), "{}", err.message());
+        assert!(kernels.choose(Hypervisor::Firecracker, "", true).is_err());
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -922,6 +1007,7 @@ mod tests {
             is_vsock_built_in: true,
             is_virtio_blk_built_in: true,
             is_ext4_built_in: true,
+            is_display_built_in: false,
         };
         for (file, arch, version, source, expected) in [
             (

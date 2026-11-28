@@ -205,6 +205,17 @@ export class TemplateBuilder {
   }
 
   /** Runs a shell command. */
+  /**
+   * Gives each sandbox a display of that resolution, with a keyboard and a
+   * tablet. A Linux template needs Cloud Hypervisor and a kernel with
+   * virtio-gpu and virtio-input built in, which the node picks when none is
+   * named. A build on a template with a display keeps it.
+   */
+  withDisplay(display: DisplayResolution): this {
+    this.display = display;
+    return this;
+  }
+
   runCmd(...commands: string[]): this {
     for (const command of commands) {
       if (command.trim()) this.steps.push({ run: command });

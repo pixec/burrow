@@ -927,6 +927,8 @@ message KernelCapabilities {
   // virtio-blk and ext4, which the root disk is.
   bool is_virtio_blk_built_in = 4;
   bool is_ext4_built_in = 5;
+  // virtio-gpu and virtio-input, which a template with a display needs.
+  bool is_display_built_in = 6;
 }
 
 // What restoring a guest's saved memory needs of the CPU under it. A guest

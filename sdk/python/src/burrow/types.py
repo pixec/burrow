@@ -218,6 +218,8 @@ class KernelCapabilities:
     vsock: bool = False
     virtio_blk: bool = False
     ext4: bool = False
+    # virtio-gpu and virtio-input, which a template with a display needs.
+    display: bool = False
 
 
 @dataclass

@@ -1123,6 +1123,8 @@ export interface KernelCapabilities {
   vsock: boolean;
   virtioBlk: boolean;
   ext4: boolean;
+  /** virtio-gpu and virtio-input, which a template with a display needs. */
+  display: boolean;
 }
 
 /** A guest kernel, named on a node and identified by content. */

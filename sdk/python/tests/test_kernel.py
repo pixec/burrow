@@ -17,6 +17,7 @@ KERNEL = common_pb2.Kernel(
         is_vsock_built_in=True,
         is_virtio_blk_built_in=True,
         is_ext4_built_in=True,
+        is_display_built_in=True,
     ),
     detected_from="strings",
 )
@@ -26,7 +27,9 @@ PARSED = KernelInfo(
     digest="ab" * 32,
     version="7.2.8+",
     arch="x86_64",
-    capabilities=KernelCapabilities(kvm=True, virtio_mem=True, vsock=True, virtio_blk=True, ext4=True),
+    capabilities=KernelCapabilities(
+        kvm=True, virtio_mem=True, vsock=True, virtio_blk=True, ext4=True, display=True
+    ),
     detected_from="strings",
 )
 

@@ -302,6 +302,11 @@ enum Command {
         /// Hypervisor's own for Cloud Hypervisor.
         #[arg(long)]
         kernel: Option<String>,
+        /// Give each sandbox of the template a display of this resolution,
+        /// as WIDTHxHEIGHT, with a keyboard and a tablet. Cloud Hypervisor
+        /// only; the kernel defaults to one with virtio-gpu built in.
+        #[arg(long, value_parser = parse_resolution)]
+        display: Option<common::Display>,
     },
     /// Save a sandbox's state as a snapshot. The sandbox keeps running.
     Commit {
@@ -1775,6 +1780,11 @@ enum TemplatesCommand {
         /// Hypervisor's own for Cloud Hypervisor.
         #[arg(long)]
         kernel: Option<String>,
+        /// Give each sandbox of the template a display of this resolution,
+        /// as WIDTHxHEIGHT, with a keyboard and a tablet. Cloud Hypervisor
+        /// only; the kernel defaults to one with virtio-gpu built in.
+        #[arg(long, value_parser = parse_resolution)]
+        display: Option<common::Display>,
     },
     /// Build a template: steps run on another template, or macOS installed
     /// from a restore image on a Mac node.
@@ -1818,6 +1828,11 @@ enum TemplatesCommand {
         /// Domain the build may reach. Repeatable; none means any.
         #[arg(long = "allow-domain")]
         allow_domains: Vec<String>,
+        /// Give each sandbox of the template a display of this resolution,
+        /// as WIDTHxHEIGHT, with a keyboard and a tablet. Defaults to the
+        /// base template's.
+        #[arg(long, value_parser = parse_resolution, conflicts_with = "from_ipsw")]
+        display: Option<common::Display>,
     },
     /// Import an installed Windows disk as a template: a raw disk made by
     /// scripts/windows, placed in the node's imports directory
@@ -2264,7 +2279,19 @@ async fn main() -> anyhow::Result<()> {
             systemd,
             hypervisor,
             kernel,
-        } => import_template(&mut client, images, name, systemd, hypervisor, kernel).await?,
+            display,
+        } => {
+            import_template(
+                &mut client,
+                images,
+                name,
+                systemd,
+                hypervisor,
+                kernel,
+                display,
+            )
+            .await?
+        }
         Command::Commit {
             sandbox,
             expiration_secs,
@@ -2945,7 +2972,19 @@ async fn main() -> anyhow::Result<()> {
             systemd,
             hypervisor,
             kernel,
-        }) => import_template(&mut client, images, name, systemd, hypervisor, kernel).await?,
+            display,
+        }) => {
+            import_template(
+                &mut client,
+                images,
+                name,
+                systemd,
+                hypervisor,
+                kernel,
+                display,
+            )
+            .await?
+        }
         Command::Templates(TemplatesCommand::Build {
             name,
             from,
@@ -2957,6 +2996,7 @@ async fn main() -> anyhow::Result<()> {
             mem_mib,
             disk_mib,
             allow_domains,
+            display,
         }) => {
             let request = api::BuildTemplateRequest {
                 name,
@@ -2972,6 +3012,7 @@ async fn main() -> anyhow::Result<()> {
                 mem_mib,
                 disk_mib,
                 allow_domains,
+                display,
                 ..Default::default()
             };
             build_template(&mut client, request).await?
@@ -4442,7 +4483,7 @@ fn kernel_table(nodes: &[api::Node]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<24} {:<16} {:<10} {:<12} {:<30} {:<40} {:<8} DIGEST",
+        "{:<24} {:<16} {:<10} {:<12} {:<30} {:<48} {:<8} DIGEST",
         "NODE", "KERNEL", "VERSION", "ARCH", "HYPERVISORS", "CAPABILITIES", "FROM"
     );
     for node in nodes {
@@ -4455,6 +4496,7 @@ fn kernel_table(nodes: &[api::Node]) -> String {
                 (caps.is_vsock_built_in, "vsock"),
                 (caps.is_virtio_blk_built_in, "virtio-blk"),
                 (caps.is_ext4_built_in, "ext4"),
+                (caps.is_display_built_in, "display"),
             ]
             .into_iter()
             .filter_map(|(has, name)| has.then_some(name))
@@ -4469,7 +4511,7 @@ fn kernel_table(nodes: &[api::Node]) -> String {
                 .collect();
             let _ = writeln!(
                 out,
-                "{:<24} {:<16} {:<10} {:<12} {:<30} {:<40} {:<8} {}",
+                "{:<24} {:<16} {:<10} {:<12} {:<30} {:<48} {:<8} {}",
                 truncate(&info.id, 24),
                 kernel.name,
                 kernel.version,
@@ -4986,6 +5028,7 @@ async fn import_template(
     is_systemd: bool,
     hypervisor: Option<String>,
     kernel: Option<String>,
+    display: Option<common::Display>,
 ) -> anyhow::Result<()> {
     let hypervisor = hypervisor.unwrap_or_default();
     let kernel = kernel.unwrap_or_default();
@@ -4999,6 +5042,7 @@ async fn import_template(
             is_systemd,
             hypervisor,
             kernel,
+            display,
             ..Default::default()
         },
         Err(kits) => api::BuildTemplateRequest {
@@ -5007,6 +5051,7 @@ async fn import_template(
             is_systemd,
             hypervisor,
             kernel,
+            display,
             ..Default::default()
         },
     };

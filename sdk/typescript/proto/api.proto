@@ -437,9 +437,11 @@ message BuildTemplateRequest {
   // Each sandbox of a `from_disk` build gets a TPM 2.0 of its own, as
   // Windows 11 expects. Recorded with the build.
   bool is_tpm = 16;
-  // Each sandbox of a `from_disk` build gets a display of this resolution,
-  // with a keyboard and a tablet. Unset builds a headless template. Recorded
-  // with the build.
+  // Each sandbox of the build gets a display of this resolution, with a
+  // keyboard and a tablet: a Windows `from_disk` import, or a Linux build
+  // under Cloud Hypervisor, whose kernel then needs virtio-gpu and
+  // virtio-input. Unset builds a headless template, or one with its base's
+  // display. Recorded with the build.
   burrow.common.v1.Display display = 17;
 }
 

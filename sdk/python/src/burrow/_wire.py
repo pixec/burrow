@@ -60,6 +60,7 @@ def kernel(raw: Any) -> Any:
             vsock=caps.is_vsock_built_in,
             virtio_blk=caps.is_virtio_blk_built_in,
             ext4=caps.is_ext4_built_in,
+            display=caps.is_display_built_in,
         ),
         detected_from=raw.detected_from,
         hypervisors=list(raw.hypervisors),

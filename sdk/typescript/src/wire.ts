@@ -57,6 +57,7 @@ export function toKernelInfo(raw: any): KernelInfo | null {
       vsock: Boolean(caps.isVsockBuiltIn),
       virtioBlk: Boolean(caps.isVirtioBlkBuiltIn),
       ext4: Boolean(caps.isExt4BuiltIn),
+      display: Boolean(caps.isDisplayBuiltIn),
     },
     detectedFrom: raw.detectedFrom ?? "",
   };

@@ -24,6 +24,7 @@ use tonic::Status;
 
 use burrow_proto::api::v1 as api;
 use burrow_proto::common::v1 as common;
+use burrow_vmm::HypervisorExt as _;
 
 use crate::sandbox::SandboxManager;
 
@@ -328,17 +329,43 @@ fn chosen_kernel(
     manager: &SandboxManager,
     hypervisor: &str,
     requested: &str,
+    has_display: bool,
 ) -> Result<KernelSource, Status> {
     let (hypervisor, _) = crate::oci::ImageEnvironment {
         hypervisor: hypervisor.to_string(),
         ..Default::default()
     }
     .machine()?;
-    let kernel = manager.kernels().choose(hypervisor, requested)?;
+    let kernel = manager
+        .kernels()
+        .choose(hypervisor, requested, has_display)?;
     Ok(KernelSource {
         name: kernel.name.clone(),
         path: kernel.path.clone(),
     })
+}
+
+/// The display a Linux build's sandboxes get, refused under a hypervisor
+/// that cannot give a guest one.
+fn checked_display(
+    display: Option<&common::Display>,
+    hypervisor: &str,
+) -> Result<Option<crate::oci::Display>, Status> {
+    let Some(display) = display else {
+        return Ok(None);
+    };
+    let display = crate::oci::Display::from_proto(display)?;
+    let (hypervisor, _) = crate::oci::ImageEnvironment {
+        hypervisor: hypervisor.to_string(),
+        ..Default::default()
+    }
+    .machine()?;
+    if !hypervisor.capabilities().is_display_supported {
+        return Err(Status::failed_precondition(format!(
+            "{hypervisor} cannot give a guest a display"
+        )));
+    }
+    Ok(Some(display))
 }
 
 /// Gives a freshly built template its kernel, replacing any it had, and
@@ -843,10 +870,10 @@ pub async fn build(
     insecure: Vec<String>,
     tx: LogTx,
 ) {
-    if request.display.is_some() && request.from_disk.is_empty() {
+    if request.display.is_some() && (!request.kits.is_empty() || !request.from_ipsw.is_empty()) {
         let _ = tx
             .send(Err(Status::invalid_argument(
-                "display is taken only with from_disk",
+                "a kit or macOS template has no display",
             )))
             .await;
         return;
@@ -936,7 +963,7 @@ async fn run_build(
             ));
         }
         let hypervisor = chosen_hypervisor(manager, &request.hypervisor, "")?;
-        let kernel = chosen_kernel(manager, &hypervisor, &request.kernel)?;
+        let kernel = chosen_kernel(manager, &hypervisor, &request.kernel, false)?;
         let (name, key, manifest) = from_image::import_kit(
             data_dir,
             &request.name,
@@ -963,14 +990,16 @@ async fn run_build(
     // An OCI base has to be converted into a build before anything can be
     // run in it. With no steps that is the whole build; with steps, the
     // converted image is the base they run on, kept as an untagged build.
-    let (base_key, base_manifest, hypervisor, kernel) = if !request.from_image.is_empty() {
+    let (base_key, base_manifest, hypervisor, kernel, display) = if !request.from_image.is_empty() {
         let hypervisor = chosen_hypervisor(manager, &request.hypervisor, "")?;
-        let kernel = chosen_kernel(manager, &hypervisor, &request.kernel)?;
+        let display = checked_display(request.display.as_ref(), &hypervisor)?;
+        let kernel = chosen_kernel(manager, &hypervisor, &request.kernel, display.is_some())?;
         let (key, manifest) = from_image::import(
             data_dir,
             &request.from_image,
             request.is_systemd,
             &hypervisor,
+            display,
             &kernel,
             guest_binary,
             credentials,
@@ -995,7 +1024,7 @@ async fn run_build(
             tx,
         )
         .await?;
-        (base.key, base.manifest, hypervisor, kernel)
+        (base.key, base.manifest, hypervisor, kernel, display)
     } else {
         if request.from.is_empty() {
             return Err(Status::invalid_argument(
@@ -1008,6 +1037,11 @@ async fn run_build(
             .ok_or_else(|| Status::not_found(format!("no base build {}", request.from)))?;
         let base = crate::oci::image_environment(data_dir, &key).await;
         let hypervisor = chosen_hypervisor(manager, &request.hypervisor, &base.hypervisor)?;
+        let display = match &request.display {
+            Some(display) => Some(*display),
+            None => base.display.map(crate::oci::Display::to_proto),
+        };
+        let display = checked_display(display.as_ref(), &hypervisor)?;
         let is_same_machine = crate::oci::ImageEnvironment {
             hypervisor: hypervisor.clone(),
             ..Default::default()
@@ -1016,15 +1050,20 @@ async fn run_build(
         .ok()
             == base.machine().ok();
         // A build on a base keeps the base's kernel, the file itself, unless
-        // it names another or moves to a hypervisor the base's may not boot.
-        let kernel = match request.kernel.is_empty() && is_same_machine && !base.kernel.is_empty() {
+        // it names another, moves to a hypervisor the base's may not boot or
+        // adds a display the base's may not drive.
+        let is_kernel_kept = request.kernel.is_empty()
+            && is_same_machine
+            && !base.kernel.is_empty()
+            && (display.is_none() || base.display.is_some());
+        let kernel = match is_kernel_kept {
             true => KernelSource {
                 name: base.kernel.clone(),
                 path: builds_dir(data_dir).join(&key).join(crate::boot::KERNEL),
             },
-            false => chosen_kernel(manager, &hypervisor, &request.kernel)?,
+            false => chosen_kernel(manager, &hypervisor, &request.kernel, display.is_some())?,
         };
-        (key, manifest, hypervisor, kernel)
+        (key, manifest, hypervisor, kernel, display)
     };
 
     let _base = manager.use_build(&base_key).await?;
@@ -1040,6 +1079,7 @@ async fn run_build(
         kernel_digest: crate::kernels::digest(&kernel.path)
             .await
             .map_err(|err| Status::failed_precondition(format!("kernel {}: {err}", kernel.name)))?,
+        display,
         ..Default::default()
     };
     let config_key = serde_json::to_string(&config)
@@ -1781,6 +1821,7 @@ pub mod from_image {
         image: &str,
         is_systemd: bool,
         hypervisor: &str,
+        display: Option<crate::oci::Display>,
         kernel: &KernelSource,
         guest_binary: &Path,
         credentials: &crate::oci::auth::Store,
@@ -1800,6 +1841,11 @@ pub mod from_image {
         // so a create runs its lifecycle, exactly as an import of several
         // would. A mixin alone cannot compose, and stays an ordinary template.
         if crate::kit::is_kit(&pulled) {
+            if display.is_some() {
+                return Err(Status::invalid_argument(format!(
+                    "{image} is a kit, and a kit template has no display"
+                )));
+            }
             let loaded = crate::kit::load(image, &pulled)?;
             let blobs = [(pulled.digest.clone(), pulled.layers.clone())].into();
             match crate::kit::assemble(vec![loaded], blobs, &mut progress) {
@@ -1820,6 +1866,7 @@ pub mod from_image {
         }
         environment.systemd |= is_systemd;
         environment.hypervisor = hypervisor.to_string();
+        environment.display = display;
         stage(
             data_dir,
             &pulled.layers,

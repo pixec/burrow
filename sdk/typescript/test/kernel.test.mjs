@@ -13,7 +13,7 @@ const kernel = {
   digest: "ab".repeat(32),
   version: "7.2.8+",
   arch: "x86_64",
-  capabilities: { isKvmBuiltIn: true, isVirtioMemBuiltIn: true, isVsockBuiltIn: true, isVirtioBlkBuiltIn: true, isExt4BuiltIn: true },
+  capabilities: { isKvmBuiltIn: true, isVirtioMemBuiltIn: true, isVsockBuiltIn: true, isVirtioBlkBuiltIn: true, isExt4BuiltIn: true, isDisplayBuiltIn: true },
   detectedFrom: "strings",
 };
 
@@ -22,7 +22,7 @@ const parsed = {
   digest: "ab".repeat(32),
   version: "7.2.8+",
   arch: "x86_64",
-  capabilities: { kvm: true, virtioMem: true, vsock: true, virtioBlk: true, ext4: true },
+  capabilities: { kvm: true, virtioMem: true, vsock: true, virtioBlk: true, ext4: true, display: true },
   detectedFrom: "strings",
 };
 
