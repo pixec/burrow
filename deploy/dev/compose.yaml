@@ -8,6 +8,7 @@
 #
 #   cargo zigbuild --release --target aarch64-unknown-linux-musl \
 #     -p burrow-orchestrator -p burrow-daemon -p burrow-cli -p burrow-guest
+#   cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36 -p burrow-h264
 #   docker --context colima-burrow compose -f deploy/dev/compose.yaml up
 #
 # Binaries are bind-mounted from target/, so the loop is: zigbuild + restart.
@@ -123,7 +124,7 @@ services:
     # credentials. A CLI on this machine reaches it through the published
     # port once `node` and `node2` resolve here: add
     # `127.0.0.1 node node2` to /etc/hosts.
-    command: /burrow/bin/burrowd serve --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --advertise node:7071 --access-listen 0.0.0.0:7073 --access-advertise http://node:7073 --node-id node_local_docker --label rack=a1 --label tier=general --mesh-endpoint node:51820 --api-key dev-token --node-token dev-node-token --otlp-endpoint http://otel-collector:4317 --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor
+    command: /burrow/bin/burrowd serve --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --advertise node:7071 --access-listen 0.0.0.0:7073 --access-advertise http://node:7073 --node-id node_local_docker --label rack=a1 --label tier=general --mesh-endpoint node:51820 --api-key dev-token --node-token dev-node-token --otlp-endpoint http://otel-collector:4317 --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
     ports:
       # This node's edge: http://<port>-<sandbox-id>.node.sandbox.local:7081/
       # Opt-in, and off by default. A node without one has no hostname routing,
@@ -163,6 +164,8 @@ services:
       - net.ipv4.ip_forward=1
     volumes:
       - ../../target/aarch64-unknown-linux-musl/release:/burrow/bin:ro
+      # burrow-h264 is linked against glibc to load Cisco's OpenH264.
+      - ../../target/aarch64-unknown-linux-gnu/release:/burrow/gnu:ro
       # Development-harness credentials for the local test registry. Not secrets: the
       # registry they open is created by this file too.
       - ./registry/registry-auth.json:/etc/burrow/registry-auth.json:ro
@@ -186,7 +189,7 @@ services:
       target: dev
       args:
         FC_ARCH: aarch64
-    command: /burrow/bin/burrowd serve --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --advertise node2:7071 --access-listen 0.0.0.0:7074 --access-advertise http://node2:7074 --node-id node_local_docker_2 --label rack=b7 --label tier=dedicated --mesh-endpoint node2:51820 --api-key dev-token --node-token dev-node-token --otlp-endpoint http://otel-collector:4317 --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node2.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor
+    command: /burrow/bin/burrowd serve --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --advertise node2:7071 --access-listen 0.0.0.0:7074 --access-advertise http://node2:7074 --node-id node_local_docker_2 --label rack=b7 --label tier=dedicated --mesh-endpoint node2:51820 --api-key dev-token --node-token dev-node-token --otlp-endpoint http://otel-collector:4317 --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node2.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
     ports:
       # node2's edge, on its own domain: an edge serves only the sandboxes its
       # node holds, so each node needs a wildcard of its own. Loopback only,
@@ -219,6 +222,8 @@ services:
       - net.ipv4.ip_forward=1
     volumes:
       - ../../target/aarch64-unknown-linux-musl/release:/burrow/bin:ro
+      # burrow-h264 is linked against glibc to load Cisco's OpenH264.
+      - ../../target/aarch64-unknown-linux-gnu/release:/burrow/gnu:ro
       - ./registry/registry-auth.json:/etc/burrow/registry-auth.json:ro
       - ./objstore/store.key:/etc/burrow/store.key:ro
       - burrow-data-2:/var/lib/burrow

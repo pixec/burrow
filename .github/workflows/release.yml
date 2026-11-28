@@ -41,10 +41,12 @@ jobs:
           - arch: x86_64
             docker_arch: amd64
             target: x86_64-unknown-linux-musl
+            gnu_target: x86_64-unknown-linux-gnu
             windows_target: x86_64-pc-windows-gnullvm
           - arch: aarch64
             docker_arch: arm64
             target: aarch64-unknown-linux-musl
+            gnu_target: aarch64-unknown-linux-gnu
             windows_target: aarch64-pc-windows-gnullvm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,7 +84,7 @@ jobs:
           python3 -m pip install ziglang==0.13.0
           command -v cargo-zigbuild >/dev/null || \
             cargo install cargo-zigbuild --locked --version 0.19.8
-          rustup target add ${{ matrix.target }} ${{ matrix.windows_target }}
+          rustup target add ${{ matrix.target }} ${{ matrix.gnu_target }} ${{ matrix.windows_target }}
 
       # The tag is the version, so the binaries report it too: `burrow
       # --version` on a v0.2.0 download must not say 0.1.0 because nobody
@@ -105,10 +107,13 @@ jobs:
       # which the step above already did.
       # burrow-guest is the guest init rather than a host binary, but the node
       # copies it into every template it builds, so it is built too.
+      # burrow-h264 loads Cisco's OpenH264 binary, which a static musl binary
+      # cannot, so it is built against the node image's glibc (bookworm, 2.36).
       - name: Build
         run: |
           cargo zigbuild --release --target ${{ matrix.target }} \
             -p burrow-orchestrator -p burrow-daemon -p burrow-cli -p burrow-guest
+          cargo zigbuild --release --target ${{ matrix.gnu_target }}.2.36 -p burrow-h264
           cargo zigbuild --release --target ${{ matrix.windows_target }} -p burrow-guest
 
       # Two layouts of the same binaries: dist/<docker-arch>/ is what the
@@ -123,6 +128,9 @@ jobs:
             cp "$out/$bin" "dist/${{ matrix.docker_arch }}/$bin"
             cp "$out/$bin" "release/$bin-${{ matrix.arch }}-${{ steps.version.outputs.version }}"
           done
+          h264=target/${{ matrix.gnu_target }}/release/burrow-h264
+          cp "$h264" "dist/${{ matrix.docker_arch }}/burrow-h264"
+          cp "$h264" "release/burrow-h264-${{ matrix.arch }}-${{ steps.version.outputs.version }}"
           exe=target/${{ matrix.windows_target }}/release/burrow-guest.exe
           cp "$exe" "dist/${{ matrix.docker_arch }}/burrow-guest.exe"
           cp "$exe" "release/burrow-guest-windows-${{ matrix.arch }}-${{ steps.version.outputs.version }}.exe"

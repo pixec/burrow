@@ -126,12 +126,40 @@ ARG FC_KERNEL=v1.15/vmlinux-6.1.155
 ARG FC_KERNEL_SHA256_X86_64=e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
 ARG FC_KERNEL_SHA256_AARCH64=e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591
 
+# Cisco's prebuilt OpenH264, which burrow-h264 loads to stream displays to
+# browsers as H.264. Cisco covers the H.264 patent royalties for this binary
+# as Cisco distributes it, and not for OpenH264 built from source, so it is
+# fetched from Cisco rather than built or repackaged. The checksums are of
+# the decompressed libraries; the openh264 crate checks the same ones before
+# loading. Bump them with OPENH264.
+ARG OPENH264=2.7.0
+ARG OPENH264_SHA256_X86_64=1522f873a482923c5ec018a4415e1866898197528828c50f90fd300c94620df3
+ARG OPENH264_SHA256_AARCH64=9ac664b0154fd0868491c2a904397b8a05779874c0603b8b1f16ad15de1ffd82
+
 # e2fsprogs builds the ext4 images that OCI imports and volumes are made of
 # without mounting them (mkfs.ext4 -d).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl iproute2 nftables e2fsprogs \
+        bzip2 ca-certificates curl iproute2 libstdc++6 nftables e2fsprogs \
         wireguard-tools conntrack swtpm && \
     rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    arch="$FC_ARCH"; \
+    if [ -z "$arch" ]; then \
+        case "$TARGETARCH" in \
+            amd64) arch=x86_64 ;; \
+            arm64) arch=aarch64 ;; \
+        esac; \
+    fi; \
+    case "$arch" in \
+        x86_64) name=linux64; want="$OPENH264_SHA256_X86_64" ;; \
+        aarch64) name=linux-arm64; want="$OPENH264_SHA256_AARCH64" ;; \
+        *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /usr/local/lib/burrow; \
+    curl -fsSL "https://ciscobinary.openh264.org/libopenh264-${OPENH264}-${name}.8.so.bz2" \
+        | bunzip2 > /usr/local/lib/burrow/libopenh264.so; \
+    echo "${want}  /usr/local/lib/burrow/libopenh264.so" | sha256sum -c -
 
 COPY --from=firecracker /build/firecracker-bin/firecracker /build/firecracker-bin/jailer /usr/local/bin/
 RUN firecracker --version
@@ -188,6 +216,7 @@ CMD ["/burrow/bin/burrowd"]
 FROM base AS release
 ARG TARGETARCH
 COPY dist/${TARGETARCH}/burrowd /burrow/bin/burrowd
+COPY dist/${TARGETARCH}/burrow-h264 /burrow/bin/burrow-h264
 COPY dist/${TARGETARCH}/burrow-guest /burrow/bin/burrow-guest
 COPY dist/${TARGETARCH}/burrow-guest.exe /burrow/bin/burrow-guest.exe
 ENTRYPOINT ["/burrow/bin/burrowd"]
