@@ -50,6 +50,7 @@ features = [
     "Wdk_Graphics_Direct3D",
     "Wdk_Storage_FileSystem",
     "Wdk_System_SystemServices",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

@@ -8,17 +8,24 @@
 //! starts itself in the console session as LocalSystem, on `winsta0`, where
 //! that process attaches to whichever desktop has input, the lock screen's
 //! or a signed-in user's, and sets the mode there.
-
-#![allow(clippy::result_large_err)]
+//!
+//! viogpudo lists only the modes it knew when it started: those its EDID
+//! names, and the one the host offered then. For any other, the agent
+//! restarts the display device, which starts the driver again with the
+//! offered mode as its first.
 
 use std::io::Read as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::time::{Duration, Instant};
 
-use tonic::Status;
 use windows_sys::Wdk::Graphics::Direct3D::{
     D3DKMT_ADAPTERINFO, D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2, D3DKMT_ESCAPE,
     D3DKMT_ESCAPE_DRIVERPRIVATE, D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTEscape,
+};
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_DISABLE_UI_NOT_OK, CM_Disable_DevNode, CM_Enable_DevNode, CM_GETIDLIST_FILTER_ENUMERATOR,
+    CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_NORMAL,
+    CM_Locate_DevNodeW, CR_SUCCESS,
 };
 use windows_sys::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
@@ -51,7 +58,13 @@ pub const HELPER: &str = "display-mode";
 
 /// How long the helper waits for the display to list the mode, which it
 /// does once viogpudo has handled the host's display event.
-const LISTED_WITHIN: Duration = Duration::from_secs(15);
+const LISTED_WITHIN: Duration = Duration::from_secs(5);
+
+/// The helper's exit code when the display does not list the mode.
+const NOT_LISTED: u32 = 3;
+
+/// viogpudo's hardware ID.
+const DEVICE: &str = "PCI\\VEN_1AF4&DEV_1050";
 
 /// How often the agent reads the driver's custom mode.
 const POLL: Duration = Duration::from_secs(1);
@@ -77,14 +90,23 @@ pub fn follow() {
     let spawned = std::thread::Builder::new()
         .name("display".into())
         .spawn(|| {
-            let Some(adapter) = Adapter::find() else {
+            let Some(mut adapter) = Adapter::find() else {
                 return;
             };
-            let (mut wanted, mut tries) = (None, 0);
+            let (mut wanted, mut tries, mut is_restarted) = (None, 0, false);
             loop {
-                let offered = adapter.custom_mode();
-                if offered != wanted {
-                    (wanted, tries) = (offered, 0);
+                let offered = match adapter.custom_mode() {
+                    Some(mode) => Some(mode),
+                    None => match Adapter::find() {
+                        Some(found) => {
+                            adapter = found;
+                            adapter.custom_mode()
+                        }
+                        None => None,
+                    },
+                };
+                if offered.is_some() && offered != wanted {
+                    (wanted, tries, is_restarted) = (offered, 0, false);
                 }
                 if let Some((width, height)) = wanted
                     && tries < TRIES
@@ -92,10 +114,18 @@ pub fn follow() {
                     tries += 1;
                     match launch(width, height) {
                         Ok(()) => tries = TRIES,
-                        Err(status) => tracing::warn!(
+                        Err(Unset::NotListed) if !is_restarted => {
+                            is_restarted = true;
+                            tries = 0;
+                            if let Err(err) = restart_device() {
+                                tracing::warn!(%err, "could not restart the display device");
+                            }
+                            continue;
+                        }
+                        Err(err) => tracing::warn!(
                             width,
                             height,
-                            err = status.message(),
+                            err = %err,
                             "could not set the display's resolution"
                         ),
                     }
@@ -163,13 +193,30 @@ impl Drop for Adapter {
     }
 }
 
+/// Why the helper left the display as it was.
+enum Unset {
+    NotListed,
+    Failed(String),
+}
+
+impl std::fmt::Display for Unset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotListed => f.write_str("the display does not list the mode"),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Runs the helper in the console session and waits for it.
-fn launch(width: u32, height: u32) -> Result<(), Status> {
-    let internal = |what: &str, err: std::io::Error| Status::internal(format!("{what}: {err}"));
+fn launch(width: u32, height: u32) -> Result<(), Unset> {
+    let internal = |what: &str, err: std::io::Error| Unset::Failed(format!("{what}: {err}"));
     // SAFETY: no arguments.
     let session = unsafe { WTSGetActiveConsoleSessionId() };
     if session == u32::MAX {
-        return Err(Status::unavailable("no session is attached to the console"));
+        return Err(Unset::Failed(
+            "no session is attached to the console".into(),
+        ));
     }
     let token = console_token(session).map_err(|err| internal("console token", err))?;
     let exe = std::env::current_exe().map_err(|err| internal("current_exe", err))?;
@@ -219,11 +266,59 @@ fn launch(width: u32, height: u32) -> Result<(), Status> {
     let _ = std::fs::File::from(output).read_to_string(&mut said);
     match process::wait(&child) {
         0 => Ok(()),
-        _ => Err(Status::failed_precondition(format!(
-            "the display stays as it is: {}",
-            said.trim()
-        ))),
+        NOT_LISTED => Err(Unset::NotListed),
+        _ => Err(Unset::Failed(said.trim().to_string())),
     }
+}
+
+/// Disables and enables the display device, which starts viogpudo again.
+fn restart_device() -> std::io::Result<()> {
+    let failed = |what: &str, code: u32| std::io::Error::other(format!("{what}: CONFIGRET {code}"));
+    let filter = win::wide("PCI");
+    let mut len = 0u32;
+    // SAFETY: `len` is written; the filter is NUL-terminated.
+    let code = unsafe {
+        CM_Get_Device_ID_List_SizeW(&mut len, filter.as_ptr(), CM_GETIDLIST_FILTER_ENUMERATOR)
+    };
+    if code != CR_SUCCESS {
+        return Err(failed("CM_Get_Device_ID_List_Size", code));
+    }
+    let mut ids = vec![0u16; len as usize];
+    // SAFETY: `ids` holds `len` characters.
+    let code = unsafe {
+        CM_Get_Device_ID_ListW(
+            filter.as_ptr(),
+            ids.as_mut_ptr(),
+            len,
+            CM_GETIDLIST_FILTER_ENUMERATOR,
+        )
+    };
+    if code != CR_SUCCESS {
+        return Err(failed("CM_Get_Device_ID_List", code));
+    }
+    let id = ids
+        .split(|c| *c == 0)
+        .map(String::from_utf16_lossy)
+        .find(|id| id.to_ascii_uppercase().starts_with(DEVICE))
+        .ok_or_else(|| std::io::Error::other("no display device"))?;
+    let id = win::wide(&id);
+    let mut node = 0u32;
+    // SAFETY: `node` is written; `id` is NUL-terminated.
+    let code = unsafe { CM_Locate_DevNodeW(&mut node, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
+    if code != CR_SUCCESS {
+        return Err(failed("CM_Locate_DevNode", code));
+    }
+    // SAFETY: `node` is the device's node.
+    let code = unsafe { CM_Disable_DevNode(node, CM_DISABLE_UI_NOT_OK) };
+    if code != CR_SUCCESS {
+        return Err(failed("CM_Disable_DevNode", code));
+    }
+    // SAFETY: as above.
+    let code = unsafe { CM_Enable_DevNode(node, 0) };
+    if code != CR_SUCCESS {
+        return Err(failed("CM_Enable_DevNode", code));
+    }
+    Ok(())
 }
 
 /// The agent's own token, as a primary token in `session`.
@@ -292,6 +387,7 @@ pub fn helper(args: &[String]) -> i32 {
     };
     match apply(width, height) {
         Ok(()) => 0,
+        Err(Unset::NotListed) => NOT_LISTED as i32,
         Err(err) => {
             println!("{err}");
             1
@@ -299,12 +395,12 @@ pub fn helper(args: &[String]) -> i32 {
     }
 }
 
-fn apply(width: u32, height: u32) -> Result<(), String> {
-    attach_to_input_desktop()?;
+fn apply(width: u32, height: u32) -> Result<(), Unset> {
+    attach_to_input_desktop().map_err(Unset::Failed)?;
     let deadline = Instant::now() + LISTED_WITHIN;
     while !is_listed(width, height) {
         if Instant::now() >= deadline {
-            return Err(format!("the display does not list {width}x{height}"));
+            return Err(Unset::NotListed);
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -318,9 +414,9 @@ fn apply(width: u32, height: u32) -> Result<(), String> {
     let changed = change_display_settings(width, height);
     match current() {
         Some(now) if now == (width, height) => Ok(()),
-        now => Err(format!(
+        now => Err(Unset::Failed(format!(
             "SetDisplayConfig: {configured:?}, ChangeDisplaySettingsEx: {changed:?}, now {now:?}"
-        )),
+        ))),
     }
 }
 
