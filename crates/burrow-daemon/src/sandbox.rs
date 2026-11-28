@@ -6373,8 +6373,18 @@ impl SandboxManager {
         crate::display::resize(&socket, wanted.width, wanted.height)
             .await
             .map_err(|err| Status::unavailable(format!("{id}'s display: {err}")))?;
+        self.keep_display(id, wanted).await
+    }
+
+    /// Keeps `display` for a sandbox's next boot, once its display has been
+    /// offered it.
+    pub async fn keep_display(
+        &self,
+        id: &str,
+        display: crate::oci::Display,
+    ) -> Result<common::Sandbox, Status> {
         let sandbox = self.get(id).await?;
-        sandbox.base_record.lock().unwrap().display = Some(wanted.to_proto());
+        sandbox.base_record.lock().unwrap().display = Some(display.to_proto());
         self.persist(&sandbox).await;
         Ok(sandbox.record())
     }

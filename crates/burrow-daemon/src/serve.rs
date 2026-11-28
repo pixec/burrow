@@ -2308,6 +2308,15 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         let sandboxes = sandboxes.clone();
         tokio::spawn(async move { sandboxes.sweep_warm().await });
     }
+    {
+        let path = args.data_dir.join(crate::display::CONTROL_SOCKET);
+        let sandboxes = sandboxes.clone();
+        tokio::spawn(async move {
+            if let Err(err) = crate::display::serve_control(path, sandboxes).await {
+                tracing::warn!(%err, "serving the display control socket");
+            }
+        });
+    }
 
     // A node has no client-facing surface: everything on it is reached over the
     // node-facing hop, from the orchestrator or from a peer node. So one secret

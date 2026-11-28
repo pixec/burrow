@@ -485,6 +485,20 @@ impl Access for AccessApi {
         let viewer = crate::display::watch(&socket)
             .await
             .map_err(|err| Status::unavailable(format!("{}'s display: {err}", start.sandbox_id)))?;
+        let (sandboxes, id) = (self.api.sandboxes.clone(), start.sandbox_id.clone());
+        let viewer = viewer.on_resize(Box::new(move |width, height| {
+            let (sandboxes, id) = (sandboxes.clone(), id.clone());
+            Box::pin(async move {
+                let display = crate::oci::Display { width, height };
+                if let Err(err) = sandboxes.keep_display(&id, display).await {
+                    tracing::warn!(
+                        sandbox = id,
+                        err = err.message(),
+                        "keeping a display's resolution"
+                    );
+                }
+            })
+        }));
         let name = self
             .api
             .sandboxes
