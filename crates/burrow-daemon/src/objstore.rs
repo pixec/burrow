@@ -12,6 +12,11 @@
 //! rather than adaptive: adaptive's rate limiter, measuring a node that has
 //! sent little, held a cold upload to a request every several seconds after
 //! one throttle. The bounds on chunk uploads keep the pressure down instead.
+//!
+//! Every request is bounded in time, so a store that stops answering fails
+//! a request rather than holding it forever: opening a connection, waiting
+//! for an answer to start, each try, and all tries together. A body that
+//! stops moving part way is cut off by the SDK's stalled-stream protection.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +24,7 @@ use std::time::Duration;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::retry::{RetryConfig, RetryPartition, TokenBucket};
+use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::create_bucket::CreateBucketError;
@@ -42,6 +48,7 @@ pub struct ObjectStore {
     upload_parallelism: usize,
     /// The first wait before an upload that failed whole is tried again.
     requeue_after: Duration,
+    timeouts: Timeouts,
 }
 
 /// Where the store is, from the flags: `s3://bucket/prefix` and an endpoint,
@@ -66,6 +73,39 @@ const MAX_BACKOFF: Duration = Duration::from_secs(20);
 /// Between tries of an upload that failed whole, doubling up to the cap.
 const REQUEUE_AFTER: Duration = Duration::from_secs(30);
 const MAX_REQUEUE_AFTER: Duration = Duration::from_secs(600);
+
+/// How long each request to the store may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Timeouts {
+    /// Opening a connection.
+    pub connect: Duration,
+    /// From sending a request to the first byte of its answer, the request's
+    /// body included. A whole file's upload is given [`Self::attempt`]
+    /// instead, its body being as large as the file.
+    pub read: Duration,
+    /// One try, a whole file's upload included.
+    pub attempt: Duration,
+    /// Every try of one request, with the waits between them.
+    pub operation: Duration,
+}
+
+impl Timeouts {
+    pub const DEFAULT: Self = Self {
+        connect: Duration::from_secs(10),
+        read: Duration::from_secs(30),
+        attempt: Duration::from_secs(600),
+        operation: Duration::from_secs(900),
+    };
+
+    fn config(&self, read: Duration) -> TimeoutConfig {
+        TimeoutConfig::builder()
+            .connect_timeout(self.connect)
+            .read_timeout(read)
+            .operation_attempt_timeout(self.attempt)
+            .operation_timeout(self.operation)
+            .build()
+    }
+}
 
 impl ObjectStore {
     pub fn open(options: &Options) -> anyhow::Result<Self> {
@@ -99,6 +139,16 @@ impl ObjectStore {
         prefix: &str,
         credentials: Credentials,
     ) -> Self {
+        Self::with_timeouts(options, bucket, prefix, credentials, Timeouts::DEFAULT)
+    }
+
+    fn with_timeouts(
+        options: &Options,
+        bucket: &str,
+        prefix: &str,
+        credentials: Credentials,
+        timeouts: Timeouts,
+    ) -> Self {
         let http = aws_smithy_http_client::Builder::new()
             .tls_provider(tls::Provider::Rustls(
                 tls::rustls_provider::CryptoMode::Ring,
@@ -120,6 +170,7 @@ impl ObjectStore {
                 aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired,
             )
             .http_client(http)
+            .timeout_config(timeouts.config(timeouts.read))
             .retry_config(
                 RetryConfig::standard()
                     .with_max_attempts(options.attempts.max(1))
@@ -150,6 +201,7 @@ impl ObjectStore {
             uploads: Arc::new(tokio::sync::Semaphore::new(options.uploads.max(1))),
             upload_parallelism: options.uploads_per_sandbox.max(1),
             requeue_after: REQUEUE_AFTER,
+            timeouts,
         }
     }
 
@@ -227,6 +279,11 @@ impl ObjectStore {
         format!("s3://{}/{} at {}", self.bucket, self.prefix, self.endpoint)
     }
 
+    /// Where `key` is, as `s3://bucket/prefix/key`.
+    pub fn url(&self, key: &str) -> String {
+        format!("s3://{}/{}", self.bucket, self.key(key))
+    }
+
     fn key(&self, key: &str) -> String {
         format!("{}{key}", self.prefix)
     }
@@ -240,6 +297,11 @@ impl ObjectStore {
             .bucket(&self.bucket)
             .key(self.key(key))
             .body(body)
+            .customize()
+            .config_override(
+                aws_sdk_s3::Config::builder()
+                    .timeout_config(self.timeouts.config(self.timeouts.attempt)),
+            )
             .send()
             .await
             .map(drop)
@@ -639,6 +701,28 @@ pub(crate) mod fake {
         (store, faults)
     }
 
+    /// A store that takes every connection and never answers, with
+    /// `timeouts` for the client.
+    pub async fn silent(timeouts: super::Timeouts) -> ObjectStore {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut options = options(2, 1, 1);
+        options.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                held.push(stream);
+            }
+        });
+        ObjectStore::with_timeouts(
+            &options,
+            "test",
+            "",
+            aws_sdk_s3::config::Credentials::new("test", "test", None, None, "test"),
+            timeouts,
+        )
+    }
+
     pub fn options(attempts: u32, uploads: usize, uploads_per_sandbox: usize) -> Options {
         Options {
             url: "s3://test".into(),
@@ -953,6 +1037,46 @@ mod tests {
         assert!(first >= super::REQUEUE_AFTER / 2 && first <= super::REQUEUE_AFTER);
         assert!(store.requeue_delay(40) <= super::MAX_REQUEUE_AFTER);
         assert!(store.requeue_delay(40) >= super::MAX_REQUEUE_AFTER / 2);
+    }
+
+    #[test]
+    fn every_request_is_bounded() {
+        let store = super::ObjectStore::with_credentials(
+            &super::fake::options(1, 1, 1),
+            "test",
+            "",
+            aws_sdk_s3::config::Credentials::new("test", "test", None, None, "test"),
+        );
+        let config = store.client.config().timeout_config().unwrap();
+        let default = super::Timeouts::DEFAULT;
+        assert_eq!(config.connect_timeout(), Some(default.connect));
+        assert_eq!(config.read_timeout(), Some(default.read));
+        assert_eq!(config.operation_attempt_timeout(), Some(default.attempt));
+        assert_eq!(config.operation_timeout(), Some(default.operation));
+        assert!(default.read < default.attempt && default.attempt < default.operation);
+    }
+
+    /// A store that takes a request and never answers fails it once its
+    /// tries run out, rather than holding it.
+    #[tokio::test]
+    async fn a_store_that_never_answers_fails_the_request() {
+        let ms = std::time::Duration::from_millis;
+        let store = super::fake::silent(super::Timeouts {
+            connect: ms(200),
+            read: ms(200),
+            attempt: ms(300),
+            operation: ms(2000),
+        })
+        .await;
+        let started = std::time::Instant::now();
+        let err = store.get_bytes("builds/x.json").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+        assert!(started.elapsed() < ms(2000), "{:?}", started.elapsed());
+        let err = store
+            .put_bytes("chunks/a", b"a".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
     }
 
     /// A pre-created bucket is only looked at: AWS refuses a create of an

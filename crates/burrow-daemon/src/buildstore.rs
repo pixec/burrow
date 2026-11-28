@@ -34,6 +34,11 @@ const BUILDS: &str = "builds/";
 /// collect it: longer than any upload takes to be reported.
 pub const GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// The longest a node spends fetching one build. Each request to the store
+/// is bounded on its own; this bounds a fetch that keeps making slow
+/// progress, and is long enough for a large build over a slow link.
+pub const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// Where a build's manifest is kept in the store.
 pub fn manifest_key(key: &str) -> String {
     format!("{BUILDS}{key}.json")
@@ -200,10 +205,14 @@ async fn fetch_held(
     let started = std::time::Instant::now();
     let digest = Digest::parse(key)
         .ok_or_else(|| Status::invalid_argument(format!("{key:?} is not a build digest")))?;
-    let bytes = store
-        .get_bytes(&manifest_key(key))
-        .await?
-        .ok_or_else(|| Status::not_found(format!("build {digest} is not in the object store")))?;
+    let object = manifest_key(key);
+    tracing::info!(build = %digest, "fetching a build from the object store");
+    let bytes = store.get_bytes(&object).await?.ok_or_else(|| {
+        Status::not_found(format!(
+            "build {digest} is not in the object store: there is no {}",
+            store.url(&object)
+        ))
+    })?;
     let text = String::from_utf8(bytes)
         .map_err(|_| Status::data_loss(format!("build {digest}'s manifest is not UTF-8")))?;
     let manifest = Manifest::verified(&text, &digest).map_err(Status::data_loss)?;
@@ -493,6 +502,29 @@ mod tests {
         assert_eq!(fetched, [false, true]);
         assert_eq!(faults.chunk_gets.load(Ordering::Relaxed), 5);
         assert!(!FETCHES.lock().unwrap().contains_key(&key));
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// A build whose manifest the store lacks is refused at once as not
+    /// found, naming where the manifest should be, and nothing is staged.
+    #[tokio::test]
+    async fn a_build_the_store_lacks_is_not_found() {
+        let (store, faults, _) = crate::objstore::fake::controlled().await;
+        let (a, b) = (scratch("lacks-store-a"), scratch("lacks-store-b"));
+        let key = build(&a, &disk(&[7]), "").await;
+        let err = fetch(&store, &b, &key, any).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert!(
+            err.message()
+                .contains(&format!("s3://test/{}", manifest_key(&key))),
+            "{err:?}"
+        );
+        assert_eq!(faults.chunk_gets.load(Ordering::Relaxed), 0);
+        assert!(!FETCHES.lock().unwrap().contains_key(&key));
+        let staged =
+            std::fs::read_dir(crate::template::builds_dir(&b)).map_or(0, |dir| dir.count());
+        assert_eq!(staged, 0);
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
     }

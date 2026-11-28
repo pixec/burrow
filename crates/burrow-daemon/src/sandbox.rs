@@ -4148,9 +4148,24 @@ impl SandboxManager {
             let (hypervisor, _) = environment.machine()?;
             self.require_hypervisor(hypervisor)
         };
-        let fetched =
-            crate::buildstore::fetch(self.object_store()?, &self.config.data_dir, key, accept)
-                .await?;
+        let fetch =
+            crate::buildstore::fetch(self.object_store()?, &self.config.data_dir, key, accept);
+        let fetched = match tokio::time::timeout(crate::buildstore::FETCH_TIMEOUT, fetch).await {
+            Ok(fetched) => fetched,
+            Err(_) => Err(Status::unavailable(format!(
+                "fetching build {} from the object store took longer than {}s",
+                crate::template::digest_of(key),
+                crate::buildstore::FETCH_TIMEOUT.as_secs()
+            ))),
+        }
+        .inspect_err(|err| {
+            tracing::warn!(
+                build = crate::template::digest_of(key),
+                code = ?err.code(),
+                err = err.message(),
+                "could not fetch a build"
+            )
+        })?;
         if fetched {
             self.announce_now();
         }

@@ -570,6 +570,7 @@ impl NodeService for NodeApi {
         tracing::Span::current().record("sandbox_id", req.sandbox_id.as_str());
         tracing::Span::current().record("template", req.template.as_str());
         validate_sandbox_id("sandbox_id", &req.sandbox_id)?;
+        tracing::info!(build = req.build_digest, "creating a sandbox");
         // Placement should have avoided a draining node, but a race between
         // heartbeats could still land here; refusing keeps drain meaningful.
         if self.sandboxes.is_draining() {

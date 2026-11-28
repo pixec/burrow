@@ -5767,6 +5767,22 @@ mod create_tests {
         assert_eq!(api.0.sandboxes.list_tagged(Default::default()).len(), 1);
     }
 
+    /// A node that answers that the build is missing made nothing: the
+    /// caller is told so, no row is kept and a retry of the request runs at
+    /// once rather than waiting for a sandbox that will not come.
+    #[tokio::test]
+    async fn a_missing_build_fails_the_create_at_once() {
+        let (api, calls) = fleet_failing(10, 2, tonic::Code::NotFound).await;
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            let err = api.create_sandbox(create("req-1")).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::NotFound);
+            assert!(started.elapsed() < REQUEST_WAIT / 10);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(api.0.sandboxes.list_tagged(Default::default()).is_empty());
+    }
+
     /// A node that could not be heard from may have built the sandbox all
     /// the same. A retry waits for it to be reported rather than building a
     /// second.
