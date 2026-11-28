@@ -5,8 +5,8 @@
 #
 # Nodes and the CLI reach the control plane through `lb`, as they would
 # through a Kubernetes Service. Both replicas mount the same data volume so
-# they seal secrets with the same key; with Postgres nothing else in it is
-# used. Stop either replica and the other keeps serving: the leader lock moves
+# they seal secrets and derive data keys with the same keys; with Postgres
+# nothing else in it is used. Stop either replica and the other keeps serving: the leader lock moves
 # with it, and placements, names and the event log are in Postgres.
 services:
   orchestrator:

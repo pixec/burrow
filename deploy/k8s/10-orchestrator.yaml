@@ -76,6 +76,8 @@ spec:
             - /var/lib/burrow
             - --secrets-key-file
             - /etc/burrow/secrets.key
+            - --data-key-file
+            - /etc/burrow/data.key
             - --access-key-file
             - /etc/burrow/access.key
           env:
