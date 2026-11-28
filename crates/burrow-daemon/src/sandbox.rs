@@ -12772,12 +12772,18 @@ impl SandboxManager {
             Status::failed_precondition("this node has no object store to adopt sandboxes from")
         })?;
         let id = record.id.clone();
-        let store = &store.sealed(
-            self.config
-                .data_keys
-                .get(burrow_common::datakey::Kind::Sandbox, &id)
-                .await?,
-        );
+        let key = self
+            .config
+            .data_keys
+            .get(burrow_common::datakey::Kind::Sandbox, &id)
+            .await?;
+        crate::migrate_0_1::encryption::seal_on_take_up(
+            store,
+            burrow_common::datakey::Kind::Sandbox,
+            &id,
+        )
+        .await;
+        let store = &store.sealed(key);
         let releasing = self.releasing.lock().unwrap().get(&id).cloned();
         if let Some(gate) = releasing {
             drop(gate.lock().await);

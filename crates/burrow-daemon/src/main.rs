@@ -12,6 +12,7 @@ mod chunks;
 mod cmdlogs;
 mod coldboot;
 mod cpuid;
+mod credential;
 mod delivery;
 mod devvm;
 mod diskcap;

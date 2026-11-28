@@ -13,6 +13,9 @@ service Burrow {
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
   // Stop placing new sandboxes on a node, optionally suspending what it runs.
   rpc DrainNode(DrainNodeRequest) returns (DrainNodeResponse);
+  // Revokes a node's own credential. Operators only. The node is refused
+  // until it joins again with the join token.
+  rpc RevokeNode(RevokeNodeRequest) returns (RevokeNodeResponse);
 
   // Sandboxes
   rpc CreateSandbox(CreateSandboxRequest) returns (burrow.common.v1.Sandbox);
@@ -698,6 +701,12 @@ message DrainNodeRequest {
   // is refused with FAILED_PRECONDITION naming them.
   bool is_pinned_kept = 4;
 }
+
+message RevokeNodeRequest {
+  string node_id = 1;
+}
+
+message RevokeNodeResponse {}
 
 message DrainNodeResponse {
   uint32 suspended = 1;

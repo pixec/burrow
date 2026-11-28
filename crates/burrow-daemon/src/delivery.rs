@@ -131,7 +131,7 @@ pub async fn run(
     delivery: Arc<Delivery>,
     store: Arc<burrow_store::Store>,
     endpoint: String,
-    token: Option<String>,
+    credentials: Arc<crate::credential::Credentials>,
     node_id: Arc<std::sync::Mutex<String>>,
 ) {
     loop {
@@ -141,7 +141,8 @@ pub async fn run(
             tokio::time::sleep(RETRY).await;
             continue;
         }
-        if let Err(err) = deliver(&delivery, &store, &endpoint, token.clone(), &id).await {
+        if let Err(err) = deliver(&delivery, &store, &endpoint, Arc::clone(&credentials), &id).await
+        {
             delivery.lose(err);
         }
         tokio::time::sleep(RETRY).await;
@@ -152,10 +153,10 @@ async fn deliver(
     delivery: &Delivery,
     store: &burrow_store::Store,
     endpoint: &str,
-    token: Option<String>,
+    credentials: Arc<crate::credential::Credentials>,
     node_id: &str,
 ) -> anyhow::Result<()> {
-    let mut client = crate::serve::connect_orchestrator(endpoint, token).await?;
+    let mut client = crate::serve::connect_orchestrator(endpoint, credentials).await?;
     let mut push = async |events| {
         let request = nodepb::PushEventsRequest {
             node_id: node_id.to_string(),
@@ -288,7 +289,11 @@ mod tests {
             Arc::clone(&delivery),
             Arc::clone(&store),
             format!("http://{address}"),
-            None,
+            crate::credential::Credentials::load(
+                std::path::Path::new("/nonexistent"),
+                None,
+                "node_a",
+            ),
             Arc::new(std::sync::Mutex::new("node_a".into())),
         ));
         for kind in [

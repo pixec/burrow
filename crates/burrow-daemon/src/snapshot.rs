@@ -726,6 +726,12 @@ impl SnapshotStore {
         let Some(remote) = &self.remote else {
             return Err(Status::not_found(format!("no snapshot {id} on this node")));
         };
+        crate::migrate_0_1::encryption::seal_on_take_up(
+            remote,
+            burrow_common::datakey::Kind::Snapshot,
+            id,
+        )
+        .await;
         let Some(bytes) = remote.get_bytes(&remote_key(id, MANIFEST)).await? else {
             return Err(Status::not_found(format!(
                 "no snapshot {id} on this node or in the object store"

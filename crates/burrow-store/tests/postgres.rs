@@ -41,9 +41,9 @@ async fn the_control_tables_round_trip_on_postgres() {
     store.remove_placement(&a).await.unwrap().unwrap();
     store.remove_placement(&b).await.unwrap().unwrap();
 
-    assert!(store.insert_snapshot(&a, 1).await.unwrap());
-    assert!(!store.insert_snapshot(&a, 1).await.unwrap());
-    assert!(store.insert_volume(&b, 1).await.unwrap());
+    assert!(store.insert_snapshot(&a, "n1", 1).await.unwrap());
+    assert!(!store.insert_snapshot(&a, "n1", 1).await.unwrap());
+    assert!(store.insert_volume(&b, "n1", 1).await.unwrap());
     let node = format!("{run}_node");
     store
         .register_node(
@@ -87,13 +87,59 @@ async fn the_control_tables_round_trip_on_postgres() {
     };
     assert_eq!(out.destroy_snapshots, [format!("{run}_gone")]);
     assert_eq!(out.destroy_volumes, [format!("{run}_gone")]);
+    assert_eq!(
+        store.snapshot_node(&a).await.unwrap().as_deref(),
+        Some("n1")
+    );
+    store.set_volume_node(&b, &node).await.unwrap();
+    assert_eq!(store.volume_node(&b).await.unwrap(), Some(node.clone()));
     assert!(store.remove_snapshot(&a).await.unwrap());
     assert!(store.remove_volume(&b).await.unwrap());
+
+    assert!(store.claim_node_credential(&node, b"one", 1).await.unwrap());
+    assert!(!store.claim_node_credential(&node, b"two", 1).await.unwrap());
+    assert!(
+        store
+            .stage_node_credential(&node, b"one", b"two")
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .promote_node_credential(&node, b"two", 2)
+            .await
+            .unwrap()
+    );
+    let held = store.node_credential(&node).await.unwrap().unwrap();
+    assert_eq!((held.digest.as_slice(), held.pending), (&b"two"[..], None));
+    store
+        .insert_placement(&PlacementRow {
+            id: a.clone(),
+            node_id: node.clone(),
+            generation: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .add_key_lineage(&a, &[("snapshot".into(), format!("{run}_snap"))])
+        .await
+        .unwrap();
+    assert!(
+        store
+            .is_in_lineage_on(&node, "snapshot", &format!("{run}_snap"))
+            .await
+            .unwrap()
+    );
+    store.remove_placement(&a).await.unwrap();
+    assert!(store.prune_key_lineage().await.unwrap() >= 1);
+
     let epoch = store.leader_epoch().await.unwrap();
     store
         .write_off_node(&node, i64::MAX, epoch, |_| None)
         .await
         .unwrap();
+    assert!(store.node_credential(&node).await.unwrap().is_none());
 
     store.put_secret(&a, "sealed").await.unwrap();
     store.put_secret(&a, "sealed2").await.unwrap();

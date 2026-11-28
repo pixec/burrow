@@ -446,8 +446,8 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        store.insert_snapshot("snap_kept", 1).await.unwrap();
-        store.insert_volume("vol_kept", 1).await.unwrap();
+        store.insert_snapshot("snap_kept", "n1", 1).await.unwrap();
+        store.insert_volume("vol_kept", "n1", 1).await.unwrap();
 
         let collected = once(&api.0).await.unwrap();
         assert_eq!(

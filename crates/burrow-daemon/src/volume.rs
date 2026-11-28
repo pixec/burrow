@@ -170,6 +170,22 @@ impl VolumeStore {
         Ok(store.sealed(key))
     }
 
+    /// [`Self::sealed`], for a volume this node takes up from the store.
+    async fn taken_up(
+        &self,
+        store: &crate::objstore::ObjectStore,
+        name: &str,
+    ) -> Result<crate::objstore::ObjectStore, Status> {
+        let sealed = self.sealed(store, name).await?;
+        crate::migrate_0_1::encryption::seal_on_take_up(
+            store,
+            burrow_common::datakey::Kind::Volume,
+            name,
+        )
+        .await;
+        Ok(sealed)
+    }
+
     /// Where the node's id is once registration fills it in. A volume's
     /// manifest names its holder, so nothing is uploaded before then.
     pub fn bind_node_id(&self, node_id: Arc<Mutex<String>>) {
@@ -672,7 +688,7 @@ impl VolumeStore {
             .object_store
             .as_ref()
             .ok_or_else(|| Status::not_found(format!("no volume {name} on this node")))?;
-        let store = &self.sealed(store, name).await?;
+        let store = &self.taken_up(store, name).await?;
         let held = crate::volstore::read(store, name)
             .await?
             .filter(|held| held.manifest.state != crate::volstore::STATE_DELETING)
@@ -871,7 +887,7 @@ impl VolumeStore {
         let store = self.object_store.as_ref().ok_or_else(|| {
             Status::failed_precondition("this node has no object store to adopt volumes from")
         })?;
-        let store = &self.sealed(store, name).await?;
+        let store = &self.taken_up(store, name).await?;
         let node_id = self.node_id();
         if node_id.is_empty() {
             return Err(Status::unavailable("this node has not registered yet"));

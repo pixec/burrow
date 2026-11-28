@@ -185,6 +185,14 @@ pub struct EgressFilter {
     pub limit: u32,
 }
 
+/// A node's credential as the store keeps it: digests only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeCredentialRow {
+    pub digest: Vec<u8>,
+    pub pending: Option<Vec<u8>>,
+    pub issued_at_ms: i64,
+}
+
 /// An orchestrator's record of where a sandbox lives: every sandbox that
 /// should exist has one, written before any node is asked to act on it.
 #[derive(Debug, Clone, Default)]
@@ -1232,10 +1240,11 @@ impl Store {
         Ok(row.map(|(id,)| id))
     }
 
-    /// Writes a snapshot's row ahead of asking a node to take it. False when
-    /// one exists.
-    pub async fn insert_snapshot(&self, id: &str, at_ms: i64) -> Result<bool> {
-        self.insert_named("snapshots", "id", id, at_ms).await
+    /// Writes a snapshot's row ahead of asking `node_id` to take it. False
+    /// when one exists.
+    pub async fn insert_snapshot(&self, id: &str, node_id: &str, at_ms: i64) -> Result<bool> {
+        self.insert_named("snapshots", "id", id, node_id, at_ms)
+            .await
     }
 
     /// Deletes a snapshot's row, returning whether there was one.
@@ -1247,10 +1256,216 @@ impl Store {
         self.list_named("snapshots", "id").await
     }
 
-    /// Writes a volume's row ahead of asking a node to make it. False when
-    /// one exists.
-    pub async fn insert_volume(&self, name: &str, at_ms: i64) -> Result<bool> {
-        self.insert_named("volumes", "name", name, at_ms).await
+    /// Writes a volume's row ahead of asking `node_id` to make it. False
+    /// when one exists.
+    pub async fn insert_volume(&self, name: &str, node_id: &str, at_ms: i64) -> Result<bool> {
+        self.insert_named("volumes", "name", name, node_id, at_ms)
+            .await
+    }
+
+    /// The node a snapshot was taken on, empty when its row predates the
+    /// record, `None` when there is no row.
+    pub async fn snapshot_node(&self, id: &str) -> Result<Option<String>> {
+        self.named_node("snapshots", "id", id).await
+    }
+
+    /// The node holding a volume or taking it up, empty for none.
+    pub async fn volume_node(&self, name: &str) -> Result<Option<String>> {
+        self.named_node("volumes", "name", name).await
+    }
+
+    /// Records `node_id`, empty for none, as the node holding a volume.
+    pub async fn set_volume_node(&self, name: &str, node_id: &str) -> Result<()> {
+        on_pool!(self, pool => sqlx::query("UPDATE volumes SET node_id=$2 WHERE name=$1")
+            .bind(name)
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .map(drop))?;
+        Ok(())
+    }
+
+    /// Records `node_id` as the node holding each of `snapshots` and
+    /// `volumes` whose row names none.
+    pub async fn adopt_unrecorded_holdings(
+        &self,
+        node_id: &str,
+        snapshots: &[String],
+        volumes: &[String],
+    ) -> Result<()> {
+        for (table, key, values) in [("snapshots", "id", snapshots), ("volumes", "name", volumes)] {
+            let sql = format!("UPDATE {table} SET node_id=$1 WHERE {key}=$2 AND node_id=''");
+            for value in values {
+                on_pool!(self, pool => sqlx::query(AssertSqlSafe(&*sql))
+                    .bind(node_id)
+                    .bind(value)
+                    .execute(pool)
+                    .await
+                    .map(drop))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn named_node(&self, table: &str, key: &str, value: &str) -> Result<Option<String>> {
+        let sql = format!("SELECT node_id FROM {table} WHERE {key}=$1");
+        let row: Option<(String,)> = on_pool!(self, pool => sqlx::query_as(AssertSqlSafe(&*sql))
+            .bind(value)
+            .fetch_optional(pool)
+            .await)?;
+        Ok(row.map(|(node,)| node))
+    }
+
+    /// Records what `sandbox_id`'s memory may be sealed under besides its
+    /// own key, as `(kind, id)` pairs.
+    pub async fn add_key_lineage(&self, sandbox_id: &str, refs: &[(String, String)]) -> Result<()> {
+        for (kind, id) in refs {
+            on_pool!(self, pool => sqlx::query(
+                "INSERT INTO key_lineage (sandbox_id, kind, id) VALUES ($1, $2, $3)
+                 ON CONFLICT (sandbox_id, kind, id) DO NOTHING",
+            )
+            .bind(sandbox_id)
+            .bind(kind)
+            .bind(id)
+            .execute(pool)
+            .await
+            .map(drop))?;
+        }
+        Ok(())
+    }
+
+    pub async fn key_lineage(&self, sandbox_id: &str) -> Result<Vec<(String, String)>> {
+        Ok(on_pool!(self, pool => sqlx::query_as(
+            "SELECT kind, id FROM key_lineage WHERE sandbox_id=$1 ORDER BY kind, id",
+        )
+        .bind(sandbox_id)
+        .fetch_all(pool)
+        .await)?)
+    }
+
+    /// Whether a sandbox placed on `node_id` has `kind` `id` in its lineage.
+    pub async fn is_in_lineage_on(&self, node_id: &str, kind: &str, id: &str) -> Result<bool> {
+        let row: Option<(String,)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT l.sandbox_id FROM key_lineage l JOIN placements p ON p.id = l.sandbox_id
+             WHERE p.node_id=$1 AND l.kind=$2 AND l.id=$3 LIMIT 1",
+        )
+        .bind(node_id)
+        .bind(kind)
+        .bind(id)
+        .fetch_optional(pool)
+        .await)?;
+        Ok(row.is_some())
+    }
+
+    /// Drops the lineage of sandboxes the store no longer has.
+    pub async fn prune_key_lineage(&self) -> Result<u64> {
+        Ok(on_pool!(self, pool => sqlx::query(
+            "DELETE FROM key_lineage WHERE sandbox_id NOT IN (SELECT id FROM placements)",
+        )
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected()))?)
+    }
+
+    /// The records of every sandbox placed on `node_id`.
+    pub async fn placement_records_on(&self, node_id: &str) -> Result<Vec<Vec<u8>>> {
+        let rows: Vec<(Vec<u8>,)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT record FROM placements WHERE node_id=$1",
+        )
+        .bind(node_id)
+        .fetch_all(pool)
+        .await)?;
+        Ok(rows.into_iter().map(|(record,)| record).collect())
+    }
+
+    /// Gives `node_id` a credential, `digest` being its secret's, unless it
+    /// holds one. False when it does.
+    pub async fn claim_node_credential(
+        &self,
+        node_id: &str,
+        digest: &[u8],
+        now_ms: i64,
+    ) -> Result<bool> {
+        let done = on_pool!(self, pool => sqlx::query(
+            "INSERT INTO node_credentials (node_id, digest, pending, issued_at_ms)
+             VALUES ($1, $2, NULL, $3) ON CONFLICT (node_id) DO NOTHING",
+        )
+        .bind(node_id)
+        .bind(digest)
+        .bind(now_ms)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected()))?;
+        Ok(done == 1)
+    }
+
+    pub async fn node_credential(&self, node_id: &str) -> Result<Option<NodeCredentialRow>> {
+        let row: Option<(Vec<u8>, Option<Vec<u8>>, i64)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT digest, pending, issued_at_ms FROM node_credentials WHERE node_id=$1",
+        )
+        .bind(node_id)
+        .fetch_optional(pool)
+        .await)?;
+        Ok(
+            row.map(|(digest, pending, issued_at_ms)| NodeCredentialRow {
+                digest,
+                pending,
+                issued_at_ms,
+            }),
+        )
+    }
+
+    /// Records `pending` as the credential `node_id` moves to, while its
+    /// current one is still `digest`. False when it is not.
+    pub async fn stage_node_credential(
+        &self,
+        node_id: &str,
+        digest: &[u8],
+        pending: &[u8],
+    ) -> Result<bool> {
+        let done = on_pool!(self, pool => sqlx::query(
+            "UPDATE node_credentials SET pending=$3 WHERE node_id=$1 AND digest=$2",
+        )
+        .bind(node_id)
+        .bind(digest)
+        .bind(pending)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected()))?;
+        Ok(done == 1)
+    }
+
+    /// Makes `pending` `node_id`'s credential, dropping the one before it,
+    /// once the node presents it. False when it is no longer pending.
+    pub async fn promote_node_credential(
+        &self,
+        node_id: &str,
+        pending: &[u8],
+        now_ms: i64,
+    ) -> Result<bool> {
+        let done = on_pool!(self, pool => sqlx::query(
+            "UPDATE node_credentials SET digest=$2, pending=NULL, issued_at_ms=$3
+             WHERE node_id=$1 AND pending=$2",
+        )
+        .bind(node_id)
+        .bind(pending)
+        .bind(now_ms)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected()))?;
+        Ok(done == 1)
+    }
+
+    /// Deletes `node_id`'s credential, returning whether it had one.
+    pub async fn revoke_node_credential(&self, node_id: &str) -> Result<bool> {
+        let done = on_pool!(self, pool => sqlx::query(
+            "DELETE FROM node_credentials WHERE node_id=$1",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected()))?;
+        Ok(done == 1)
     }
 
     /// Deletes a volume's row, returning whether there was one.
@@ -1305,12 +1520,21 @@ impl Store {
         self.list_named("volumes", "name").await
     }
 
-    async fn insert_named(&self, table: &str, key: &str, value: &str, at_ms: i64) -> Result<bool> {
+    async fn insert_named(
+        &self,
+        table: &str,
+        key: &str,
+        value: &str,
+        node_id: &str,
+        at_ms: i64,
+    ) -> Result<bool> {
         let sql = format!(
-            "INSERT INTO {table} ({key}, at_ms) VALUES ($1, $2) ON CONFLICT ({key}) DO NOTHING"
+            "INSERT INTO {table} ({key}, node_id, at_ms) VALUES ($1, $2, $3)
+             ON CONFLICT ({key}) DO NOTHING"
         );
         let done = on_pool!(self, pool => sqlx::query(AssertSqlSafe(&*sql))
             .bind(value)
+            .bind(node_id)
             .bind(at_ms)
             .execute(pool)
             .await
@@ -2045,6 +2269,10 @@ impl Store {
             .await?
             .rows_affected();
             if done == 1 {
+                sqlx::query("DELETE FROM node_credentials WHERE node_id=$1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
                 let rows: Vec<PlacementRaw> = sqlx::query_as(AssertSqlSafe(format!(
                     "SELECT {PLACEMENT_COLUMNS} FROM placements WHERE node_id=$1 ORDER BY id{lock}"
                 )))
@@ -3481,8 +3709,8 @@ mod tests {
     async fn snapshots_and_volumes_no_row_names_are_destroyed() {
         let store = Store::open_in_memory().await.unwrap();
         reporting(&store, "n1").await;
-        store.insert_snapshot("snap_kept", 1).await.unwrap();
-        store.insert_volume("data", 1).await.unwrap();
+        store.insert_snapshot("snap_kept", "n1", 1).await.unwrap();
+        store.insert_volume("data", "n1", 1).await.unwrap();
         let mut beat = report("n1", 1, &[]);
         beat.snapshots = vec!["snap_kept".into(), "snap_gone".into()];
         beat.volumes = vec!["data".into(), "scratch".into()];
@@ -3756,5 +3984,143 @@ mod tests {
         assert_eq!(lost.len(), 1);
         assert!(store.get_placement("a").await.unwrap().is_none());
         assert!(store.list_nodes().await.unwrap().is_empty());
+    }
+
+    /// A credential is claimed once, moves to a staged replacement only
+    /// when that is presented, and goes with its node.
+    #[tokio::test]
+    async fn a_node_credential_is_claimed_once_and_rotated_on_use() {
+        let store = Store::open_in_memory().await.unwrap();
+        reporting(&store, "n1").await;
+        assert!(store.claim_node_credential("n1", b"one", 1).await.unwrap());
+        assert!(!store.claim_node_credential("n1", b"evil", 1).await.unwrap());
+        assert!(
+            !store
+                .stage_node_credential("n1", b"evil", b"two")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .stage_node_credential("n1", b"one", b"two")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .promote_node_credential("n1", b"one", 2)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .promote_node_credential("n1", b"two", 2)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.node_credential("n1").await.unwrap(),
+            Some(NodeCredentialRow {
+                digest: b"two".to_vec(),
+                pending: None,
+                issued_at_ms: 2,
+            })
+        );
+        let epoch = store.next_leader_epoch().await.unwrap();
+        store
+            .write_off_node("n1", i64::MAX, epoch, |_| None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.node_credential("n1").await.unwrap().is_none());
+        assert!(
+            store
+                .claim_node_credential("n1", b"three", 3)
+                .await
+                .unwrap()
+        );
+        assert!(store.revoke_node_credential("n1").await.unwrap());
+        assert!(!store.revoke_node_credential("n1").await.unwrap());
+    }
+
+    /// Lineage counts for a node only through sandboxes placed on it.
+    #[tokio::test]
+    async fn lineage_follows_the_placement() {
+        let store = Store::open_in_memory().await.unwrap();
+        store
+            .insert_placement(&placed("child", "n1", 1))
+            .await
+            .unwrap();
+        store
+            .add_key_lineage(
+                "child",
+                &[
+                    ("sandbox".into(), "parent".into()),
+                    ("snapshot".into(), "snap".into()),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .is_in_lineage_on("n1", "sandbox", "parent")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_in_lineage_on("n2", "sandbox", "parent")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_in_lineage_on("n1", "volume", "parent")
+                .await
+                .unwrap()
+        );
+        store
+            .move_placement("child", "n1", 1, "n2", &[], 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .is_in_lineage_on("n2", "snapshot", "snap")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_in_lineage_on("n1", "snapshot", "snap")
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.prune_key_lineage().await.unwrap(), 0);
+        store.remove_placement("child").await.unwrap();
+        assert_eq!(store.prune_key_lineage().await.unwrap(), 2);
+        assert!(store.key_lineage("child").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_rows_take_the_holder_a_node_reports() {
+        let store = Store::open_in_memory().await.unwrap();
+        store.insert_snapshot("old", "", 1).await.unwrap();
+        store.insert_snapshot("new", "n2", 1).await.unwrap();
+        store.insert_volume("v", "", 1).await.unwrap();
+        store
+            .adopt_unrecorded_holdings("n1", &["old".into(), "new".into()], &["v".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.snapshot_node("old").await.unwrap().as_deref(),
+            Some("n1")
+        );
+        assert_eq!(
+            store.snapshot_node("new").await.unwrap().as_deref(),
+            Some("n2")
+        );
+        assert_eq!(store.volume_node("v").await.unwrap().as_deref(), Some("n1"));
+        assert_eq!(store.snapshot_node("none").await.unwrap(), None);
     }
 }

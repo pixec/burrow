@@ -12,6 +12,7 @@ pub mod glob;
 pub mod hypervisor;
 pub mod keep;
 pub mod kit;
+pub mod nodecred;
 pub mod tags;
 pub mod telemetry;
 pub mod vault;

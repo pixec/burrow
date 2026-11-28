@@ -108,8 +108,67 @@ pub async fn seal_local(manager: &crate::sandbox::SandboxManager) {
     }
 }
 
-/// Seals every stored sandbox, snapshot and volume still in format 1.
-pub async fn seal_store(store: &ObjectStore, keys: &Arc<crate::keys::DataKeys>) {
+/// Seals every stored sandbox, snapshot and volume still in format 1 that
+/// this node holds: the orchestrator hands a node only those keys.
+pub async fn seal_store(store: &ObjectStore, manager: &crate::sandbox::SandboxManager) {
+    let mut held: HashSet<(Kind, String)> = HashSet::new();
+    held.extend(
+        manager
+            .state_reports()
+            .await
+            .into_iter()
+            .map(|s| (Kind::Sandbox, s.sandbox_id)),
+    );
+    held.extend(
+        manager
+            .snapshots()
+            .ids()
+            .await
+            .into_iter()
+            .map(|id| (Kind::Snapshot, id)),
+    );
+    held.extend(
+        manager
+            .volumes()
+            .list()
+            .await
+            .into_iter()
+            .map(|v| (Kind::Volume, v.name)),
+    );
+    seal_held(store, manager.data_keys(), |kind, id| {
+        held.contains(&(kind, id.to_string()))
+    })
+    .await;
+}
+
+/// Seals stored state still in format 1 as a node takes it up from the
+/// store: a sandbox adopted, a snapshot fetched, a volume adopted or read.
+/// What no node held at the upgrade is sealed here, by the first node handed
+/// its key.
+pub async fn seal_on_take_up(store: &ObjectStore, kind: Kind, id: &str) {
+    let prefix = match kind {
+        Kind::Sandbox => "sandboxes",
+        Kind::Snapshot => "snapshots",
+        Kind::Volume => "volumes",
+    };
+    let keys = crate::keys::installed();
+    match transcode(&store.plain(), &keys, &format!("{prefix}/{id}/"), kind, id).await {
+        Ok(true) => tracing::info!(kind = kind.as_str(), id, "sealed stored state on take up"),
+        Ok(false) => {}
+        Err(err) => tracing::warn!(
+            kind = kind.as_str(),
+            id,
+            err = err.message(),
+            "could not seal stored state on take up"
+        ),
+    }
+}
+
+async fn seal_held(
+    store: &ObjectStore,
+    keys: &Arc<crate::keys::DataKeys>,
+    is_held: impl Fn(Kind, &str) -> bool,
+) {
     for (prefix, kind) in [
         ("sandboxes/", Kind::Sandbox),
         ("snapshots/", Kind::Snapshot),
@@ -132,7 +191,7 @@ pub async fn seal_store(store: &ObjectStore, keys: &Arc<crate::keys::DataKeys>) 
                 key.strip_prefix(prefix)?
                     .strip_suffix(&format!("/{MANIFEST}"))
             })
-            .filter(|id| !id.contains('/'))
+            .filter(|id| !id.contains('/') && is_held(kind, id))
             .collect();
         for id in ids {
             match transcode(store, keys, &format!("{prefix}{id}/"), kind, id).await {
@@ -380,7 +439,20 @@ mod tests {
             .await
             .unwrap();
 
-        seal_store(&store, &keys).await;
+        seal_held(&store, &keys, |_, _| false).await;
+        let untouched: Value = serde_json::from_slice(
+            &store
+                .get_bytes("sandboxes/sbx_1/manifest.json")
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(untouched["format"], 1);
+        seal_held(&store, &keys, |kind, id| {
+            kind == Kind::Sandbox && id == "sbx_1"
+        })
+        .await;
         let sealed = store.sealed(keys.get(Kind::Sandbox, "sbx_1").await.unwrap());
         let memory = crate::chunks::read_index(&sealed, "sandboxes/sbx_1/1/snapshot.mem.caibx")
             .await

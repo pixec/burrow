@@ -19,9 +19,20 @@ pub fn before_recovery(data_dir: &std::path::Path) {
     encryption::bump_local_snapshots(data_dir);
 }
 
+static HEARTBEAT_APPLIED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Says the orchestrator applied a heartbeat from this node. The first one
+/// records this node as the holder of its 0.1.0 snapshots and volumes, which
+/// the orchestrator hands their keys for only then.
+pub fn heartbeat_applied() {
+    HEARTBEAT_APPLIED.notify_one();
+}
+
 /// What needs the object store or the orchestrator's keys, once the node has
-/// registered: builds made here, the memory suspended here, then the guest
-/// data in the store. Run once per process.
+/// registered: builds made here, then, once a heartbeat has been applied,
+/// the memory suspended here and the guest data in the store that this node
+/// holds. Stored state no node holds is sealed by the node that takes it up
+/// ([`encryption::seal_on_take_up`]). Run once per process.
 pub fn after_registration(manager: crate::sandbox::SandboxManager, data_dir: std::path::PathBuf) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -34,9 +45,10 @@ pub fn after_registration(manager: crate::sandbox::SandboxManager, data_dir: std
                     "could not look for builds made before the object store held builds"
                 );
             }
+            HEARTBEAT_APPLIED.notified().await;
             encryption::seal_local(&manager).await;
             if let Ok(store) = manager.object_store() {
-                encryption::seal_store(&store.plain(), manager.data_keys()).await;
+                encryption::seal_store(&store.plain(), &manager).await;
                 encryption::refresh_volumes(&manager, &store.plain()).await;
             }
         });

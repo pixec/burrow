@@ -52,6 +52,11 @@ class BurrowStub:
                 request_serializer=api__pb2.DrainNodeRequest.SerializeToString,
                 response_deserializer=api__pb2.DrainNodeResponse.FromString,
                 _registered_method=True)
+        self.RevokeNode = channel.unary_unary(
+                '/burrow.api.v1.Burrow/RevokeNode',
+                request_serializer=api__pb2.RevokeNodeRequest.SerializeToString,
+                response_deserializer=api__pb2.RevokeNodeResponse.FromString,
+                _registered_method=True)
         self.CreateSandbox = channel.unary_unary(
                 '/burrow.api.v1.Burrow/CreateSandbox',
                 request_serializer=api__pb2.CreateSandboxRequest.SerializeToString,
@@ -414,6 +419,14 @@ class BurrowServicer:
 
     def DrainNode(self, request, context):
         """Stop placing new sandboxes on a node, optionally suspending what it runs.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RevokeNode(self, request, context):
+        """Revokes a node's own credential. Operators only. The node is refused
+        until it joins again with the join token.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -916,6 +929,11 @@ def add_BurrowServicer_to_server(servicer, server):
                     request_deserializer=api__pb2.DrainNodeRequest.FromString,
                     response_serializer=api__pb2.DrainNodeResponse.SerializeToString,
             ),
+            'RevokeNode': grpc.unary_unary_rpc_method_handler(
+                    servicer.RevokeNode,
+                    request_deserializer=api__pb2.RevokeNodeRequest.FromString,
+                    response_serializer=api__pb2.RevokeNodeResponse.SerializeToString,
+            ),
             'CreateSandbox': grpc.unary_unary_rpc_method_handler(
                     servicer.CreateSandbox,
                     request_deserializer=api__pb2.CreateSandboxRequest.FromString,
@@ -1340,6 +1358,33 @@ class Burrow:
             '/burrow.api.v1.Burrow/DrainNode',
             api__pb2.DrainNodeRequest.SerializeToString,
             api__pb2.DrainNodeResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RevokeNode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/RevokeNode',
+            api__pb2.RevokeNodeRequest.SerializeToString,
+            api__pb2.RevokeNodeResponse.FromString,
             options,
             channel_credentials,
             insecure,

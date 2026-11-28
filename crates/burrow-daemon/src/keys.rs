@@ -44,7 +44,7 @@ const IDLE: Duration = Duration::from_secs(300);
 enum Source {
     Orchestrator {
         endpoint: String,
-        token: Option<String>,
+        credentials: std::sync::Arc<crate::credential::Credentials>,
         node_id: Mutex<String>,
         /// Kept across fetches, so a create does not wait on a fresh
         /// connection.
@@ -66,11 +66,15 @@ pub struct DataKeys {
 }
 
 impl DataKeys {
-    pub fn from_orchestrator(endpoint: &str, token: Option<String>, node_id: &str) -> Self {
+    pub fn from_orchestrator(
+        endpoint: &str,
+        credentials: std::sync::Arc<crate::credential::Credentials>,
+        node_id: &str,
+    ) -> Self {
         Self {
             source: Source::Orchestrator {
                 endpoint: endpoint.to_string(),
-                token,
+                credentials,
                 node_id: Mutex::new(node_id.to_string()),
                 client: tokio::sync::Mutex::new(None),
             },
@@ -241,7 +245,7 @@ impl DataKeys {
                 .collect()),
             Source::Orchestrator {
                 endpoint,
-                token,
+                credentials,
                 node_id,
                 client: kept,
             } => {
@@ -251,14 +255,16 @@ impl DataKeys {
                     match kept.as_ref() {
                         Some(client) => client.clone(),
                         None => {
-                            let client =
-                                crate::serve::connect_orchestrator(endpoint, token.clone())
-                                    .await
-                                    .map_err(|err| {
-                                        Status::unavailable(format!(
-                                            "cannot reach the orchestrator for data keys: {err}"
-                                        ))
-                                    })?;
+                            let client = crate::serve::connect_orchestrator(
+                                endpoint,
+                                std::sync::Arc::clone(credentials),
+                            )
+                            .await
+                            .map_err(|err| {
+                                Status::unavailable(format!(
+                                    "cannot reach the orchestrator for data keys: {err}"
+                                ))
+                            })?;
                             *kept = Some(client.clone());
                             client
                         }
@@ -281,10 +287,17 @@ impl DataKeys {
                         if let Ok(mut kept) = kept.try_lock() {
                             *kept = None;
                         }
-                        Status::unavailable(format!(
-                            "the orchestrator handed out no data keys: {}",
-                            err.message()
-                        ))
+                        let code = match err.code() {
+                            tonic::Code::PermissionDenied => tonic::Code::PermissionDenied,
+                            _ => tonic::Code::Unavailable,
+                        };
+                        Status::new(
+                            code,
+                            format!(
+                                "the orchestrator handed out no data keys: {}",
+                                err.message()
+                            ),
+                        )
                     })?
                     .into_inner();
                 if response.keys.len() != refs.len() {

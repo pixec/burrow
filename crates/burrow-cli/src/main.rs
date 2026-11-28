@@ -2184,6 +2184,10 @@ enum NodesCommand {
     },
     /// Resume placing sandboxes on a node.
     Undrain { node_id: String },
+    /// Revoke a node's own credential. It is refused until it joins again
+    /// with the join token, which `burrow-orchestrator --no-node-join`
+    /// refuses. Operators only.
+    Revoke { node_id: String },
 }
 
 #[tokio::main]
@@ -2237,6 +2241,14 @@ async fn main() -> anyhow::Result<()> {
                 })
                 .await?;
             println!("{node_id} accepting sandboxes again");
+        }
+        Command::Nodes(NodesCommand::Revoke { node_id }) => {
+            client
+                .revoke_node(api::RevokeNodeRequest {
+                    node_id: node_id.clone(),
+                })
+                .await?;
+            println!("revoked {node_id}'s credential");
         }
         Command::Create {
             create,

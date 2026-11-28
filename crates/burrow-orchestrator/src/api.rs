@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 
+use burrow_common::datakey::Kind;
 use burrow_common::hypervisor::Hypervisor;
 use burrow_proto::api::v1 as api;
 use burrow_proto::api::v1::burrow_server::Burrow;
@@ -470,6 +471,8 @@ impl ApiService {
                         )
                     },
                 )
+                .await?;
+            self.inherit_lineage(&sandbox_id, Kind::Snapshot, &snapshot.id)
                 .await?;
             let _admitted = self.0.admission.admit(&node_id).await;
             let created = client
@@ -1104,6 +1107,24 @@ impl ApiService {
         self.client_on(&node_id, sandbox_id).await
     }
 
+    /// Records that `child`'s memory starts as `kind` `id`'s, and so may be
+    /// sealed under its key and, for a sandbox, under every key its own may
+    /// be. Written after the child's row and before its node is asked to
+    /// build it, so the node is handed those keys.
+    async fn inherit_lineage(&self, child: &str, kind: Kind, id: &str) -> Result<(), Status> {
+        let store = self.0.sandboxes.store();
+        let unavailable = |err| Status::unavailable(format!("recording the lineage: {err}"));
+        let mut lineage = match kind {
+            Kind::Sandbox => store.key_lineage(id).await.map_err(unavailable)?,
+            _ => Vec::new(),
+        };
+        lineage.push((kind.as_str().to_string(), id.to_string()));
+        store
+            .add_key_lineage(child, &lineage)
+            .await
+            .map_err(unavailable)
+    }
+
     /// [`Self::node_for`] for a create or lifecycle call, holding one of the
     /// node's admission slots until the permit drops.
     async fn admitted_node_for(
@@ -1530,14 +1551,28 @@ impl ApiService {
                 .await
                 .map_err(|err| Status::unavailable(format!("cannot reach node {target}: {err}")))?;
             let from = self.0.volumes.taken_from(&volume.name);
-            let adopted = client
+            // Recorded first, so the target is handed the volume's data key.
+            let store = self.0.sandboxes.store();
+            store
+                .set_volume_node(&volume.name, target)
+                .await
+                .map_err(|err| Status::unavailable(format!("recording the volume: {err}")))?;
+            let adopted = match client
                 .adopt_volume(nodepb::NodeAdoptVolumeRequest {
                     name: volume.name.clone(),
                     node_id: target.to_string(),
                     from_node_id: from.clone(),
                 })
-                .await?
-                .into_inner();
+                .await
+            {
+                Ok(adopted) => adopted.into_inner(),
+                Err(err) => {
+                    if !is_outcome_unknown(&err) {
+                        let _ = store.set_volume_node(&volume.name, &from).await;
+                    }
+                    return Err(err);
+                }
+            };
             self.0.volumes.insert(target, adopted);
             tracing::info!(
                 volume = volume.name,
@@ -2123,6 +2158,37 @@ impl Burrow for ApiService {
         Ok(Response::new(resp))
     }
 
+    async fn revoke_node(
+        &self,
+        req: Request<api::RevokeNodeRequest>,
+    ) -> Result<Response<api::RevokeNodeResponse>, Status> {
+        if !ips::caller(req.metadata(), &self.0.ips).is_operator {
+            return Err(Status::permission_denied(
+                "revoking a node is for operators; this credential is not an operator's",
+            ));
+        }
+        let node_id = req.into_inner().node_id;
+        if node_id.is_empty() {
+            return Err(Status::invalid_argument("node_id is required"));
+        }
+        let revoked = self
+            .0
+            .sandboxes
+            .store()
+            .revoke_node_credential(&node_id)
+            .await
+            .map_err(|err| Status::unavailable(format!("revoking the credential: {err}")))?;
+        if !revoked && !self.0.nodes.knows(&node_id) {
+            return Err(Status::not_found(format!("no node {node_id}")));
+        }
+        tracing::warn!(
+            node_id,
+            revoked,
+            "revoked a node's credential; it is refused until it joins again with the join token"
+        );
+        Ok(Response::new(api::RevokeNodeResponse {}))
+    }
+
     #[tracing::instrument(skip_all, fields(template, node_id))]
     async fn create_sandbox(
         &self,
@@ -2700,6 +2766,8 @@ impl Burrow for ApiService {
                 ),
             )
             .await?;
+        self.inherit_lineage(&child_id, Kind::Sandbox, &source_id)
+            .await?;
         let (mut client, _admitted) = self.admitted_node_for(&source_id).await?;
         let forked = client
             .fork_sandbox(nodepb::NodeForkRequest {
@@ -2903,7 +2971,7 @@ impl Burrow for ApiService {
         let (mut client, _admitted) = self.admitted_node_for(&sandbox_id).await?;
         let store = self.0.sandboxes.store();
         store
-            .insert_snapshot(&snapshot_id, burrow_common::unix_now_ms())
+            .insert_snapshot(&snapshot_id, &node_id, burrow_common::unix_now_ms())
             .await
             .map_err(|err| Status::unavailable(format!("recording the snapshot: {err}")))?;
         let taken = client
@@ -3069,7 +3137,7 @@ impl Burrow for ApiService {
         })?;
         let store = self.0.sandboxes.store();
         if !store
-            .insert_volume(&req.name, burrow_common::unix_now_ms())
+            .insert_volume(&req.name, &node_id, burrow_common::unix_now_ms())
             .await
             .map_err(|err| Status::unavailable(format!("recording the volume: {err}")))?
         {
@@ -4486,6 +4554,7 @@ pub(crate) mod tests {
             volumes: crate::volumes::VolumeRegistry::default(),
             channels: NodeChannels::default(),
             node_token: None,
+            node_join: Default::default(),
             sandbox_lease_secs: 0,
             ips: Default::default(),
             admission: Default::default(),
@@ -4834,7 +4903,7 @@ pub(crate) mod tests {
     async fn a_volume_a_stopped_sandbox_mounts_is_not_deleted() {
         let api = replica(crate::sandboxes::SandboxRegistry::in_memory().await);
         let store = Arc::clone(api.0.sandboxes.store());
-        store.insert_volume("data", 1).await.unwrap();
+        store.insert_volume("data", "n1", 1).await.unwrap();
         let mounting = common::Sandbox {
             policy: Some(common::Policy {
                 volumes: vec![common::VolumeMount {
@@ -4890,7 +4959,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         for id in ["snap_old", "snap_new"] {
-            store.insert_snapshot(id, 1).await.unwrap();
+            store.insert_snapshot(id, "n1", 1).await.unwrap();
             api.0.snapshots.insert(
                 "n1",
                 common::Snapshot {
@@ -4901,13 +4970,23 @@ pub(crate) mod tests {
         }
         let service = crate::NodeRegistryService(Arc::clone(&api.0));
         let beat = |seq, swept: Vec<String>| {
-            service.heartbeat(Request::new(nodepb::HeartbeatRequest {
-                node_id: "n1".into(),
-                report_seq: seq,
-                snapshots: vec!["snap_old".into()],
-                swept_snapshots: swept,
-                ..Default::default()
-            }))
+            let store = Arc::clone(&store);
+            let service = service.clone();
+            async move {
+                let req = crate::nodeauth::as_node(
+                    &store,
+                    "n1",
+                    nodepb::HeartbeatRequest {
+                        node_id: "n1".into(),
+                        report_seq: seq,
+                        snapshots: vec!["snap_old".into()],
+                        swept_snapshots: swept,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                service.heartbeat(req).await
+            }
         };
         use burrow_proto::node::v1::node_registry_server::NodeRegistry as _;
         beat(1, Vec::new()).await.unwrap();
@@ -4932,7 +5011,7 @@ pub(crate) mod tests {
             .nodes
             .register(info, String::new(), String::new(), None)
             .unwrap();
-        store.insert_snapshot("snap_a", 1).await.unwrap();
+        store.insert_snapshot("snap_a", "n1", 1).await.unwrap();
         api.0.snapshots.insert(
             "node1",
             common::Snapshot {
@@ -4949,7 +5028,7 @@ pub(crate) mod tests {
         assert!(!store.snapshot_ids().await.unwrap().contains("snap_a"));
         assert_eq!(delete().await.unwrap_err().code(), tonic::Code::NotFound);
 
-        store.insert_volume("data", 1).await.unwrap();
+        store.insert_volume("data", "n1", 1).await.unwrap();
         let volume = |attached_to: &str| common::Volume {
             name: "data".into(),
             attached_to: attached_to.into(),

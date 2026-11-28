@@ -1135,7 +1135,7 @@ async fn registration_loop(
     mut info: NodeInfo,
     sandboxes: SandboxManager,
     node_id: Arc<Mutex<String>>,
-    token: Option<String>,
+    credentials: Arc<crate::credential::Credentials>,
     identity: Option<Arc<burrow_net::mesh::Identity>>,
     access_keys: crate::access::SharedKeys,
 ) {
@@ -1148,7 +1148,9 @@ async fn registration_loop(
             .await;
     let mut report_seq = ReportSeq::open(&args.data_dir).await;
     loop {
-        let mut client = match connect_orchestrator(&args.orchestrator, token.clone()).await {
+        let mut client = match connect_orchestrator(&args.orchestrator, Arc::clone(&credentials))
+            .await
+        {
             Ok(c) => c,
             Err(err) => {
                 tracing::warn!(%err, orchestrator = args.orchestrator, "orchestrator unreachable; retrying");
@@ -1177,12 +1179,27 @@ async fn registration_loop(
             .await
         {
             Ok(resp) => resp.into_inner(),
+            Err(err) if err.code() == tonic::Code::Unauthenticated && credentials.is_own() => {
+                tracing::warn!(
+                    err = err.message(),
+                    "the orchestrator no longer accepts this node's credential; joining again \
+                     with the join token"
+                );
+                credentials.forget().await;
+                continue;
+            }
+            Err(err) if err.code() == tonic::Code::PermissionDenied => {
+                tracing::error!(err = err.message(), "the orchestrator refused this node");
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
+            }
             Err(err) => {
                 tracing::warn!(%err, "registration failed; retrying");
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
         };
+        credentials.replace(&resp.credential).await;
         // Confines address allocation to this node's slice before any sandbox
         // is created, so no address can collide with another node's.
         let assigned = match &resp.address_pool {
@@ -1258,6 +1275,7 @@ async fn registration_loop(
             {
                 Ok(resp) => {
                     let resp = resp.into_inner();
+                    credentials.replace(&resp.credential).await;
                     if resp.is_reregistration_required {
                         sandboxes.snapshots().return_swept(swept);
                         tracing::warn!("orchestrator asked us to re-register");
@@ -1266,6 +1284,7 @@ async fn registration_loop(
                     if !resp.is_report_applied {
                         sandboxes.snapshots().return_swept(swept);
                     } else {
+                        crate::migrate_0_1::heartbeat_applied();
                         sandboxes.renew_lease(resp.sandbox_lease_secs);
                         let unlisted: std::collections::HashSet<&str> = resp
                             .destroyed_sandboxes
@@ -1744,10 +1763,11 @@ fn cluster_token(args: &ServeArgs) -> Option<String> {
     tokens.first().cloned()
 }
 
-/// Dials the orchestrator with the cluster token attached.
+/// Dials the orchestrator's node registry, presenting this node's credential,
+/// or the join token until it has one.
 pub(crate) async fn connect_orchestrator(
     endpoint: &str,
-    token: Option<String>,
+    credentials: Arc<crate::credential::Credentials>,
 ) -> Result<
     NodeRegistryClient<
         tonic::service::interceptor::InterceptedService<
@@ -1762,16 +1782,16 @@ pub(crate) async fn connect_orchestrator(
         .await?;
     Ok(NodeRegistryClient::with_interceptor(
         channel,
-        OrchestratorAuth(token),
+        OrchestratorAuth(credentials),
     ))
 }
 
 #[derive(Clone)]
-pub struct OrchestratorAuth(Option<String>);
+pub struct OrchestratorAuth(Arc<crate::credential::Credentials>);
 
 impl tonic::service::Interceptor for OrchestratorAuth {
     fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
-        if let Some(token) = &self.0 {
+        if let Some(token) = self.0.bearer() {
             let value = format!("Bearer {token}")
                 .parse()
                 .map_err(|_| tonic::Status::internal("malformed cluster token"))?;
@@ -1827,6 +1847,14 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     // Before anything is opened: a malformed label is a startup error, not a
     // node that comes up unplaceable.
     let mut node_info = local_node_info(&args)?;
+    let credentials =
+        crate::credential::Credentials::load(&args.data_dir, cluster_token(&args), &args.node_id);
+    // The id the orchestrator assigned, kept with the credential it issued.
+    if node_info.id.is_empty()
+        && let Some(id) = credentials.node_id()
+    {
+        node_info.id = id;
+    }
     // Same, and for a sharper reason: a mistyped CIDR would otherwise mean an
     // edge that silently trusts nobody, or trusts the wrong network.
     let trusted_proxies = args
@@ -2082,8 +2110,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             },
             data_keys: Arc::new(crate::keys::DataKeys::from_orchestrator(
                 &args.orchestrator,
-                cluster_token(&args),
-                &args.node_id,
+                Arc::clone(&credentials),
+                &node_info.id,
             )),
             object_store,
             store_vault,
@@ -2271,7 +2299,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 
     // Filled in by registration; sandbox records carry it so the orchestrator can
     // tell which node owns what even when reading a node's own listing.
-    let node_id = Arc::new(Mutex::new(args.node_id.clone()));
+    let node_id = Arc::new(Mutex::new(node_info.id.clone()));
 
     // A node without WireGuard still works; its sandboxes are simply not
     // reachable from other nodes.
@@ -2368,10 +2396,9 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             "no --node-token or --api-key configured: this node's API is UNAUTHENTICATED"
         );
     }
+    // What this node accepts is also what it presents to a peer's sandbox
+    // proxy, and what it joins the fleet with.
     let cluster_token = tokens.first().cloned();
-    // One token for the whole node-facing hop, so what this node accepts is
-    // also what it presents when registering and to a peer's sandbox proxy.
-    let registration_token = cluster_token.clone();
     sandboxes
         .metrics()
         .register(Arc::clone(&node_id), sandboxes.cold_boots());
@@ -2380,7 +2407,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         sandboxes.delivery(),
         Arc::clone(&store),
         args.orchestrator.clone(),
-        registration_token.clone(),
+        Arc::clone(&credentials),
         Arc::clone(&node_id),
     ));
 
@@ -2486,7 +2513,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         // Without it no exec or file call reaches this node's sandboxes, so
         // its stopping stops the node rather than leaving it half there.
         result = access_server => anyhow::Context::context(result, "the Access service stopped")?,
-        _ = registration_loop(&args, node_info, sandboxes.clone(), node_id, registration_token, identity, access_keys) => {
+        _ = registration_loop(&args, node_info, sandboxes.clone(), node_id, credentials, identity, access_keys) => {
             unreachable!("registration loop never returns")
         }
         // A stop signal would otherwise destroy every sandbox on the node.

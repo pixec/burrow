@@ -398,6 +398,11 @@ message RegisterResponse {
   // The number of the last heartbeat applied from this node. Its next must
   // be higher, or it is ignored.
   uint64 report_seq = 6;
+  // This node's own credential, `bn1.<node id>.<secret>`, which it presents
+  // on every later call here in place of the join token. A registration that
+  // presented the current credential is given its replacement; the current
+  // one stays good until the replacement is first presented.
+  string credential = 7;
 }
 
 // The fleet's sandbox addresses: one /30 per sandbox out of `v4`, one /64 per
@@ -531,6 +536,10 @@ message HeartbeatResponse {
   // pinned shapes of these, and a warm snapshot of any other build is
   // evicted like an unpinned one.
   repeated string warm_builds = 20;
+  // A replacement for the node's credential, once the current one is old
+  // enough to rotate. Empty otherwise. As at registration, the current one
+  // stays good until the replacement is first presented.
+  string credential = 21;
 }
 
 message SandboxGeneration {

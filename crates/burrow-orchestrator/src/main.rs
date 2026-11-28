@@ -6,6 +6,8 @@ mod collect;
 mod events;
 mod leader;
 mod ledger;
+mod migrate_0_1;
+mod nodeauth;
 mod registry;
 mod sandboxes;
 mod secrets;
@@ -57,16 +59,22 @@ struct Args {
     ip_quarantine_secs: i64,
     /// The node-facing secret, shared with every node's --node-token.
     ///
-    /// Used in both directions: nodes present it to register and heartbeat,
-    /// and this orchestrator presents it when calling nodes. Distinct from
-    /// --api-key because registration decides where exec and logs are routed,
-    /// and because a client key should not drive a node directly. Unset falls
-    /// back to the api key, which the startup warning calls out.
+    /// Nodes join the fleet with it, and are issued a credential of their
+    /// own that every later call presents; this orchestrator presents it when
+    /// calling nodes. Distinct from --api-key because registration decides
+    /// where exec and logs are routed, and because a client key should not
+    /// drive a node directly. Unset falls back to the api key, which the
+    /// startup warning calls out.
     #[arg(long, env = "BURROW_NODE_TOKEN", hide_env_values = true)]
     node_token: Option<String>,
     /// File of accepted node tokens, one per line; `#` comments allowed.
     #[arg(long, env = "BURROW_NODE_TOKEN_FILE")]
     node_token_file: Option<std::path::PathBuf>,
+    /// Refuse registrations that present the join token, so only nodes
+    /// holding their own credential register. A revoked node then stays out.
+    /// Every replica needs the same setting.
+    #[arg(long = "no-node-join", env = "BURROW_NO_NODE_JOIN")]
+    is_node_join_disabled: bool,
     /// OTLP collector to export traces to, e.g. `http://collector:4317`.
     /// Unset leaves tracing local to this process's logs.
     #[arg(long, env = "OTEL_EXPORTER_OTLP_ENDPOINT")]
@@ -210,6 +218,8 @@ pub struct OrchestratorState {
     /// never reaches a node. Falls back to `--api-key` only when no node token
     /// is set, which the startup warning calls out.
     pub node_token: Option<String>,
+    /// Who may register with the join token rather than a node credential.
+    pub node_join: nodeauth::Join,
     /// How long a node may go unheard before it must stop resuming durable
     /// sandboxes on its own say. 0 when nodes are never written off.
     pub sandbox_lease_secs: u32,
@@ -271,9 +281,18 @@ impl NodeRegistry for NodeRegistryService {
         &self,
         req: Request<nodepb::RegisterRequest>,
     ) -> Result<Response<nodepb::RegisterResponse>, Status> {
-        let req = req.into_inner();
-        let info = req
+        let credentials = self.0.sandboxes.store();
+        let caller = match nodeauth::presents_credential(req.metadata()) {
+            true => Some(nodeauth::authenticate(credentials, req.metadata()).await?),
+            false => {
+                nodeauth::admit(&self.0.node_join, req.metadata())?;
+                None
+            }
+        };
+        let mut req = req.into_inner();
+        let mut info = req
             .info
+            .take()
             .ok_or_else(|| Status::invalid_argument("missing node info"))?;
         if info.address.is_empty() {
             return Err(Status::invalid_argument("node address is required"));
@@ -281,92 +300,40 @@ impl NodeRegistry for NodeRegistryService {
         // Labels are rendered into operator output and into placement errors,
         // so they are bounded at the door like any other caller-supplied map.
         burrow_common::tags::validate_labels(&info.labels)?;
-        // A node that cannot be given a guest-address slice of its own is
-        // refused: admitting it on someone else's slice would give two nodes
-        // the same guest addresses, which is what the slicing exists to
-        // prevent.
-        // The store's pool, not this replica's flags: during a rolling change
-        // another replica may already have moved it.
-        let pool = match &self.0.store {
-            Some(store) => cluster::reload_pool(&self.0, store)
-                .await
-                .map_err(|err| Status::unavailable(format!("reading the address pool: {err}")))?,
-            None => self.0.nodes.pool(),
-        };
-        let (node_id, node_index) = match &self.0.store {
-            // The slice is chosen by the store, so two replicas registering
-            // two nodes at once cannot hand out the same one.
-            Some(store) => {
-                let max_nodes = pool.max_nodes();
-                if let Some(claimed) = req.claimed_node_index
-                    && claimed >= max_nodes
-                {
-                    return Err(Status::invalid_argument(
-                        crate::registry::RegisterError::ClaimOutOfRange {
-                            index: claimed,
-                            max: max_nodes,
-                        }
-                        .to_string(),
-                    ));
-                }
-                let mut info = info;
-                if info.id.is_empty() {
-                    info.id = burrow_common::NodeId::generate().to_string();
-                }
-                let row = cluster::node_row(
-                    &info,
-                    &burrow_proto::common::v1::NodeStatus::default(),
-                    &req.wireguard_public_key,
-                    &req.wireguard_endpoint,
-                );
-                let index = store
-                    .register_node(&row, req.claimed_node_index, max_nodes)
-                    .await
-                    .map_err(|err| Status::unavailable(format!("recording the node: {err}")))?
-                    .ok_or_else(|| {
-                        Status::resource_exhausted(
-                            crate::registry::RegisterError::NoAddressSlice(max_nodes).to_string(),
-                        )
-                    })?;
-                if let Some(claimed) = req.claimed_node_index
-                    && claimed != index
-                {
-                    tracing::error!(
-                        node_id = info.id,
-                        claimed,
-                        assigned = index,
-                        "node claimed an address slice another node holds; its existing \
-                         sandboxes may have colliding addresses"
-                    );
-                }
-                let node_id = info.id.clone();
-                self.0.nodes.register_at(
-                    info,
-                    req.wireguard_public_key,
-                    req.wireguard_endpoint,
-                    index,
-                );
-                (node_id, index)
+        match &caller {
+            Some(caller) => {
+                caller.require(&info.id)?;
+                info.id = caller.node_id.clone();
             }
-            None => self
-                .0
-                .nodes
-                .register(
-                    info,
-                    req.wireguard_public_key,
-                    req.wireguard_endpoint,
-                    req.claimed_node_index,
-                )
-                .map_err(|err| match err {
-                    crate::registry::RegisterError::NoAddressSlice(_) => {
-                        Status::resource_exhausted(err.to_string())
-                    }
-                    crate::registry::RegisterError::ClaimOutOfRange { .. } => {
-                        Status::invalid_argument(err.to_string())
-                    }
-                })?,
+            None if info.id.is_empty() => info.id = burrow_common::NodeId::generate().to_string(),
+            None => {}
+        }
+        // Claimed before the node's row is written, so a join naming a node
+        // that holds a credential changes nothing about that node.
+        let joined = match &caller {
+            Some(_) => None,
+            None => Some(nodeauth::claim(credentials, &info.id).await?),
         };
-        tracing::info!(node_id, node_index, "node registered");
+        let claimed_id = info.id.clone();
+        let (node_id, node_index, pool) = match self.admit_node(info, req).await {
+            Ok(admitted) => admitted,
+            Err(err) => {
+                if joined.is_some() {
+                    let _ = credentials.revoke_node_credential(&claimed_id).await;
+                }
+                return Err(err);
+            }
+        };
+        let credential = match &caller {
+            Some(caller) => caller.rotate(credentials).await?.unwrap_or_default(),
+            None => joined.unwrap_or_default(),
+        };
+        tracing::info!(
+            node_id,
+            node_index,
+            joined = caller.is_none(),
+            "node registered"
+        );
         let report_seq = self
             .0
             .sandboxes
@@ -391,6 +358,7 @@ impl NodeRegistry for NodeRegistryService {
                 v6: pool.cidr6(),
                 blocks_per_node: pool.blocks_per_node(),
             }),
+            credential,
         }))
     }
 
@@ -398,7 +366,10 @@ impl NodeRegistry for NodeRegistryService {
         &self,
         req: Request<nodepb::HeartbeatRequest>,
     ) -> Result<Response<nodepb::HeartbeatResponse>, Status> {
-        let req = req.into_inner();
+        let caller = nodeauth::authenticate(self.0.sandboxes.store(), req.metadata()).await?;
+        let mut req = req.into_inner();
+        caller.require(&req.node_id)?;
+        req.node_id = caller.node_id.clone();
         // A node describes itself on every beat, and what it says about itself
         // is checked exactly as it is at registration: an unbounded label map
         // would otherwise reach the registry and every `nodes ls` after it.
@@ -429,7 +400,8 @@ impl NodeRegistry for NodeRegistryService {
                     .contains_key(burrow_common::kit::VOLUME_OWNER_LABEL)
             })
             .map(|volume| volume.name.clone())
-            .collect();
+            .collect::<Vec<_>>();
+        migrate_0_1::record_holdings(&self.0, &req.node_id, &req.snapshots, &named_volumes).await;
         let started = std::time::Instant::now();
         let reconciled = self
             .0
@@ -572,9 +544,17 @@ impl NodeRegistry for NodeRegistryService {
                 ));
             }
         }
+        let credential = match known && caller.is_due_for_rotation(burrow_common::unix_now_ms()) {
+            true => caller
+                .rotate(self.0.sandboxes.store())
+                .await?
+                .unwrap_or_default(),
+            false => String::new(),
+        };
         // The peer list and cross-node membership ride on the heartbeat, so a
         // node converges on the current fleet without a separate subscription.
         Ok(Response::new(nodepb::HeartbeatResponse {
+            credential,
             warm_builds: builds::tagged(&self.0).await,
             is_reregistration_required: !known,
             peers: self.0.nodes.mesh_peers(&req.node_id),
@@ -598,10 +578,10 @@ impl NodeRegistry for NodeRegistryService {
         &self,
         req: Request<nodepb::PushEventsRequest>,
     ) -> Result<Response<nodepb::PushEventsResponse>, Status> {
-        let req = req.into_inner();
-        if req.node_id.is_empty() {
-            return Err(Status::invalid_argument("node_id is required"));
-        }
+        let caller = nodeauth::authenticate(self.0.sandboxes.store(), req.metadata()).await?;
+        let mut req = req.into_inner();
+        caller.require(&req.node_id)?;
+        req.node_id = caller.node_id;
         let committed_seq = self
             .0
             .events
@@ -615,33 +595,139 @@ impl NodeRegistry for NodeRegistryService {
         &self,
         req: Request<nodepb::DataKeysRequest>,
     ) -> Result<Response<nodepb::DataKeysResponse>, Status> {
+        let caller = nodeauth::authenticate(self.0.sandboxes.store(), req.metadata()).await?;
         let req = req.into_inner();
-        if req.node_id.is_empty() {
-            return Err(Status::invalid_argument("node_id is required"));
-        }
-        let keys = req
-            .refs
-            .into_iter()
-            .map(|r| {
-                let kind = burrow_common::datakey::Kind::parse(&r.kind).ok_or_else(|| {
-                    Status::invalid_argument(format!("{:?} is not a kind of data key", r.kind))
+        caller.require(&req.node_id)?;
+        let node_id = caller.node_id;
+        let mut keys = Vec::with_capacity(req.refs.len());
+        let mut refused = Vec::new();
+        for r in req.refs {
+            let kind = burrow_common::datakey::Kind::parse(&r.kind).ok_or_else(|| {
+                Status::invalid_argument(format!("{:?} is not a kind of data key", r.kind))
+            })?;
+            if r.id.is_empty() {
+                return Err(Status::invalid_argument("a data key needs an id"));
+            }
+            let allowed = nodeauth::may_have(&self.0, &node_id, kind, &r.id)
+                .await
+                .map_err(|err| {
+                    Status::unavailable(format!("reading what the node holds: {err}"))
                 })?;
-                if r.id.is_empty() {
-                    return Err(Status::invalid_argument("a data key needs an id"));
-                }
-                let key = self.0.data_key.derive(kind, &r.id);
-                Ok(nodepb::DataKey {
-                    key: key.as_bytes().to_vec(),
-                    r#ref: Some(r),
-                })
-            })
-            .collect::<Result<Vec<_>, Status>>()?;
-        tracing::debug!(
-            node_id = req.node_id,
-            keys = keys.len(),
-            "handed out data keys"
-        );
+            if !allowed {
+                refused.push(format!("{} {}", r.kind, r.id));
+                continue;
+            }
+            let key = self.0.data_key.derive(kind, &r.id);
+            keys.push(nodepb::DataKey {
+                key: key.as_bytes().to_vec(),
+                r#ref: Some(r),
+            });
+        }
+        if !refused.is_empty() {
+            tracing::warn!(
+                node_id,
+                refused = refused.join(", "),
+                "refused data keys for what the node neither holds nor is taking up"
+            );
+            return Err(Status::permission_denied(format!(
+                "node {node_id} holds nothing that needs the data key of {}",
+                refused.join(", ")
+            )));
+        }
+        tracing::debug!(node_id, keys = keys.len(), "handed out data keys");
         Ok(Response::new(nodepb::DataKeysResponse { keys }))
+    }
+}
+
+impl NodeRegistryService {
+    /// Records `info`'s node and gives it its slice of the address pool.
+    async fn admit_node(
+        &self,
+        info: burrow_proto::common::v1::NodeInfo,
+        req: nodepb::RegisterRequest,
+    ) -> Result<(String, u32, burrow_net::ipam::AddressPool), Status> {
+        // A node that cannot be given a guest-address slice of its own is
+        // refused: admitting it on someone else's slice would give two nodes
+        // the same guest addresses, which is what the slicing exists to
+        // prevent.
+        // The store's pool, not this replica's flags: during a rolling change
+        // another replica may already have moved it.
+        let pool = match &self.0.store {
+            Some(store) => cluster::reload_pool(&self.0, store)
+                .await
+                .map_err(|err| Status::unavailable(format!("reading the address pool: {err}")))?,
+            None => self.0.nodes.pool(),
+        };
+        let (node_id, node_index) = match &self.0.store {
+            // The slice is chosen by the store, so two replicas registering
+            // two nodes at once cannot hand out the same one.
+            Some(store) => {
+                let max_nodes = pool.max_nodes();
+                if let Some(claimed) = req.claimed_node_index
+                    && claimed >= max_nodes
+                {
+                    return Err(Status::invalid_argument(
+                        crate::registry::RegisterError::ClaimOutOfRange {
+                            index: claimed,
+                            max: max_nodes,
+                        }
+                        .to_string(),
+                    ));
+                }
+                let row = cluster::node_row(
+                    &info,
+                    &burrow_proto::common::v1::NodeStatus::default(),
+                    &req.wireguard_public_key,
+                    &req.wireguard_endpoint,
+                );
+                let index = store
+                    .register_node(&row, req.claimed_node_index, max_nodes)
+                    .await
+                    .map_err(|err| Status::unavailable(format!("recording the node: {err}")))?
+                    .ok_or_else(|| {
+                        Status::resource_exhausted(
+                            crate::registry::RegisterError::NoAddressSlice(max_nodes).to_string(),
+                        )
+                    })?;
+                if let Some(claimed) = req.claimed_node_index
+                    && claimed != index
+                {
+                    tracing::error!(
+                        node_id = info.id,
+                        claimed,
+                        assigned = index,
+                        "node claimed an address slice another node holds; its existing \
+                         sandboxes may have colliding addresses"
+                    );
+                }
+                let node_id = info.id.clone();
+                self.0.nodes.register_at(
+                    info,
+                    req.wireguard_public_key,
+                    req.wireguard_endpoint,
+                    index,
+                );
+                (node_id, index)
+            }
+            None => self
+                .0
+                .nodes
+                .register(
+                    info,
+                    req.wireguard_public_key,
+                    req.wireguard_endpoint,
+                    req.claimed_node_index,
+                )
+                .map_err(|err| match err {
+                    crate::registry::RegisterError::NoAddressSlice(_) => {
+                        Status::resource_exhausted(err.to_string())
+                    }
+                    crate::registry::RegisterError::ClaimOutOfRange { .. } => {
+                        Status::invalid_argument(err.to_string())
+                    }
+                })?,
+        };
+        Ok((node_id, node_index, pool))
     }
 }
 
@@ -939,6 +1025,9 @@ async fn reap_dead_nodes(state: Arc<OrchestratorState>, expiry: Option<std::time
             if let Err(err) = store.prune_placement_deletes(before).await {
                 tracing::warn!(%err, "could not prune the placement delete log");
             }
+            if let Err(err) = store.prune_key_lineage().await {
+                tracing::warn!(%err, "could not prune the lineage of deleted sandboxes");
+            }
         }
     }
 }
@@ -1150,6 +1239,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
         volumes: volumes::VolumeRegistry::default(),
         channels: api::NodeChannels::default(),
         node_token: outbound_node_token,
+        node_join: nodeauth::Join {
+            token: node_auth,
+            is_disabled: args.is_node_join_disabled,
+        },
         sandbox_lease_secs,
         ips: api::ips::IpConfig {
             operator_tokens,
@@ -1173,6 +1266,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         listen = %args.listen,
         authenticated = auth.is_enabled(),
         separate_node_token = args.node_token.is_some() || args.node_token_file.is_some(),
+        node_join = !args.is_node_join_disabled,
         node_expiry_secs = args.node_expiry_secs,
         "burrow-orchestrator starting"
     );
@@ -1224,11 +1318,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 .max_encoding_message_size(burrow_proto::MAX_MESSAGE_BYTES),
             auth.clone(),
         ))
-        .add_service(tonic::service::interceptor::InterceptedService::new(
+        .add_service(
             NodeRegistryServer::new(NodeRegistryService(state))
                 .max_decoding_message_size(burrow_proto::MAX_MESSAGE_BYTES),
-            node_auth,
-        ))
+        )
         .serve(args.listen)
         .await?;
     Ok(())
@@ -1237,51 +1330,358 @@ async fn run(args: Args) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burrow_proto::common::v1 as common;
+    use prost::Message as _;
 
-    /// Every replica derives the same key for the same thing, and a node is
-    /// handed exactly the keys it asked for.
-    #[tokio::test]
-    async fn nodes_are_handed_the_data_keys_they_ask_for() {
+    async fn registry() -> (NodeRegistryService, Arc<burrow_store::Store>) {
         let api = crate::api::tests::replica(sandboxes::SandboxRegistry::in_memory().await);
-        let registry = NodeRegistryService(Arc::clone(&api.0));
-        let refs = vec![
-            nodepb::DataKeyRef {
-                kind: "sandbox".into(),
-                id: "sbx_1".into(),
-            },
-            nodepb::DataKeyRef {
-                kind: "snapshot".into(),
-                id: "snp_1".into(),
-            },
-        ];
-        let keys = registry
-            .data_keys(Request::new(nodepb::DataKeysRequest {
-                node_id: "node_1".into(),
-                refs: refs.clone(),
-            }))
+        let store = Arc::clone(api.0.sandboxes.store());
+        (NodeRegistryService(Arc::clone(&api.0)), store)
+    }
+
+    fn key(kind: &str, id: &str) -> nodepb::DataKeyRef {
+        nodepb::DataKeyRef {
+            kind: kind.into(),
+            id: id.into(),
+        }
+    }
+
+    async fn place(store: &burrow_store::Store, id: &str, node: &str, mounts: &[&str]) {
+        let record = common::Sandbox {
+            id: id.into(),
+            node_id: node.into(),
+            policy: Some(common::Policy {
+                volumes: mounts
+                    .iter()
+                    .map(|volume| common::VolumeMount {
+                        volume: volume.to_string(),
+                        is_read_only: true,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store
+            .insert_placement(&burrow_store::PlacementRow {
+                id: id.into(),
+                node_id: node.into(),
+                record: record.encode_to_vec(),
+                generation: 1,
+                ..Default::default()
+            })
             .await
-            .unwrap()
-            .into_inner()
-            .keys;
-        assert_eq!(keys.len(), 2);
-        assert_eq!(keys[0].r#ref.as_ref(), Some(&refs[0]));
-        let derived = api
+            .unwrap();
+    }
+
+    async fn keys(
+        registry: &NodeRegistryService,
+        store: &burrow_store::Store,
+        node: &str,
+        refs: Vec<nodepb::DataKeyRef>,
+    ) -> Result<Vec<nodepb::DataKey>, tonic::Code> {
+        let req = nodeauth::as_node(
+            store,
+            node,
+            nodepb::DataKeysRequest {
+                node_id: node.into(),
+                refs,
+            },
+        )
+        .await;
+        registry
+            .data_keys(req)
+            .await
+            .map(|resp| resp.into_inner().keys)
+            .map_err(|err| err.code())
+    }
+
+    fn info(id: &str) -> nodepb::RegisterRequest {
+        nodepb::RegisterRequest {
+            info: Some(common::NodeInfo {
+                id: id.into(),
+                address: format!("http://{id}:7071"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A node is handed the keys of what it holds, as every replica derives
+    /// them, and refused the keys of what another node holds.
+    #[tokio::test]
+    async fn a_node_is_handed_keys_only_for_what_it_holds() {
+        let (registry, store) = registry().await;
+        place(&store, "sbx_1", "n1", &[]).await;
+        store.insert_snapshot("snap_1", "n1", 1).await.unwrap();
+        let handed = keys(
+            &registry,
+            &store,
+            "n1",
+            vec![key("sandbox", "sbx_1"), key("snapshot", "snap_1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(handed.len(), 2);
+        let derived = registry
             .0
             .data_key
             .derive(burrow_common::datakey::Kind::Sandbox, "sbx_1");
-        assert_eq!(keys[0].key, derived.as_bytes());
-        assert_ne!(keys[0].key, keys[1].key);
+        assert_eq!(handed[0].key, derived.as_bytes());
+        assert_ne!(handed[0].key, handed[1].key);
 
-        let refused = registry
-            .data_keys(Request::new(nodepb::DataKeysRequest {
-                node_id: "node_1".into(),
-                refs: vec![nodepb::DataKeyRef {
-                    kind: "template".into(),
-                    id: "t".into(),
-                }],
-            }))
+        for refs in [
+            vec![key("sandbox", "sbx_1")],
+            vec![key("snapshot", "snap_1")],
+            vec![key("sandbox", "sbx_unknown")],
+        ] {
+            assert_eq!(
+                keys(&registry, &store, "n2", refs).await.unwrap_err(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        assert_eq!(
+            keys(&registry, &store, "n1", vec![key("template", "t")])
+                .await
+                .unwrap_err(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    /// A move writes the row onto its target before the target is asked to
+    /// take the sandbox up, and from then the target is handed its key and
+    /// the source is not.
+    #[tokio::test]
+    async fn a_move_target_is_handed_the_key_and_the_source_is_not() {
+        let (registry, store) = registry().await;
+        place(&store, "sbx_1", "n1", &[]).await;
+        let sandbox = || vec![key("sandbox", "sbx_1")];
+        assert!(keys(&registry, &store, "n1", sandbox()).await.is_ok());
+        assert!(keys(&registry, &store, "n2", sandbox()).await.is_err());
+        store
+            .move_placement("sbx_1", "n1", 1, "n2", &[], 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(keys(&registry, &store, "n2", sandbox()).await.is_ok());
+        assert_eq!(
+            keys(&registry, &store, "n1", sandbox()).await.unwrap_err(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    /// A fork or a restore elsewhere holds memory sealed under what it was
+    /// made from, so its node is handed those keys too, and only its node.
+    #[tokio::test]
+    async fn a_child_node_is_handed_the_keys_of_what_the_child_came_from() {
+        let (registry, store) = registry().await;
+        store.insert_snapshot("snap_1", "n1", 1).await.unwrap();
+        place(&store, "sbx_restored", "n2", &[]).await;
+        store
+            .add_key_lineage("sbx_restored", &[("snapshot".into(), "snap_1".into())])
+            .await
+            .unwrap();
+        place(&store, "sbx_fork", "n2", &[]).await;
+        store
+            .add_key_lineage(
+                "sbx_fork",
+                &[
+                    ("sandbox".into(), "sbx_restored".into()),
+                    ("snapshot".into(), "snap_1".into()),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(
+            keys(
+                &registry,
+                &store,
+                "n2",
+                vec![key("snapshot", "snap_1"), key("sandbox", "sbx_restored")]
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            keys(&registry, &store, "n3", vec![key("snapshot", "snap_1")])
+                .await
+                .is_err()
+        );
+    }
+
+    /// A volume's key goes to its holder, to the node it is being moved to,
+    /// to a node whose sandbox mounts it, and a Kit volume's to its
+    /// sandbox's node.
+    #[tokio::test]
+    async fn a_volume_key_follows_its_holder_and_its_mounts() {
+        let (registry, store) = registry().await;
+        store.insert_volume("data", "n1", 1).await.unwrap();
+        place(&store, "sbx_reader", "n2", &["data"]).await;
+        place(&store, "sbx_0123", "n3", &[]).await;
+        let data = || vec![key("volume", "data")];
+        assert!(keys(&registry, &store, "n1", data()).await.is_ok());
+        assert!(keys(&registry, &store, "n2", data()).await.is_ok());
+        assert!(keys(&registry, &store, "n3", data()).await.is_err());
+        store.set_volume_node("data", "n3").await.unwrap();
+        assert!(keys(&registry, &store, "n3", data()).await.is_ok());
+        assert!(keys(&registry, &store, "n1", data()).await.is_err());
+        let kit = || vec![key("volume", "kit-sbx-0123-0a1b2c3d4e5f")];
+        assert!(keys(&registry, &store, "n3", kit()).await.is_ok());
+        assert!(keys(&registry, &store, "n1", kit()).await.is_err());
+    }
+
+    /// The join token registers a node and nothing else: it is refused for
+    /// keys and heartbeats, and cannot take the id of a node holding a
+    /// credential.
+    #[tokio::test]
+    async fn the_join_token_only_joins() {
+        let (registry, store) = registry().await;
+        place(&store, "sbx_1", "n1", &[]).await;
+        let joined = registry
+            .register(nodeauth::with_bearer(info("n1"), "join"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(joined.credential.starts_with("bn1.n1."));
+
+        let forged = registry
+            .data_keys(nodeauth::with_bearer(
+                nodepb::DataKeysRequest {
+                    node_id: "n1".into(),
+                    refs: vec![key("sandbox", "sbx_1")],
+                },
+                "join",
+            ))
             .await
             .unwrap_err();
-        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert_eq!(forged.code(), tonic::Code::Unauthenticated);
+        let beat = registry
+            .heartbeat(nodeauth::with_bearer(
+                nodepb::HeartbeatRequest {
+                    node_id: "n1".into(),
+                    ..Default::default()
+                },
+                "join",
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(beat.code(), tonic::Code::Unauthenticated);
+
+        let impostor = registry
+            .register(nodeauth::with_bearer(info("n1"), "join"))
+            .await
+            .unwrap_err();
+        assert_eq!(impostor.code(), tonic::Code::PermissionDenied);
+
+        let handed = registry
+            .data_keys(nodeauth::with_bearer(
+                nodepb::DataKeysRequest {
+                    node_id: String::new(),
+                    refs: vec![key("sandbox", "sbx_1")],
+                },
+                &joined.credential,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(handed.into_inner().keys.len(), 1);
+    }
+
+    /// A node's credential names it: it cannot speak for another node, nor
+    /// re-register as one.
+    #[tokio::test]
+    async fn a_credential_speaks_only_for_its_node() {
+        let (registry, store) = registry().await;
+        place(&store, "sbx_2", "n2", &[]).await;
+        let req = nodeauth::as_node(
+            &store,
+            "n1",
+            nodepb::DataKeysRequest {
+                node_id: "n2".into(),
+                refs: vec![key("sandbox", "sbx_2")],
+            },
+        )
+        .await;
+        assert_eq!(
+            registry.data_keys(req).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        let req = nodeauth::as_node(&store, "n1", info("n2")).await;
+        assert_eq!(
+            registry.register(req).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    /// A revoked node is refused everything until it joins again, and a
+    /// node written off loses its credential with it.
+    #[tokio::test]
+    async fn a_revoked_node_is_refused() {
+        let (registry, store) = registry().await;
+        place(&store, "sbx_1", "n1", &[]).await;
+        let credential = registry
+            .register(nodeauth::with_bearer(info("n1"), "join"))
+            .await
+            .unwrap()
+            .into_inner()
+            .credential;
+        let fetch = || {
+            registry.data_keys(nodeauth::with_bearer(
+                nodepb::DataKeysRequest {
+                    node_id: "n1".into(),
+                    refs: vec![key("sandbox", "sbx_1")],
+                },
+                &credential,
+            ))
+        };
+        assert!(fetch().await.is_ok());
+        assert!(store.revoke_node_credential("n1").await.unwrap());
+        assert_eq!(
+            fetch().await.unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+        let again = registry
+            .register(nodeauth::with_bearer(info("n1"), &credential))
+            .await
+            .unwrap_err();
+        assert_eq!(again.code(), tonic::Code::Unauthenticated);
+        let rejoined = registry
+            .register(nodeauth::with_bearer(info("n1"), "join"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_ne!(rejoined.credential, credential);
+    }
+
+    /// A registration with the current credential is handed a replacement,
+    /// and the old one is accepted until the replacement is first presented.
+    #[tokio::test]
+    async fn a_credential_rotates_once_its_replacement_is_used() {
+        let (registry, _store) = registry().await;
+        let first = registry
+            .register(nodeauth::with_bearer(info("n1"), "join"))
+            .await
+            .unwrap()
+            .into_inner()
+            .credential;
+        let second = registry
+            .register(nodeauth::with_bearer(info("n1"), &first))
+            .await
+            .unwrap()
+            .into_inner()
+            .credential;
+        assert!(second.starts_with("bn1.n1.") && second != first);
+        let push = |credential: &str| {
+            registry.push_events(nodeauth::with_bearer(
+                nodepb::PushEventsRequest::default(),
+                credential,
+            ))
+        };
+        assert!(push(&first).await.is_ok());
+        assert!(push(&second).await.is_ok());
+        assert_eq!(
+            push(&first).await.unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
     }
 }

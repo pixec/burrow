@@ -565,6 +565,19 @@ export class Burrow {
   }
 
   /**
+   * Revokes a node's own credential. The node is refused until it joins
+   * again with the join token. Operators only.
+   */
+  async revokeNode(nodeId: string, options: CallOptions = {}): Promise<void> {
+    await this.transport.unary(
+      "RevokeNode",
+      { nodeId },
+      options.timeoutMs,
+      options.signal,
+    );
+  }
+
+  /**
    * Stores a credential that Sandbox Kits ask for by service name. The
    * orchestrator keeps it sealed, and the egress proxy on the sandbox's node
    * injects it into matching requests, so a guest never holds it. `name` is lowercase kebab-case, the

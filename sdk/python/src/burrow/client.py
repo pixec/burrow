@@ -571,6 +571,11 @@ class Burrow:
             suspended=res.suspended, pinned_sandbox_ids=list(res.pinned_sandbox_ids)
         )
 
+    def revoke_node(self, node_id: str) -> None:
+        """Revokes a node's own credential. The node is refused until it joins
+        again with the join token. Operators only."""
+        self._transport.unary("RevokeNode", api_pb2.RevokeNodeRequest(node_id=node_id))
+
     def set_secret(
         self,
         name: str,
