@@ -13,6 +13,8 @@
 #
 #   docker buildx build --target release -f deploy/node.Dockerfile -t burrow-node .
 
+ARG CH_KERNEL=ch-release-v7.2.8-20261009
+
 # Cloud Hypervisor is built from its vendored release source with Burrow's
 # display device patched in (deploy/cloud-hypervisor). The source tarball is
 # checksummed like every binary below. Bump CH_VERSION and CH_SRC_SHA256
@@ -32,6 +34,36 @@ RUN set -eu; \
     echo "${CH_SRC_SHA256}  /build/src.tar.xz" | sha256sum -c -; \
     sh /build/cloud-hypervisor/build.sh /build/src.tar.xz /build/burrow-display /build/cloud-hypervisor-bin; \
     rm -f /build/src.tar.xz
+
+# Cloud Hypervisor's kernel again, from the same release's source, with the
+# virtio-gpu driver built in (deploy/kernel/display.config) for templates
+# with a display. Every other template keeps the release's own build.
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS display-kernel
+ARG CH_KERNEL
+ARG CH_KERNEL_SRC_SHA256=4ff4bab32e96518732866e269e121ace46bd6abd789a5ce0d84d2c7f237928ab
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bc bison ca-certificates curl flex gcc libc6-dev libelf-dev libssl-dev make && \
+    rm -rf /var/lib/apt/lists/*
+COPY deploy/kernel/display.config /build/display.config
+RUN set -eu; \
+    curl -fsSL -o /build/src.tar.gz \
+        "https://github.com/cloud-hypervisor/linux/archive/refs/tags/${CH_KERNEL}.tar.gz"; \
+    echo "${CH_KERNEL_SRC_SHA256}  /build/src.tar.gz" | sha256sum -c -; \
+    mkdir /build/linux; \
+    tar -xzf /build/src.tar.gz -C /build/linux --strip-components=1; \
+    rm -f /build/src.tar.gz; \
+    cd /build/linux; \
+    case "$(uname -m)" in \
+        x86_64) image=vmlinux ;; \
+        aarch64) image=arch/arm64/boot/Image ;; \
+    esac; \
+    make ch_defconfig; \
+    scripts/kconfig/merge_config.sh -m .config /build/display.config; \
+    make olddefconfig; \
+    make -j"$(nproc)" "$(basename "$image")"; \
+    cp "$image" /build/ch-linux-display; \
+    cd /build; \
+    rm -rf /build/linux
 
 # Pinned by digest, not by tag: `bookworm-slim` is republished, so the same
 # build a month later would otherwise produce a different image. This is the
@@ -72,7 +104,7 @@ ARG CH_EDK2_SHA256_AARCH64=13cf4eddc44f3fac4e223b54bcf958de99539297fee8b61cca260
 ARG FC_KERNEL=v1.15/vmlinux-6.1.155
 ARG FC_KERNEL_SHA256_X86_64=e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
 ARG FC_KERNEL_SHA256_AARCH64=e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591
-ARG CH_KERNEL=ch-release-v7.2.8-20261009
+ARG CH_KERNEL
 ARG CH_KERNEL_SHA256_X86_64=edfeb8a8a6c04ff2979e9f1c700feaa29b8f564f952261834ef0b7d2e673a853
 ARG CH_KERNEL_SHA256_AARCH64=8f8f3d5a983809f87a4e1e9a13053a3361fda47ef04e09c771a41c5e037cb6c2
 
@@ -155,6 +187,8 @@ RUN set -eu; \
     curl -fsSL -o "$dir/ch-linux" \
         "https://github.com/cloud-hypervisor/linux/releases/download/${CH_KERNEL}/${ch_asset}"; \
     echo "${ch_want}  $dir/ch-linux" | sha256sum -c -
+
+COPY --from=display-kernel /build/ch-linux-display /usr/local/share/burrow/kernels/ch-linux-display
 
 # Development harness: burrowd, burrow-guest and the rootfs builder are bind-mounted
 # from the host build, so a rebuild is zigbuild + restart with no image work.
