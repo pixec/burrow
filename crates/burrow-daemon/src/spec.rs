@@ -161,7 +161,7 @@ fn base(config: &NodeConfig, guest: &Guest) -> MachineSpec {
     let mut spec = MachineSpec::new(
         guest.id.to_string(),
         guest.workdir,
-        config.backend(guest.hypervisor),
+        config.backend(guest.hypervisor, guest.lease.block),
     );
     spec.guest_os = guest.guest_os;
     spec.devices.drives = crate::rootdisk::drives();

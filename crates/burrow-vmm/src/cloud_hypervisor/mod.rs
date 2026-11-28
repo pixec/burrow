@@ -495,6 +495,9 @@ impl Machine for ChVm {
         tokio::fs::write(&state, serde_json::to_vec(&packed)?).await?;
         tokio::fs::rename(&state, self.workdir.join(STATE_FILE)).await?;
         tokio::fs::rename(dir.join("memory-ranges"), self.workdir.join(MEMORY_FILE)).await?;
+        for name in [STATE_FILE, MEMORY_FILE] {
+            crate::snapfile::restrict(&self.workdir.join(name)).await?;
+        }
         let _ = tokio::fs::remove_dir_all(&dir).await;
         Ok(())
     }
@@ -620,18 +623,50 @@ async fn unpack(spec: &MachineSpec, jail: Option<&ChJail>) -> Result<(PathBuf, V
     tokio::fs::create_dir_all(&dir).await?;
     tokio::fs::write(dir.join("config.json"), serde_json::to_vec(&written)?).await?;
     tokio::fs::write(dir.join("state.json"), serde_json::to_vec(&state)?).await?;
-    // Linked: the VMM only reads it, so every sandbox of a warm template
-    // restores from the one file.
     let memory = spec.workdir.join(MEMORY_FILE);
-    tokio::fs::hard_link(&memory, dir.join("memory-ranges")).await?;
-    // Cloud Hypervisor writes it 0600, so one written by a VMM running as
-    // anyone else (an unjailed one, or the daemon staging it) is the jail
-    // uid's to read only once it owns it. Every jailed VMM runs as that uid,
-    // so this hands none of them anything another could not already open.
-    if let Some(jail) = jail {
-        std::os::unix::fs::chown(&memory, Some(jail.uid), Some(jail.gid))?;
+    let ranges = dir.join("memory-ranges");
+    match jail {
+        Some(jail) => {
+            use std::os::unix::fs::MetadataExt as _;
+            // The VMM's own memory is linked in. A warm snapshot's is shared
+            // by every sandbox restored from it and only burrowd may open it,
+            // so the VMM is given a copy of its own, which shares the file's
+            // blocks where the filesystem can.
+            if tokio::fs::metadata(&memory).await?.uid() == jail.uid {
+                tokio::fs::hard_link(&memory, &ranges).await?;
+            } else {
+                let (from, to) = (memory.clone(), ranges.clone());
+                tokio::task::spawn_blocking(move || {
+                    crate::memfile::copy_preserving_holes(&from, &to)
+                })
+                .await
+                .map_err(std::io::Error::other)??;
+            }
+            own(&dir, jail).await?;
+        }
+        None => tokio::fs::hard_link(&memory, &ranges).await?,
     }
     Ok((dir, vm_config, last_host_port))
+}
+
+/// Hands a directory the daemon wrote, and everything in it, to the jailed
+/// VMM: it alone may enter it, and read and write what is in it.
+async fn own(dir: &Path, jail: &ChJail) -> Result<()> {
+    let (dir, uid, gid) = (dir.to_path_buf(), jail.uid, jail.gid);
+    tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            std::os::unix::fs::chown(&path, Some(uid), Some(gid))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    Ok(())
 }
 
 /// `KVM_CLOCK_REALTIME`, on the kvmclock an x86 snapshot saves.

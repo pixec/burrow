@@ -378,7 +378,7 @@ pub fn map_from_extents(path: &Path) -> io::Result<PageMap> {
 /// mostly-untouched 512 MiB guest into 512 MiB of writes, and leaves the
 /// merged base dense, so the next merge is expensive too. `--reflink=auto`
 /// makes it metadata-only on filesystems that support it.
-fn copy_preserving_holes(source: &Path, dest: &Path) -> io::Result<()> {
+pub(crate) fn copy_preserving_holes(source: &Path, dest: &Path) -> io::Result<()> {
     let status = std::process::Command::new("cp")
         .args(["--sparse=always", "--reflink=auto"])
         .arg(source)

@@ -44,7 +44,7 @@ pub use cloud_hypervisor::{ChJail, CloudHypervisorConfig};
 pub use error::{Error, Result};
 pub use firecracker::{FirecrackerConfig, IoEngine, Jail, MemorySource, PageSource};
 pub use guest::{DISPLAY_UDS, GUEST_CID, GuestAddr, VSOCK_UDS};
-pub use jail::JailLayout;
+pub use jail::{JailLayout, UidRange};
 use machine::Machine;
 pub use memfile::{data_extents, merge_chain};
 pub use spec::{
@@ -137,7 +137,11 @@ pub enum Restoring {
 impl Restoring {
     pub async fn load(self, resume: bool) -> Result<Vm> {
         match self {
-            Self::Firecracker(vm) => Ok(Vm::Firecracker(Box::new(vm.load(resume).await?))),
+            Self::Firecracker(vm) => {
+                Vm::Firecracker(Box::new(vm.load(resume).await?))
+                    .restrict_display()
+                    .await
+            }
             Self::Later(spec) => Vm::restore(*spec, resume).await,
         }
     }
@@ -183,16 +187,17 @@ impl Vm {
     /// Starts a VM and boots its guest from [`MachineSpec::boot`].
     pub async fn boot(spec: MachineSpec) -> Result<Self> {
         spec.capabilities().check(&spec, None)?;
-        match spec.backend.clone() {
-            Backend::Firecracker(config) => Ok(Self::Firecracker(Box::new(
-                firecracker::MicroVm::boot(spec, config).await?,
-            ))),
-            Backend::CloudHypervisor(config) => Ok(Self::CloudHypervisor(Box::new(
-                cloud_hypervisor::ChVm::boot(spec, config).await?,
-            ))),
+        let vm = match spec.backend.clone() {
+            Backend::Firecracker(config) => {
+                Self::Firecracker(Box::new(firecracker::MicroVm::boot(spec, config).await?))
+            }
+            Backend::CloudHypervisor(config) => {
+                Self::CloudHypervisor(Box::new(cloud_hypervisor::ChVm::boot(spec, config).await?))
+            }
             #[cfg(target_os = "macos")]
-            Backend::Vz(config) => Ok(Self::Vz(Box::new(vz::VzVm::boot(spec, config).await?))),
-        }
+            Backend::Vz(config) => Self::Vz(Box::new(vz::VzVm::boot(spec, config).await?)),
+        };
+        vm.restrict_display().await
     }
 
     /// Starts the VMM for [`Restoring::load`], before the snapshot it loads
@@ -213,18 +218,28 @@ impl Vm {
     /// `spec` must describe the same machine the snapshot was taken of.
     pub async fn restore(spec: MachineSpec, resume: bool) -> Result<Self> {
         spec.capabilities().check(&spec, Some(&spec.restore))?;
-        match spec.backend.clone() {
-            Backend::Firecracker(config) => Ok(Self::Firecracker(Box::new(
+        let vm = match spec.backend.clone() {
+            Backend::Firecracker(config) => Self::Firecracker(Box::new(
                 firecracker::MicroVm::restore(spec, config, resume).await?,
-            ))),
-            Backend::CloudHypervisor(config) => Ok(Self::CloudHypervisor(Box::new(
+            )),
+            Backend::CloudHypervisor(config) => Self::CloudHypervisor(Box::new(
                 cloud_hypervisor::ChVm::restore(spec, config, resume).await?,
-            ))),
+            )),
             #[cfg(target_os = "macos")]
-            Backend::Vz(config) => Ok(Self::Vz(Box::new(
-                vz::VzVm::restore(spec, config, resume).await?,
-            ))),
+            Backend::Vz(config) => {
+                Self::Vz(Box::new(vz::VzVm::restore(spec, config, resume).await?))
+            }
+        };
+        vm.restrict_display().await
+    }
+
+    /// Leaves the display socket the VMM bound to its own uid alone, for
+    /// burrowd, as root, to connect to.
+    async fn restrict_display(self) -> Result<Self> {
+        if let Some(socket) = self.display() {
+            snapfile::restrict(&socket).await?;
         }
+        Ok(self)
     }
 
     pub fn hypervisor(&self) -> Hypervisor {

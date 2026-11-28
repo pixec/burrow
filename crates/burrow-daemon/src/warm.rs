@@ -692,12 +692,17 @@ pub async fn link_warm(
     };
     let linked = [boot, (template_dir.join(IMAGE), IMAGE)]
         .into_iter()
-        .chain(layout.files().map(|name| (warm.join(name), name)));
+        .chain(layout.memory.map(|name| (warm.join(name), name)));
     for (source, name) in linked {
         let dest = workdir.join(name);
         let _ = tokio::fs::remove_file(&dest).await;
         tokio::fs::hard_link(&source, &dest).await?;
     }
+    // Copied, being small and read by the VMM itself, which may open only
+    // what is its own: the shared files are root's alone.
+    let state = workdir.join(layout.state);
+    let _ = tokio::fs::remove_file(&state).await;
+    tokio::fs::copy(warm.join(layout.state), &state).await?;
 
     // Copied, being the TPM's secrets: a link would be one inode shared
     // with every sandbox of the template.
@@ -838,19 +843,19 @@ pub async fn build_warm_snapshot(
         .await
         .map_err(|err| Status::internal(format!("warm root disk: {err}")))?;
     crate::rootdisk::grow(&run_dir.join(ROOT_DISK), shape.disk_mib).await?;
-    if let Some(jail) = config.jail_for(hypervisor) {
+    let lease = pool.warm_lease();
+    if let Some(owner) = config.jail_owner(hypervisor, lease.block) {
         // The kernel and image are hard links into the template's own
         // directory and are left alone for the reason
         // [`crate::sandbox::grant_to_jail`] gives; the root disk is this
         // build's own and has to be writable by the uid the VMM drops to.
-        crate::sandbox::grant_to_jail(&run_dir, jail, &crate::boot::shared())
+        crate::sandbox::grant_to_jail(&run_dir, owner, &crate::boot::shared())
             .await
             .map_err(|err| Status::internal(format!("preparing the warm jail: {err}")))?;
     }
 
     // A throwaway lease: the address only has to be valid enough for the guest
     // to finish booting, and every clone is re-addressed on resume anyway.
-    let lease = pool.warm_lease();
     burrow_net::tap::delete(WARM_TAP).await;
     let tap = burrow_net::tap::create_named(WARM_TAP, &lease)
         .await
@@ -1059,8 +1064,13 @@ async fn collect_products(
 
     let collected = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::PermissionsExt as _;
         for entry in std::fs::read_dir(&collected)?.flatten() {
             std::os::unix::fs::chown(entry.path(), Some(uid), Some(gid))?;
+            // The firmware a VMM boots from has to be readable by it.
+            if entry.file_name() != crate::boot::FIRMWARE {
+                std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600))?;
+            }
         }
         Ok::<(), std::io::Error>(())
     })
@@ -1176,6 +1186,13 @@ async fn profile_restore(
     // guest, and a plan recorded without that would leave the code doing it
     // to fault in on every create.
     let lease = pool.profiling_lease();
+    // Its uid is the profiling block's, not the build's, so the files the
+    // build left are handed over first.
+    if let Some(owner) = config.jail_owner(hypervisor, lease.block) {
+        crate::sandbox::grant_to_jail(dir, owner, &crate::boot::shared())
+            .await
+            .map_err(|err| Status::internal(format!("preparing the profiling jail: {err}")))?;
+    }
     burrow_net::tap::delete(WARM_TAP).await;
     let tap = burrow_net::tap::create_named(WARM_TAP, &lease)
         .await

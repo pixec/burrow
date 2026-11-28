@@ -302,6 +302,9 @@ mod linux {
             ForkResult::Child => {
                 let err: std::io::Result<()> = confine(plan).and_then(|()| {
                     SigSet::empty().thread_set_mask()?;
+                    // Whatever the VMM creates, its sockets and snapshots among
+                    // them, is its own alone.
+                    nix::sys::stat::umask(Mode::from_bits_truncate(0o077));
                     match fexecve(&program, &argv, &[] as &[CString])? {}
                 });
                 eprintln!(

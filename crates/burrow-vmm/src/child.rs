@@ -137,7 +137,7 @@ pub async fn spawn_logged(
     log: &Path,
 ) -> io::Result<Child> {
     let null = open_above_stdio(Path::new("/dev/null"), false)?;
-    let log = above_stdio(std::fs::File::create(log)?.into())?;
+    let log = above_stdio(crate::console::private_log(log)?.into())?;
     let log_err = log.try_clone()?;
     start(program, args, cwd, cgroup, [null, log, log_err]).await
 }

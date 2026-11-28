@@ -93,7 +93,7 @@ pub struct ServeArgs {
     pub tpm_state_dir: Option<PathBuf>,
     /// The first of the uids sandboxes' TPM emulators run as, each its
     /// sandbox's own: this plus its address block, up to 2^20 more. The range
-    /// must hold no other user, `--jail-uid` among them.
+    /// must hold no other user, the VMMs' from `--jail-uid-base` among them.
     #[arg(long, default_value_t = 300_000)]
     pub tpm_uid_base: u32,
     /// Suspend every running sandbox once the orchestrator has not confirmed
@@ -388,19 +388,24 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 32768, env = "BURROWD_WARM_DISK_PER_NODE_MIB")]
     pub warm_disk_per_node_mib: u64,
     /// Run each firecracker under the jailer, chrooted into its own sandbox
-    /// directory and dropped to `--jail-uid`. Turns on Cloud Hypervisor's
-    /// confinement too, which burrowd builds itself, to the same uid.
+    /// directory and dropped to a uid and gid of its own from
+    /// `--jail-uid-base`. Turns on Cloud Hypervisor's confinement too, which
+    /// burrowd builds itself, the same way.
     ///
-    /// Off by default only because it needs a uid to drop to and a writable
-    /// chroot base; it is what should be on wherever sandboxes share a host
-    /// with anything that matters.
+    /// Off by default only because it needs a writable chroot base; it is
+    /// what should be on wherever sandboxes share a host with anything that
+    /// matters.
     #[arg(long)]
     pub jailer: Option<PathBuf>,
-    /// Unprivileged uid both VMMs run as under `--jailer`.
-    #[arg(long, default_value_t = 65534)]
-    pub jail_uid: u32,
-    #[arg(long, default_value_t = 65534)]
-    pub jail_gid: u32,
+    /// The first of the uids jailed VMMs run as under `--jailer`, each VM's
+    /// its own: this plus its address block. Each VMM's gid is its uid. The
+    /// range must hold no other user or group, the TPM emulators' among them.
+    #[arg(long, default_value_t = 1_400_000)]
+    pub jail_uid_base: u32,
+    /// How many uids from `--jail-uid-base` are reserved for VMMs. At least
+    /// as many as the fleet's address pool has blocks.
+    #[arg(long, default_value_t = 1 << 20)]
+    pub jail_uid_count: u32,
     /// Base directory jailed VMs run under, each in
     /// `<base>/<hypervisor>/<id>/root`.
     #[arg(long, default_value = "/var/lib/burrow/jail")]
@@ -572,15 +577,23 @@ pub struct ServeArgs {
 
 impl ServeArgs {
     /// How firecracker should be confined, if at all.
-    fn jail(&self) -> Option<burrow_vmm::Jail> {
-        self.jailer.as_ref().map(|jailer| burrow_vmm::Jail {
-            jailer: jailer.clone(),
-            layout: burrow_vmm::JailLayout {
-                uid: self.jail_uid,
-                gid: self.jail_gid,
-                chroot_base: self.chroot_base.clone(),
-            },
-        })
+    fn jail(&self) -> Option<crate::sandbox::JailConfig> {
+        self.jailer
+            .as_ref()
+            .map(|jailer| crate::sandbox::JailConfig {
+                jailer: jailer.clone(),
+                layout: burrow_vmm::JailLayout {
+                    chroot_base: self.chroot_base.clone(),
+                },
+                uids: self.jail_uids(),
+            })
+    }
+
+    fn jail_uids(&self) -> burrow_vmm::UidRange {
+        burrow_vmm::UidRange {
+            base: self.jail_uid_base,
+            count: self.jail_uid_count,
+        }
     }
 
     /// How Cloud Hypervisor should be confined: whenever Firecracker is, so
@@ -597,7 +610,8 @@ impl ServeArgs {
             );
             return Ok(None);
         }
-        let jail = burrow_vmm::ChJail::new(self.jail_uid, self.jail_gid);
+        // Each VM is given its own uid and gid as it starts.
+        let jail = burrow_vmm::ChJail::new(self.jail_uid_base, self.jail_uid_base);
         Ok(Some(anyhow::Context::context(
             jail,
             "pinning the cloud hypervisor jail helper",
@@ -605,19 +619,26 @@ impl ServeArgs {
     }
 
     /// `--tpm-uid-base`, once its range is known to be clear of root and of
-    /// the jail's uid and gid.
+    /// the VMMs' uids.
     fn tpm_uid_base(&self) -> anyhow::Result<u32> {
         let base = self.tpm_uid_base;
         let Some(end) = base.checked_add(1 << 20).filter(|end| *end < u32::MAX) else {
             anyhow::bail!("--tpm-uid-base {base} leaves no room for 2^20 uids");
         };
-        let range = base..end;
-        if base == 0 || range.contains(&self.jail_uid) || range.contains(&self.jail_gid) {
+        let jail = self.jail_uids();
+        if jail.count == 0 || jail.end() >= u64::from(u32::MAX) || jail.base == 0 {
+            anyhow::bail!(
+                "--jail-uid-base {} with --jail-uid-count {} is not a range of uids above root",
+                jail.base,
+                jail.count
+            );
+        }
+        if base == 0 || (u64::from(base) < jail.end() && u64::from(jail.base) < u64::from(end)) {
             anyhow::bail!(
                 "--tpm-uid-base {base} puts TPM emulators' uids, {base} to {end}, over root or \
-                 the jail's uid {} or gid {}",
-                self.jail_uid,
-                self.jail_gid
+                 the VMMs' uids, {} to {}",
+                jail.base,
+                jail.end()
             );
         }
         Ok(base)
@@ -2529,6 +2550,43 @@ mod tests {
         assert!(huge(&[]));
         assert!(!huge(&["--firecracker-huge-pages", "false"]));
         assert!(huge(&["--firecracker-huge-pages", "true"]));
+    }
+
+    /// Each VMM's uid is its own, from a range clear of the TPM emulators'.
+    #[test]
+    fn vmm_uids_are_a_range_clear_of_the_tpms() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["burrowd"].iter().chain(args))
+                .unwrap()
+                .serve
+        };
+        let defaults = parse(&[]);
+        assert_eq!(
+            defaults.jail_uids(),
+            burrow_vmm::UidRange {
+                base: 1_400_000,
+                count: 1 << 20
+            }
+        );
+        assert_eq!(defaults.tpm_uid_base().unwrap(), 300_000);
+        assert!(
+            parse(&["--jail-uid-base", "1000000"])
+                .tpm_uid_base()
+                .is_err()
+        );
+        assert!(parse(&["--jail-uid-base", "0"]).tpm_uid_base().is_err());
+        assert!(parse(&["--jail-uid-count", "0"]).tpm_uid_base().is_err());
+        assert!(
+            parse(&["--jail-uid-base", "200000", "--jail-uid-count", "100000"])
+                .tpm_uid_base()
+                .is_ok()
+        );
     }
 
     #[test]

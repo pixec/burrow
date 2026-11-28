@@ -333,6 +333,9 @@ impl MicroVm {
                 mem_file_path: mem_file.into(),
             })
             .await?;
+        for name in [SNAPSHOT_FILE, mem_file] {
+            crate::snapfile::restrict(&self.spec.workdir.join(name)).await?;
+        }
         if kind == SnapshotType::Diff {
             let path = self.spec.workdir.join(mem_file);
             let map = self.diff_pages(&path)?;
@@ -477,6 +480,7 @@ impl MicroVm {
             && !chained
             && !prefetching
             && self.spec.restore.memory.source.is_none()
+            && !self.is_base_unreadable()
         {
             return Ok(None);
         }
@@ -495,11 +499,7 @@ impl MicroVm {
             &self.spec.workdir,
             &uffd::MemoryPlan {
                 chain,
-                owner: self
-                    .config
-                    .jail
-                    .as_ref()
-                    .map(|jail| (jail.layout.uid, jail.layout.gid)),
+                owner: self.config.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
                 prefetch: self
                     .spec
                     .restore
@@ -526,6 +526,22 @@ impl MicroVm {
         )?;
         self.memory = Some(backend);
         Ok(Some(UffdBackend::backend_path().to_string()))
+    }
+
+    /// Whether the base memory file is not the jailed VMM's own: a warm
+    /// snapshot's, which every sandbox restored from it shares and which only
+    /// burrowd may open, so the page-fault handler serves it.
+    #[cfg(target_os = "linux")]
+    fn is_base_unreadable(&self) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let base = match self.spec.restore.memory.chain.first() {
+            Some(name) => self.spec.workdir.join(name),
+            None => self.spec.workdir.join(SNAPSHOT_MEM_FILE),
+        };
+        self.config
+            .jail
+            .as_ref()
+            .is_some_and(|jail| std::fs::metadata(base).is_ok_and(|meta| meta.uid() != jail.uid))
     }
 
     #[cfg(not(target_os = "linux"))]

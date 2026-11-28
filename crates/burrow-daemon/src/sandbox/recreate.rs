@@ -326,6 +326,7 @@ impl SandboxManager {
                 self.finish_workdir(
                     &staged_workdir,
                     hypervisor,
+                    old.lease.block,
                     false,
                     &policy.volumes,
                     &sources,

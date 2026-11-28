@@ -285,8 +285,6 @@ fn find_socket(id: &str, data_dir: &Path, chroot_base: &Path) -> anyhow::Result<
     crate::nodeapi::validate_sandbox_id("sandbox", id)
         .map_err(|err| anyhow::anyhow!("{}", err.message()))?;
     let jail = burrow_vmm::JailLayout {
-        uid: 0,
-        gid: 0,
         chroot_base: chroot_base.to_path_buf(),
     };
     [

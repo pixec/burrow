@@ -44,7 +44,7 @@ where
     let path = workdir.join(LOG);
     let rotated = workdir.join(ROTATED);
     let _ = std::fs::remove_file(&rotated);
-    let file = std::fs::File::create(&path)?;
+    let file = private_log(&path)?;
     let (chunks, mut received) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let mut tasks = Vec::new();
     for mut source in sources {
@@ -86,7 +86,18 @@ where
 
 async fn roll_over(path: &PathBuf, rotated: &PathBuf) -> std::io::Result<tokio::fs::File> {
     tokio::fs::rename(path, rotated).await?;
-    tokio::fs::File::create(path).await
+    Ok(tokio::fs::File::from_std(private_log(path)?))
+}
+
+/// A log only burrowd reads, and the VMM whose directory it sits in cannot.
+pub(crate) fn private_log(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let _ = std::fs::remove_file(path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
 }
 
 /// The last `max_bytes` the guest wrote to its console, across a rollover,

@@ -176,7 +176,7 @@ impl AddressPool {
     }
 
     /// Every /30 in the pool.
-    fn blocks(&self) -> u32 {
+    pub fn blocks(&self) -> u32 {
         1 << self.block_bits()
     }
 

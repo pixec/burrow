@@ -34,6 +34,9 @@ async fn clear_jail_devices(workdir: &Path) -> Result<()> {
 pub struct Jail {
     pub jailer: PathBuf,
     pub layout: JailLayout,
+    /// The uid and gid this VM drops to, its own on the node.
+    pub uid: u32,
+    pub gid: u32,
 }
 
 /// Spawns firecracker with its working directory set to `workdir`, so every
@@ -98,9 +101,9 @@ pub(crate) async fn spawn(
                 "--exec-file".into(),
                 binary.into(),
                 "--uid".into(),
-                jail.layout.uid.to_string().into(),
+                jail.uid.to_string().into(),
                 "--gid".into(),
-                jail.layout.gid.to_string().into(),
+                jail.gid.to_string().into(),
                 "--chroot-base-dir".into(),
                 jail.layout.chroot_base.clone().into(),
             ]);

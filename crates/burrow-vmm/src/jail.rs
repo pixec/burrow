@@ -1,15 +1,39 @@
-//! Where jailed VMs live and which uid they run as, shared by Firecracker's
+//! Where jailed VMs live and which uids they run as, shared by Firecracker's
 //! jailer and Cloud Hypervisor's helper.
 
 use std::path::{Path, PathBuf};
 
-/// The chroot layout and identity every jailed VM on a node shares.
+/// The chroot layout every jailed VM on a node shares.
 #[derive(Debug, Clone)]
 pub struct JailLayout {
-    pub uid: u32,
-    pub gid: u32,
     /// Every jailed VM's files are under `<base>/<hypervisor>/<id>/root`.
     pub chroot_base: PathBuf,
+}
+
+/// The uids jailed VMMs run as, one per address block, so no two VMs on a
+/// node share one. Each VMM's gid is its uid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UidRange {
+    pub base: u32,
+    pub count: u32,
+}
+
+impl UidRange {
+    /// The uid and gid of the VM holding address block `block`. Every block
+    /// of a pool the node accepts is below `count`.
+    pub fn owner(&self, block: u32) -> (u32, u32) {
+        let uid = self.base + block.min(self.count.saturating_sub(1));
+        (uid, uid)
+    }
+
+    pub fn contains(&self, id: u32) -> bool {
+        id >= self.base && id - self.base < self.count
+    }
+
+    /// Past the range's last uid.
+    pub fn end(&self) -> u64 {
+        u64::from(self.base) + u64::from(self.count)
+    }
 }
 
 impl JailLayout {
@@ -94,10 +118,21 @@ mod tests {
 
     fn jail() -> JailLayout {
         JailLayout {
-            uid: 65534,
-            gid: 65534,
             chroot_base: std::path::PathBuf::from("/var/lib/burrow/jail"),
         }
+    }
+
+    #[test]
+    fn each_block_has_a_uid_of_its_own() {
+        let range = UidRange {
+            base: 1_400_000,
+            count: 1 << 20,
+        };
+        assert_eq!(range.owner(0), (1_400_000, 1_400_000));
+        assert_eq!(range.owner(7), (1_400_007, 1_400_007));
+        assert!(range.contains(1_400_000 + (1 << 20) - 1));
+        assert!(!range.contains(1_400_000 + (1 << 20)));
+        assert!(!range.contains(65534));
     }
 
     /// A jailed sandbox's directory is not named after its id, so anything

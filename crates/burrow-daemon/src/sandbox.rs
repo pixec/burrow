@@ -191,7 +191,7 @@ pub struct NodeConfig {
     /// Confines each VMM to a chroot under an unprivileged uid, for the
     /// hypervisors that can be jailed. `None` runs every VMM as root with the
     /// whole host visible.
-    pub jail: Option<burrow_vmm::Jail>,
+    pub jail: Option<JailConfig>,
     /// How Cloud Hypervisor runs here, whether or not it is enabled: a
     /// sandbox recovered from a run that had it still needs a backend to
     /// describe its VM with, even if all it can then do is fail to resume.
@@ -271,6 +271,15 @@ pub struct NodeConfig {
     pub checkpoint_min_secs: u64,
 }
 
+/// How VMMs are jailed on this node.
+#[derive(Debug, Clone)]
+pub struct JailConfig {
+    pub jailer: PathBuf,
+    pub layout: burrow_vmm::JailLayout,
+    /// The uids VMMs run as, one per address block.
+    pub uids: burrow_vmm::UidRange,
+}
+
 impl NodeConfig {
     /// How long a `guest_os` sandbox's agent gets to answer: its OS's own
     /// timeout, or the node's `--agent-timeout` where that is longer.
@@ -305,16 +314,22 @@ impl NodeConfig {
         hypervisor.memory_ceiling_mib(guest_mib, self.vmm_overhead_mib(hypervisor))
     }
 
-    /// How a VM under `hypervisor` is run here.
-    pub(crate) fn backend(&self, hypervisor: Hypervisor) -> burrow_vmm::Backend {
+    /// How a VM under `hypervisor` holding address block `block` is run
+    /// here: jailed, as the uid and gid of its own that the block gives it.
+    pub(crate) fn backend(&self, hypervisor: Hypervisor, block: u32) -> burrow_vmm::Backend {
+        let owner = self.jail_owner(hypervisor, block);
         match hypervisor {
             Hypervisor::Firecracker => {
                 burrow_vmm::Backend::Firecracker(burrow_vmm::FirecrackerConfig {
                     bin: self.firecracker_bin.clone(),
-                    jail: self
-                        .jail
-                        .clone()
-                        .filter(|_| self.jail_for(hypervisor).is_some()),
+                    jail: self.jail.as_ref().zip(owner).map(|(jail, (uid, gid))| {
+                        burrow_vmm::Jail {
+                            jailer: jail.jailer.clone(),
+                            layout: jail.layout.clone(),
+                            uid,
+                            gid,
+                        }
+                    }),
                     io_engine: self.firecracker_io_engine,
                     is_huge_page_fill_enabled: self.is_firecracker_huge_page_fill_enabled,
                     // Volumes are hotplugged onto sandboxes restored from a
@@ -326,7 +341,11 @@ impl NodeConfig {
                 })
             }
             Hypervisor::CloudHypervisor => {
-                burrow_vmm::Backend::CloudHypervisor(self.cloud_hypervisor.clone())
+                let mut config = self.cloud_hypervisor.clone();
+                if let (Some(jail), Some((uid, gid))) = (&mut config.jail, owner) {
+                    (jail.uid, jail.gid) = (uid, gid);
+                }
+                burrow_vmm::Backend::CloudHypervisor(config)
             }
             // A template's machine was provisioned and given its agent when
             // it was built, so a sandbox's clone boots straight to it.
@@ -351,6 +370,14 @@ impl NodeConfig {
             .as_ref()
             .map(|jail| &jail.layout)
             .filter(|_| hypervisor.capabilities().is_jailable && is_jailed)
+    }
+
+    /// The uid and gid a jailed VM under `hypervisor` holding address block
+    /// `block` runs as, and owns its files as: no other VM on the node has
+    /// them.
+    pub(crate) fn jail_owner(&self, hypervisor: Hypervisor, block: u32) -> Option<(u32, u32)> {
+        self.jail_for(hypervisor)?;
+        self.jail.as_ref().map(|jail| jail.uids.owner(block))
     }
 
     /// What `hypervisor` reports itself as, recorded on the state it writes.
@@ -3987,6 +4014,17 @@ impl SandboxManager {
                 pool.cidr6()
             ));
         }
+        if let Some(jail) = &self.config.jail
+            && pool.blocks() > jail.uids.count
+        {
+            return Err(format!(
+                "the pool {} has {} address blocks, more than --jail-uid-count {} gives VMMs \
+                 uids for",
+                pool.cidr(),
+                pool.blocks(),
+                jail.uids.count
+            ));
+        }
         let mut depended = self.denied_addresses();
         depended.extend(self.config.depends_on.iter().copied());
         if let Some(address) = pool.overlap(depended) {
@@ -4040,8 +4078,8 @@ impl SandboxManager {
     /// Moves a sandbox's files into its jail when a run with `--jailer` off
     /// left them outside it. Without this the sandbox would be found with no
     /// snapshot and discarded.
-    async fn move_into_jail(&self, id: &str, hypervisor: Hypervisor, workdir: &Path) {
-        let Some(jail) = self.config.jail_for(hypervisor) else {
+    async fn move_into_jail(&self, id: &str, hypervisor: Hypervisor, block: u32, workdir: &Path) {
+        let Some(owner) = self.config.jail_owner(hypervisor, block) else {
             return;
         };
         if tokio::fs::try_exists(workdir).await.unwrap_or(true) {
@@ -4056,7 +4094,7 @@ impl SandboxManager {
                 tokio::fs::create_dir_all(parent).await?;
             }
             tokio::fs::rename(&found, workdir).await?;
-            grant_to_jail(workdir, jail, &crate::boot::shared()).await
+            grant_to_jail(workdir, owner, &crate::boot::shared()).await
         };
         match moved.await {
             Ok(()) => {
@@ -4737,7 +4775,8 @@ impl SandboxManager {
             return self.hold(&row, stored, None, false, reason).await;
         };
         let workdir = self.config.sandbox_dir(&row.id, hypervisor);
-        self.move_into_jail(&row.id, hypervisor, &workdir).await;
+        self.move_into_jail(&row.id, hypervisor, row.lease_block, &workdir)
+            .await;
         let layout = hypervisor.layout();
         let guest_os = burrow_vmm::GuestOs::from_record(&stored.guest_os).unwrap_or_default();
         let exists = async |file: &str| {
@@ -9277,7 +9316,14 @@ impl SandboxManager {
             // nothing reads the disk before the snapshot loads, and nothing is
             // chowned once the jailer is at work in the directory.
             if let Err(err) = self
-                .finish_workdir(&workdir, hypervisor, true, &policy.volumes, &sources)
+                .finish_workdir(
+                    &workdir,
+                    hypervisor,
+                    lease.block,
+                    true,
+                    &policy.volumes,
+                    &sources,
+                )
                 .await
             {
                 return Err(guard.fail(err).await);
@@ -9299,13 +9345,15 @@ impl SandboxManager {
             phases.mark("link");
 
             let snapshot = warm.as_ref().expect("a warm create has its snapshot");
-            let jail = self.config.jail_for(hypervisor);
+            let owner = self.config.jail_owner(hypervisor, lease.block);
             let disk = async {
                 let mut timed = burrow_vmm::Phases::start();
                 crate::warm::clone_warm_disk(snapshot, &workdir, &mut timed).await?;
-                if let Some(jail) = jail {
+                if let Some((uid, gid)) = owner {
+                    use std::os::unix::fs::PermissionsExt as _;
                     let disk = workdir.join(crate::rootdisk::ROOT_DISK);
-                    std::os::unix::fs::chown(disk, Some(jail.uid), Some(jail.gid))?;
+                    std::os::unix::fs::chown(&disk, Some(uid), Some(gid))?;
+                    std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))?;
                 }
                 timed.mark("chown");
                 Ok::<_, std::io::Error>(timed)
@@ -9428,8 +9476,15 @@ impl SandboxManager {
                     crate::rootdisk::grow(&disk, resources.disk_mib).await?;
                 }
                 staged.mark("disk");
-                self.finish_workdir(&workdir, hypervisor, is_warm, &policy.volumes, &sources)
-                    .await?;
+                self.finish_workdir(
+                    &workdir,
+                    hypervisor,
+                    lease.block,
+                    is_warm,
+                    &policy.volumes,
+                    &sources,
+                )
+                .await?;
                 staged.mark("jail");
                 Ok::<_, Status>(staged)
             };
@@ -9760,6 +9815,7 @@ impl SandboxManager {
         &self,
         workdir: &Path,
         hypervisor: Hypervisor,
+        block: u32,
         is_warm: bool,
         volumes: &[common::VolumeMount],
         sources: &[PathBuf],
@@ -9773,12 +9829,12 @@ impl SandboxManager {
                 Status::internal(format!("attaching volume {}: {err}", mount.volume))
             })?;
         }
-        let Some(jail) = self.config.jail_for(hypervisor) else {
+        let Some(owner) = self.config.jail_owner(hypervisor, block) else {
             return Ok(());
         };
         let mut shared = crate::boot::shared();
         if is_warm {
-            shared.extend(hypervisor.layout().files().map(String::from));
+            shared.extend(hypervisor.layout().memory.map(String::from));
             shared.insert(crate::warm::PREFETCH_PLAN.to_string());
         }
         for (index, mount) in crate::volume::block_mounts(volumes) {
@@ -9789,7 +9845,7 @@ impl SandboxManager {
         // A writable mount is the one shared inode that does get chowned, so
         // its owner is recorded first and put back when the claim goes.
         self.remember_volume_owners(volumes).await;
-        grant_to_jail(workdir, jail, &shared)
+        grant_to_jail(workdir, owner, &shared)
             .await
             .map_err(|err| Status::internal(format!("preparing the jail: {err}")))
     }
@@ -10708,7 +10764,7 @@ impl SandboxManager {
                     Status::internal(format!("attaching volume {}: {err}", mount.volume))
                 })?;
             }
-            if let Some(jail) = self.config.jail_for(hypervisor) {
+            if let Some(owner) = self.config.jail_owner(hypervisor, lease.block) {
                 // Both a fork and a snapshot restore hard-link only the
                 // template's own kernel and rootfs; the snapshot state, the
                 // memory chain and the root disk are copies (or reflinks)
@@ -10717,9 +10773,10 @@ impl SandboxManager {
                 // left alone, for the reason [`grant_to_jail`] spells out.
                 let mut shared = crate::boot::shared();
                 // A fork links its source's memory chain rather than copying
-                // it, and those inodes are the source's, already readable by
-                // the jail's uid; a snapshot restore copies its chain and
-                // the copies are this sandbox's to own.
+                // it. Those inodes stay the source's, and reach this VMM
+                // through the page-fault handler or a copy of its own; a
+                // snapshot restore copies its chain and the copies are this
+                // sandbox's to own.
                 if matches!(source, RestoreSource::Sandbox(..)) {
                     shared.extend(chain.iter().cloned());
                 }
@@ -10729,7 +10786,7 @@ impl SandboxManager {
                     }
                 }
                 self.remember_volume_owners(&policy.volumes).await;
-                grant_to_jail(&workdir, jail, &shared)
+                grant_to_jail(&workdir, owner, &shared)
                     .await
                     .map_err(|err| Status::internal(format!("preparing the jail: {err}")))?;
             }
@@ -11210,7 +11267,10 @@ impl SandboxManager {
         sandbox: &RunningSandbox,
         volumes: &[common::VolumeMount],
     ) -> Result<(), Status> {
-        let Some(jail) = self.config.jail_for(sandbox.hypervisor) else {
+        let Some((uid, gid)) = self
+            .config
+            .jail_owner(sandbox.hypervisor, sandbox.lease.block)
+        else {
             return Ok(());
         };
         self.remember_volume_owners(volumes).await;
@@ -11219,7 +11279,7 @@ impl SandboxManager {
                 continue;
             }
             let image = sandbox.workdir.join(volume_image(index));
-            if let Err(err) = std::os::unix::fs::chown(&image, Some(jail.uid), Some(jail.gid)) {
+            if let Err(err) = std::os::unix::fs::chown(&image, Some(uid), Some(gid)) {
                 self.volumes.release_all(sandbox.id());
                 return Err(Status::internal(format!("preparing the jail: {err}")));
             }
@@ -11257,7 +11317,10 @@ impl SandboxManager {
         self.claim_volumes(id, &policy.volumes, guest_os).await?;
         // A stop handed the volume images' ownership back with the claims, so
         // the jail has to be given them again before the VMM opens them.
-        if let Some(jail) = self.config.jail_for(sandbox.hypervisor) {
+        if let Some(owner) = self
+            .config
+            .jail_owner(sandbox.hypervisor, sandbox.lease.block)
+        {
             let mut shared = crate::boot::shared();
             for (index, mount) in crate::volume::block_mounts(&policy.volumes) {
                 if mount.is_read_only {
@@ -11265,7 +11328,7 @@ impl SandboxManager {
                 }
             }
             self.remember_volume_owners(&policy.volumes).await;
-            if let Err(err) = grant_to_jail(&sandbox.workdir, jail, &shared).await {
+            if let Err(err) = grant_to_jail(&sandbox.workdir, owner, &shared).await {
                 self.volumes.release_all(id);
                 return Err(Status::internal(format!("preparing the jail: {err}")));
             }
@@ -13534,55 +13597,82 @@ pub(crate) fn guest_mode_arg(
     args
 }
 
-/// Hands a sandbox's staged files to the uid firecracker will drop to.
+/// Hands a sandbox's staged files to the uid and gid its VMM drops to, which
+/// no other VM on the node has: the directory becomes theirs alone, 0700, and
+/// every file in it the VMM uses theirs alone, 0600.
 ///
 /// `shared` names the entries in `workdir` that are hard links into a
 /// directory this sandbox does not own alone (the template's kernel and
-/// rootfs, a warm snapshot's memory image, a read-only volume mount), and
-/// those are left untouched. Every jailed VMM on the node runs as the same
-/// fixed uid, so chowning a shared inode to it doesn't just grant "the jail"
-/// read access (an ordinary umask already does that): it grants every other
-/// jailed VMM on that uid host-level write access, which the virtio
-/// read-only flag can't take back. A guest that escapes Firecracker into its
-/// own chroot could then `open(O_RDWR)` the same inode every future sandbox
-/// from that template (or every other reader of that volume) boots from.
-/// What's not in `shared` is this sandbox's alone, a copy rather than a
-/// link, and still needs the chown to be guest-writable.
+/// rootfs, a warm snapshot's files, a read-only volume mount), and those are
+/// left untouched: a shared inode cannot carry one sandbox's owner, and
+/// handing it to one VMM would let a guest that escapes it write what every
+/// other sandbox restores from. The warm snapshot's files are root's alone and
+/// reach the VMM without its opening them, its memory through the page-fault
+/// handler. What is not in `shared` is this sandbox's alone, a copy rather
+/// than a link.
 ///
 /// The one shared inode that is *not* in `shared` is a writable volume mount,
-/// which has to be writable by the jail uid and cannot be a copy without
-/// ceasing to be the volume. That grant is therefore made temporary rather
-/// than avoided: the image's owner is recorded before this runs (see
+/// which has to be writable by the VMM and cannot be a copy without ceasing to
+/// be the volume. That grant is therefore made temporary rather than avoided:
+/// the image's owner is recorded before this runs (see
 /// [`crate::volume::VolumeStore::remember_owner`]) and put back the moment the
 /// sandbox's claim is released, so it lasts as long as the mount and not the
 /// life of the volume.
+///
+/// What only burrowd reads (the TPM's state, the console log) stays root's.
 pub(crate) async fn grant_to_jail(
     workdir: &Path,
-    jail: &burrow_vmm::JailLayout,
+    (uid, gid): (u32, u32),
     shared: &std::collections::HashSet<String>,
 ) -> std::io::Result<()> {
     let workdir = workdir.to_path_buf();
     let shared = shared.clone();
-    let (uid, gid) = (jail.uid, jail.gid);
-    tokio::task::spawn_blocking(move || {
-        fn chown(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
-            std::os::unix::fs::chown(path, Some(uid), Some(gid))
+    tokio::task::spawn_blocking(move || own_tree(&workdir, (uid, gid), &shared))
+        .await
+        .map_err(|err| std::io::Error::other(format!("chown did not run: {err}")))?
+}
+
+/// [`grant_to_jail`]'s work, blocking.
+pub(crate) fn own_tree(
+    workdir: &Path,
+    (uid, gid): (u32, u32),
+    shared: &std::collections::HashSet<String>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let own = |path: &Path, mode: u32| {
+        std::os::unix::fs::lchown(path, Some(uid), Some(gid))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    };
+    own(workdir, 0o700)?;
+    // What Firecracker's jailer makes in the chroot, its copy of the binary
+    // and the device and mount points, is the jailer's to own.
+    const JAILER_MADE: [&str; 5] = ["firecracker", "firecracker.pid", "dev", "run", "sys"];
+    for entry in std::fs::read_dir(workdir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if shared.contains(&name) || JAILER_MADE.contains(&name.as_str()) {
+            continue;
         }
-        // The directory itself is this sandbox's alone, so it is always
-        // handed over: firecracker cannot traverse its own chroot without it.
-        chown(&workdir, uid, gid)?;
-        for entry in std::fs::read_dir(&workdir)?.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // A TPM's state is never the jail's, whoever put it here.
-            if name == crate::tpm::FILE || shared.contains(&name) {
-                continue;
-            }
-            chown(&entry.path(), uid, gid)?;
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
         }
-        Ok(())
-    })
-    .await
-    .map_err(|err| std::io::Error::other(format!("chown did not run: {err}")))?
+        if name == crate::tpm::FILE
+            || name == burrow_vmm::console::LOG
+            || name == burrow_vmm::console::ROTATED
+        {
+            std::os::unix::fs::lchown(entry.path(), Some(0), Some(0))?;
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600))?;
+            continue;
+        }
+        let mode = match kind.is_dir() {
+            true => 0o700,
+            false => 0o600,
+        };
+        own(&entry.path(), mode)?;
+    }
+    Ok(())
 }
 
 /// Refuses nested virtualization from a template whose kernel could not
