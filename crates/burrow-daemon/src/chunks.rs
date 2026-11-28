@@ -583,7 +583,7 @@ pub async fn patch(
 }
 
 /// Fetches one chunk and checks it is what its digest says.
-async fn fetch_chunk(store: &ObjectStore, digest: &str) -> Result<Vec<u8>, Status> {
+pub(crate) async fn fetch_chunk(store: &ObjectStore, digest: &str) -> Result<Vec<u8>, Status> {
     let bytes = get_chunk(store, digest).await?;
     if store.chunk_ids().of(&bytes) != digest {
         return Err(Status::data_loss(format!(

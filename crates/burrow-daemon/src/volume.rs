@@ -188,7 +188,7 @@ impl VolumeStore {
         self.object_store.is_some()
     }
 
-    fn dir(&self, name: &str) -> PathBuf {
+    pub(crate) fn dir(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
 

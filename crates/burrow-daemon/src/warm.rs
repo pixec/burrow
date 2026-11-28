@@ -503,7 +503,7 @@ async fn measure(dir: &Path, hypervisor: Hypervisor) -> std::io::Result<u64> {
 }
 
 /// Every build's warm snapshots, beside `builds_dir`.
-fn warm_root(builds_dir: &Path) -> PathBuf {
+pub(crate) fn warm_root(builds_dir: &Path) -> PathBuf {
     builds_dir.parent().map_or_else(
         || builds_dir.join(WARM_DIR),
         |data_dir| data_dir.join(WARM_DIR),

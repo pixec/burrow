@@ -243,9 +243,13 @@ pub struct Local {
     pub is_published: bool,
 }
 
+/// What this node last stored of a volume, when it is of this build's
+/// format.
 pub async fn load_local(dir: &Path) -> Option<Local> {
     let bytes = tokio::fs::read(dir.join(LOCAL)).await.ok()?;
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice::<Local>(&bytes)
+        .ok()
+        .filter(|local| local.manifest.format == FORMAT)
 }
 
 async fn save_local(dir: &Path, local: &Local) -> Result<(), Status> {

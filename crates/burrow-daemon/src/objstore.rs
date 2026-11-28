@@ -374,6 +374,13 @@ impl ObjectStore {
         format!("{}{key}", self.prefix)
     }
 
+    /// Puts an object, sealed whole when this handle seals, as
+    /// [`Self::put_file`] would put a file of these bytes.
+    pub async fn put_data(&self, key: &str, bytes: Vec<u8>) -> Result<(), Status> {
+        let bytes = self.seal_bytes(key, bytes)?;
+        self.put_bytes(key, bytes).await
+    }
+
     /// Puts a file, sealed whole when this handle seals.
     pub async fn put_file(&self, key: &str, path: &Path) -> Result<(), Status> {
         if self.seal.is_some() {

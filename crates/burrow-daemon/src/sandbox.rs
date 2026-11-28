@@ -2509,7 +2509,7 @@ impl RunningSandbox {
     /// suspended sandbox's memory is sealed whole. A warm snapshot's, linked
     /// from its template, is template state and stays as it is, as does a
     /// base still arriving, sealed on a later suspend.
-    async fn seal_plain_layers(&self) {
+    pub(crate) async fn seal_plain_layers(&self) {
         use std::os::unix::fs::MetadataExt as _;
         let chain = self.memory_chain.lock().await.clone();
         let kind = burrow_common::datakey::Kind::Sandbox;
@@ -4972,6 +4972,9 @@ impl SandboxManager {
             let reason = format!("its address block {} has no lease", row.lease_block);
             return self.hold(&row, stored, Some(workdir), false, reason).await;
         };
+        if let Some(owner) = self.config.jail_owner(hypervisor, lease.block) {
+            crate::migrate_0_1::uids::reown(&workdir, owner).await;
+        }
         if hypervisor.capabilities().is_tap_networked
             && let Err(err) = tap::create(&lease).await
         {
@@ -10042,6 +10045,17 @@ impl SandboxManager {
 
     pub fn volumes(&self) -> &crate::volume::VolumeStore {
         &self.volumes
+    }
+
+    /// Every sandbox suspended here.
+    pub(crate) async fn suspended(&self) -> Vec<Arc<RunningSandbox>> {
+        self.sandboxes
+            .lock()
+            .await
+            .values()
+            .filter(|sandbox| sandbox.is_suspended())
+            .cloned()
+            .collect()
     }
 
     /// The data keys guest data at rest is sealed with.

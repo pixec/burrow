@@ -321,9 +321,13 @@ impl LocalState {
     }
 }
 
+/// What this node last stored of a sandbox, when it is of this build's
+/// format.
 pub async fn load_local(workdir: &Path) -> Option<LocalState> {
     let bytes = tokio::fs::read(workdir.join(LOCAL)).await.ok()?;
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice::<LocalState>(&bytes)
+        .ok()
+        .filter(|local| local.manifest.format == FORMAT)
 }
 
 pub async fn save_local(workdir: &Path, local: &LocalState) -> Result<(), Status> {
