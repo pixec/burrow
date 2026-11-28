@@ -964,8 +964,11 @@ mod tests {
         let (kind, out) = run(&mut gpu, &mem, &req(cmd::GET_EDID, &[0, 0]));
         assert_eq!(kind, resp::OK_EDID);
         assert_eq!(out.len(), HDR + 8 + 1024);
-        assert_eq!(words::<1>(&out[HDR..]).unwrap(), [128]);
-        assert_eq!(&out[HDR + 8..HDR + 8 + 128], &edid::generate(1920, 1080));
+        assert_eq!(words::<1>(&out[HDR..]).unwrap(), [edid::LEN as u32]);
+        assert_eq!(
+            &out[HDR + 8..HDR + 8 + edid::LEN],
+            &edid::generate(1920, 1080)
+        );
         assert_eq!(
             code(&mut gpu, &mem, &req(cmd::GET_EDID, &[1, 0])),
             resp::ERR_INVALID_SCANOUT_ID

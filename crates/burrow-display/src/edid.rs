@@ -1,11 +1,16 @@
 //! The EDID the guest reads for its one scanout: an EDID 1.4 base block whose
-//! preferred detailed timing is the display's mode, and whose last
-//! descriptor is the largest mode a display may have. A guest driver that
-//! sizes its frame at boot for the modes it reads (Windows' viogpudo does)
-//! can then take any later resize.
+//! preferred detailed timing is the display's mode, then a CTA-861 extension
+//! listing 3840x2160, the largest mode a display may have, as a video code.
+//! A guest driver that sizes its frame at boot for the modes it reads
+//! (Windows' viogpudo does, and reads modes only from codes and standard
+//! timings) can then take any later resize.
 
-/// The block's length. No extension blocks follow it.
-pub const LEN: usize = 128;
+/// The base block and its one extension.
+pub const LEN: usize = 256;
+const BLOCK: usize = 128;
+/// CTA-861 video codes: 3840x2160 and 1920x1080 at 60 Hz. viogpudo reads one
+/// code fewer than the block holds, so the one it must see comes first.
+const VIDEO_CODES: [u8; 2] = [97, 16];
 
 const REFRESH_HZ: u64 = 60;
 /// CVT reduced blanking: a fixed horizontal blank, and a vertical blank of at
@@ -69,7 +74,15 @@ pub fn generate(width: u32, height: u32) -> [u8; LEN] {
     ]);
     edid[90..108].copy_from_slice(&text_descriptor(0xfc, b"Burrow"));
     edid[108..126].copy_from_slice(&detailed_timing(crate::MAX_WIDTH, crate::MAX_HEIGHT));
+    edid[126] = 1;
     edid[127] = checksum(&edid[..127]);
+    let cta = &mut edid[BLOCK..];
+    cta[0] = 0x02;
+    cta[1] = 3;
+    cta[2] = (4 + 1 + VIDEO_CODES.len()) as u8;
+    cta[4] = 0x40 | VIDEO_CODES.len() as u8;
+    cta[5..5 + VIDEO_CODES.len()].copy_from_slice(&VIDEO_CODES);
+    cta[BLOCK - 1] = checksum(&cta[..BLOCK - 1]);
     edid
 }
 
@@ -148,10 +161,13 @@ mod tests {
         for (w, h) in [(640, 480), (1280, 800), (1920, 1080), (3840, 2160)] {
             let edid = generate(w, h);
             assert_eq!(&edid[..8], &[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
-            assert_eq!(edid.iter().fold(0u8, |s, b| s.wrapping_add(*b)), 0);
+            for block in edid.chunks(BLOCK) {
+                assert_eq!(block.iter().fold(0u8, |s, b| s.wrapping_add(*b)), 0);
+            }
             assert_eq!(preferred(&edid), (w, h));
             assert_eq!((edid[18], edid[19]), (1, 4));
-            assert_eq!(edid[126], 0);
+            assert_eq!(edid[126], 1);
+            assert_eq!(&edid[BLOCK..BLOCK + 7], &[0x02, 3, 7, 0, 0x42, 97, 16]);
             let largest = &edid[108..126];
             assert_eq!(
                 (
