@@ -60,8 +60,8 @@ struct Args {
     /// The node-facing secret, shared with every node's --node-token.
     ///
     /// Nodes join the fleet with it, and are issued a credential of their
-    /// own that every later call presents; this orchestrator presents it when
-    /// calling nodes. Distinct from --api-key because registration decides
+    /// own that every later call presents; this orchestrator signs its calls to
+    /// nodes with it. Distinct from --api-key because registration decides
     /// where exec and logs are routed, and because a client key should not
     /// drive a node directly. Unset falls back to the api key, which the
     /// startup warning calls out.
@@ -213,11 +213,11 @@ pub struct OrchestratorState {
     pub volumes: volumes::VolumeRegistry,
     /// Reused channels to nodes, so routing a call does not dial one.
     pub channels: api::NodeChannels,
-    /// Presented when calling *out* to nodes. This is `--node-token`, which
-    /// guards the node-facing hop in both directions, so the client api key
-    /// never reaches a node. Falls back to `--api-key` only when no node token
-    /// is set, which the startup warning calls out.
-    pub node_token: Option<String>,
+    /// Signs calls *out* to nodes. Made from `--node-token`, which guards the
+    /// node-facing hop in both directions, so the client api key never
+    /// reaches a node. Falls back to `--api-key` only when no node token is
+    /// set, which the startup warning calls out.
+    pub node_key: Option<burrow_common::nodecall::Key>,
     /// Who may register with the join token rather than a node credential.
     pub node_join: nodeauth::Join,
     /// How long a node may go unheard before it must stop resuming durable
@@ -753,13 +753,14 @@ async fn settle_unanswered(state: Arc<OrchestratorState>, node_id: String, ids: 
     let Some(endpoint) = state.nodes.endpoint(&node_id) else {
         return;
     };
-    let mut client = match crate::api::connect_node(endpoint, state.node_token.as_deref()).await {
-        Ok(client) => client,
-        Err(err) => {
-            tracing::warn!(node_id, %err, "cannot reach node to record what it built");
-            return;
-        }
-    };
+    let mut client =
+        match crate::api::connect_node(endpoint, &node_id, state.node_key.as_ref()).await {
+            Ok(client) => client,
+            Err(err) => {
+                tracing::warn!(node_id, %err, "cannot reach node to record what it built");
+                return;
+            }
+        };
     for id in ids {
         let Ok(Some(row)) = state.sandboxes.store().get_placement(&id).await else {
             continue;
@@ -803,7 +804,7 @@ pub async fn refresh_inventory(state: &OrchestratorState, node_id: &str) {
     let Some(endpoint) = state.nodes.endpoint(node_id) else {
         return;
     };
-    match crate::api::connect_node(endpoint, state.node_token.as_deref()).await {
+    match crate::api::connect_node(endpoint, node_id, state.node_key.as_ref()).await {
         Ok(mut client) => inventory(state, node_id, &mut client).await,
         Err(err) => tracing::debug!(node_id, %err, "cannot reach node to refresh its inventory"),
     }
@@ -1113,8 +1114,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
     }
 
     // The node-facing hop is a separate privilege from using the API, and it is
-    // symmetric: `--node-token` both guards inbound registration *and* is what
-    // this orchestrator presents when it dials a node. Sharing one secret with
+    // symmetric: `--node-token` both guards inbound registration *and* is
+    // what this orchestrator signs its calls to nodes with. Sharing one secret with
     // clients lets any API client register a node over a real one and have
     // other tenants' exec and log streams routed to it, and hands every client
     // a key that drives nodes directly.
@@ -1126,7 +1127,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         if auth.is_enabled() {
             tracing::warn!(
                 "no --node-token configured: node registration accepts the client \
-                 api key and that key is what this orchestrator presents to nodes, \
+                 api key and that key is what this orchestrator signs node calls with, \
                  so any API client can register a node over a real one, have other \
                  tenants' sandboxes routed to it, and call nodes directly. Set \
                  --node-token (or BURROW_NODE_TOKEN) and give nodes the same value."
@@ -1238,7 +1239,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         snapshots: snapshots::SnapshotRegistry::default(),
         volumes: volumes::VolumeRegistry::default(),
         channels: api::NodeChannels::default(),
-        node_token: outbound_node_token,
+        node_key: outbound_node_token
+            .as_deref()
+            .map(burrow_common::nodecall::Key::new),
         node_join: nodeauth::Join {
             token: node_auth,
             is_disabled: args.is_node_join_disabled,

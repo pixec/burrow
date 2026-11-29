@@ -246,9 +246,9 @@ pub struct ServeArgs {
     pub api_key_file: Option<PathBuf>,
     /// The node-facing secret, matching the orchestrator's --node-token.
     ///
-    /// Used in both directions: this node requires it on incoming calls (from
-    /// the orchestrator and from peer nodes) and presents it when registering
-    /// and when dialling a peer. Keeping it distinct from --api-key is what
+    /// Used in both directions: this node accepts orchestrator calls signed
+    /// with it, requires it from a peer's sandbox proxy, and presents it when
+    /// registering and when dialling a peer. Keeping it distinct from --api-key is what
     /// stops a tenant key registering a node or calling one.
     #[arg(long, env = "BURROW_NODE_TOKEN", hide_env_values = true)]
     pub node_token: Option<String>,
@@ -1234,6 +1234,7 @@ async fn registration_loop(
         report_seq.at_least(resp.report_seq);
         crate::access::apply_keys(&access_keys, &resp.access_keys);
         let interval = Duration::from_secs(resp.heartbeat_interval_secs.max(1) as u64);
+        let heartbeat_timeout = heartbeat_timeout(interval);
         tracing::info!(
             node_id = info.id,
             node_index = resp.node_index,
@@ -1255,25 +1256,31 @@ async fn registration_loop(
             let reports = sandboxes.state_reports().await;
             let swept = sandboxes.snapshots().take_swept();
             let reported: Vec<String> = reports.iter().map(|r| r.sandbox_id.clone()).collect();
-            match client
-                .heartbeat(nodepb::HeartbeatRequest {
-                    node_id: info.id.clone(),
-                    status: Some(current_status(&sandboxes, &args.data_dir).await),
-                    sandboxes: reports,
-                    report_seq: report_seq.next().await,
-                    swept_snapshots: swept.clone(),
-                    // The node's reaper sweeps expired snapshots and retention
-                    // evicts old ones, neither of which the orchestrator asked
-                    // for; this is how it learns they are gone.
-                    snapshots: sandboxes.snapshots().ids().await,
-                    durable_snapshots: sandboxes.snapshots().durable_ids().await,
-                    // Restated so a relabelled node converges on its next beat
-                    // rather than on its next registration.
-                    info: Some(info.clone()),
-                })
-                .await
-            {
-                Ok(resp) => {
+            let beat = client.heartbeat(nodepb::HeartbeatRequest {
+                node_id: info.id.clone(),
+                status: Some(current_status(&sandboxes, &args.data_dir).await),
+                sandboxes: reports,
+                report_seq: report_seq.next().await,
+                swept_snapshots: swept.clone(),
+                // The node's reaper sweeps expired snapshots and retention
+                // evicts old ones, neither of which the orchestrator asked
+                // for; this is how it learns they are gone.
+                snapshots: sandboxes.snapshots().ids().await,
+                durable_snapshots: sandboxes.snapshots().durable_ids().await,
+                // Restated so a relabelled node converges on its next beat
+                // rather than on its next registration.
+                info: Some(info.clone()),
+            });
+            match tokio::time::timeout(heartbeat_timeout, beat).await {
+                Err(_) => {
+                    sandboxes.snapshots().return_swept(swept);
+                    tracing::warn!(
+                        timeout = ?heartbeat_timeout,
+                        "heartbeat timed out; reconnecting and re-registering"
+                    );
+                    break;
+                }
+                Ok(Ok(resp)) => {
                     let resp = resp.into_inner();
                     credentials.replace(&resp.credential).await;
                     if resp.is_reregistration_required {
@@ -1323,7 +1330,7 @@ async fn registration_loop(
                     )
                     .await;
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     sandboxes.snapshots().return_swept(swept);
                     tracing::warn!(%err, "heartbeat failed; re-registering");
                     break;
@@ -1331,6 +1338,13 @@ async fn registration_loop(
             }
         }
     }
+}
+
+/// How long one heartbeat may take before the connection is presumed gone.
+/// Three beats, and never under ten seconds, so a slow orchestrator is not
+/// mistaken for a dead one.
+fn heartbeat_timeout(interval: Duration) -> Duration {
+    (interval * 3).max(Duration::from_secs(10))
 }
 
 /// Where a macOS node's published ports listen; see
@@ -1797,6 +1811,35 @@ impl tonic::service::Interceptor for OrchestratorAuth {
                 .map_err(|_| tonic::Status::internal("malformed cluster token"))?;
             req.metadata_mut().insert("authorization", value);
         }
+        Ok(req)
+    }
+}
+
+/// Admits a NodeService call only with a token the orchestrator signed for
+/// this node. No keys admits every call, matching an unset --node-token.
+#[derive(Clone)]
+struct NodeCallAuth {
+    keys: Arc<[burrow_common::nodecall::Key]>,
+    node_id: Arc<Mutex<String>>,
+}
+
+impl tonic::service::Interceptor for NodeCallAuth {
+    fn call(&mut self, req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+        if self.keys.is_empty() {
+            return Ok(req);
+        }
+        let token = req
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .ok_or_else(|| tonic::Status::unauthenticated("expected a Bearer node call token"))?;
+        let node_id = self.node_id.lock().unwrap().clone();
+        burrow_common::nodecall::verify(&self.keys, &node_id, token, burrow_common::unix_now_ms())
+            .map_err(|refused| {
+                tracing::warn!(%refused, "refused a node call");
+                tonic::Status::unauthenticated(refused.to_string())
+            })?;
         Ok(req)
     }
 }
@@ -2356,8 +2399,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 
     // A node has no client-facing surface: everything on it is reached over the
     // node-facing hop, from the orchestrator or from a peer node. So one secret
-    // guards all of it, in both directions -- the NodeService interceptor, the
-    // sandbox proxy prelude, and registration.
+    // guards all of it, in both directions: the orchestrator signs NodeService
+    // calls with it, and it carries the sandbox proxy prelude and registration.
     //
     // `--api-key` is the fallback only so the single-binary dev setup, where
     // one token is handed to everything, keeps working. Sharing the client key
@@ -2390,8 +2433,15 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         insecure_registries: args.insecure_registry.clone(),
         access_sessions: Arc::default(),
     };
-    let auth = burrow_common::auth::TokenAuth::new(tokens.clone());
-    if !auth.is_enabled() {
+    let auth = NodeCallAuth {
+        keys: tokens
+            .iter()
+            .filter(|token| !token.trim().is_empty())
+            .map(|token| burrow_common::nodecall::Key::new(token))
+            .collect(),
+        node_id: Arc::clone(&node_id),
+    };
+    if auth.keys.is_empty() {
         tracing::warn!(
             "no --node-token or --api-key configured: this node's API is UNAUTHENTICATED"
         );

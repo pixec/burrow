@@ -1,9 +1,9 @@
 //! Bearer-token authentication for the gRPC APIs.
 //!
-//! One shared secret guards both surfaces: clients present it to the
-//! orchestrator, and the orchestrator presents it to nodes. Per-tenant
-//! credentials would need a real identity model, which this deliberately is
-//! not.
+//! Clients present a shared secret to the orchestrator, and nodes present
+//! the node token when they join; calls to nodes carry the signed tokens of
+//! [`crate::nodecall`] instead. Per-tenant credentials would need a real
+//! identity model, which this deliberately is not.
 //!
 //! Authentication is *off* when no token is configured, so the stack runs out
 //! of the box. Callers are expected to warn about that at startup; see

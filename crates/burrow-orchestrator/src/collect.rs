@@ -38,7 +38,8 @@ pub async fn once(state: &OrchestratorState) -> Option<Collected> {
         let Some(endpoint) = state.nodes.endpoint(&node_id) else {
             continue;
         };
-        let Ok(mut client) = crate::api::connect_node(endpoint, state.node_token.as_deref()).await
+        let Ok(mut client) =
+            crate::api::connect_node(endpoint, &node_id, state.node_key.as_ref()).await
         else {
             continue;
         };

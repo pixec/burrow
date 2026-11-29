@@ -11,6 +11,7 @@ use tonic::{Request, Response, Status};
 
 use burrow_common::datakey::Kind;
 use burrow_common::hypervisor::Hypervisor;
+use burrow_common::nodecall::{self, Key};
 use burrow_proto::api::v1 as api;
 use burrow_proto::api::v1::burrow_server::Burrow;
 use burrow_proto::common::v1 as common;
@@ -27,16 +28,20 @@ pub type NodeClient = NodeServiceClient<
     tonic::service::interceptor::InterceptedService<tonic::transport::Channel, NodeAuth>,
 >;
 
-/// Attaches the cluster token to orchestrator-to-node calls.
+/// Signs each orchestrator-to-node call for the one node it goes to.
 #[derive(Clone)]
-pub struct NodeAuth(Option<String>);
+pub struct NodeAuth {
+    key: Option<Key>,
+    node_id: String,
+}
 
 impl tonic::service::Interceptor for NodeAuth {
     fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
-        if let Some(token) = &self.0 {
+        if let Some(key) = &self.key {
+            let token = nodecall::mint(key, &self.node_id, burrow_common::unix_now_ms());
             let value = format!("Bearer {token}")
                 .parse()
-                .map_err(|_| Status::internal("malformed node token"))?;
+                .map_err(|_| Status::internal("malformed node id"))?;
             req.metadata_mut().insert("authorization", value);
         }
         // Every call to a node goes through here, which makes it the one place
@@ -46,7 +51,8 @@ impl tonic::service::Interceptor for NodeAuth {
     }
 }
 
-/// Channels to nodes, keyed by the address they were opened to.
+/// Channels to nodes, keyed by the address they were opened to and the node
+/// their calls are signed for.
 ///
 /// Every per-sandbox call is routed through a node, so dialling one per
 /// request put a TCP connect and an HTTP/2 handshake in front of every exec.
@@ -54,29 +60,31 @@ impl tonic::service::Interceptor for NodeAuth {
 /// misses the cache rather than being served a channel to its old home.
 #[derive(Default)]
 pub struct NodeChannels {
-    channels: tokio::sync::Mutex<std::collections::HashMap<String, NodeClient>>,
+    channels: tokio::sync::Mutex<HashMap<(String, String), NodeClient>>,
 }
 
 impl NodeChannels {
     pub async fn get(
         &self,
         endpoint: &str,
-        token: Option<&str>,
+        node_id: &str,
+        key: Option<&Key>,
     ) -> Result<NodeClient, tonic::transport::Error> {
-        if let Some(client) = self.channels.lock().await.get(endpoint) {
+        let cached = (endpoint.to_string(), node_id.to_string());
+        if let Some(client) = self.channels.lock().await.get(&cached) {
             return Ok(client.clone());
         }
-        let client = connect_node(endpoint.to_string(), token).await?;
-        self.channels
-            .lock()
-            .await
-            .insert(endpoint.to_string(), client.clone());
+        let client = connect_node(endpoint.to_string(), node_id, key).await?;
+        self.channels.lock().await.insert(cached, client.clone());
         Ok(client)
     }
 
     /// Drops a channel that has stopped working, so the next call redials.
     pub async fn forget(&self, endpoint: &str) {
-        self.channels.lock().await.remove(endpoint);
+        self.channels
+            .lock()
+            .await
+            .retain(|(cached, _), _| cached != endpoint);
     }
 }
 
@@ -99,22 +107,27 @@ fn node_endpoint(endpoint: String) -> Result<tonic::transport::Endpoint, tonic::
     Ok(tonic::transport::Endpoint::try_from(endpoint)?.connect_timeout(NODE_CONNECT_TIMEOUT))
 }
 
-fn node_client(channel: tonic::transport::Channel, token: Option<&str>) -> NodeClient {
-    NodeServiceClient::with_interceptor(channel, NodeAuth(token.map(str::to_string)))
+fn node_client(channel: tonic::transport::Channel, node_id: &str, key: Option<&Key>) -> NodeClient {
+    let auth = NodeAuth {
+        key: key.cloned(),
+        node_id: node_id.to_string(),
+    };
+    NodeServiceClient::with_interceptor(channel, auth)
         .max_decoding_message_size(burrow_proto::MAX_MESSAGE_BYTES)
         .max_encoding_message_size(burrow_proto::MAX_MESSAGE_BYTES)
 }
 
-/// Dials a node's API with the cluster token attached.
+/// Dials a node's API, signing each call for `node_id`.
 ///
 /// No per-request deadline: the same channel carries exec, watch and file
 /// streams, which are long-lived by design.
 pub async fn connect_node(
     endpoint: String,
-    token: Option<&str>,
+    node_id: &str,
+    key: Option<&Key>,
 ) -> Result<NodeClient, tonic::transport::Error> {
     let channel = node_endpoint(endpoint)?.connect().await?;
-    Ok(node_client(channel, token))
+    Ok(node_client(channel, node_id, key))
 }
 
 /// Dials a node for a one-shot call, with a deadline on it.
@@ -123,13 +136,14 @@ pub async fn connect_node(
 /// rest of the fleet has already given.
 pub(crate) async fn connect_node_unary(
     endpoint: String,
-    token: Option<&str>,
+    node_id: &str,
+    key: Option<&Key>,
 ) -> Result<NodeClient, tonic::transport::Error> {
     let channel = node_endpoint(endpoint)?
         .timeout(NODE_REQUEST_TIMEOUT)
         .connect()
         .await?;
-    Ok(node_client(channel, token))
+    Ok(node_client(channel, node_id, key))
 }
 
 /// How long a node gets to carry out a delete before the caller is answered
@@ -149,7 +163,7 @@ pub async fn delete_on_node(
     let _admitted = state.admission.admit(node_id).await;
     let mut client = match state
         .channels
-        .get(&endpoint, state.node_token.as_deref())
+        .get(&endpoint, node_id, state.node_key.as_ref())
         .await
     {
         Ok(client) => client,
@@ -1145,7 +1159,7 @@ impl ApiService {
         match self
             .0
             .channels
-            .get(&endpoint, self.0.node_token.as_deref())
+            .get(&endpoint, node_id, self.0.node_key.as_ref())
             .await
         {
             Ok(client) => Ok(client),
@@ -1228,7 +1242,7 @@ impl ApiService {
             let Ok(mut client) = self
                 .0
                 .channels
-                .get(&endpoint, self.0.node_token.as_deref())
+                .get(&endpoint, &node_id, self.0.node_key.as_ref())
                 .await
             else {
                 continue;
@@ -1273,7 +1287,7 @@ impl ApiService {
                 let mut client = self
                     .0
                     .channels
-                    .get(&endpoint, self.0.node_token.as_deref())
+                    .get(&endpoint, &node_id, self.0.node_key.as_ref())
                     .await
                     .ok()?;
                 let snapshot = client
@@ -1298,7 +1312,7 @@ impl ApiService {
                 let mut client = self
                     .0
                     .channels
-                    .get(&endpoint, self.0.node_token.as_deref())
+                    .get(&endpoint, &node_id, self.0.node_key.as_ref())
                     .await
                     .ok()?;
                 let volume = client
@@ -1479,7 +1493,7 @@ impl ApiService {
         let client = self
             .0
             .channels
-            .get(&endpoint, self.0.node_token.as_deref())
+            .get(&endpoint, &node_id, self.0.node_key.as_ref())
             .await
             .map_err(|err| Status::unavailable(format!("cannot reach node {node_id}: {err}")))?;
         Ok((snapshot, node_id, client, placed))
@@ -1547,7 +1561,7 @@ impl ApiService {
             let mut client = self
                 .0
                 .channels
-                .get(&endpoint, self.0.node_token.as_deref())
+                .get(&endpoint, target, self.0.node_key.as_ref())
                 .await
                 .map_err(|err| Status::unavailable(format!("cannot reach node {target}: {err}")))?;
             let from = self.0.volumes.taken_from(&volume.name);
@@ -1594,7 +1608,7 @@ impl ApiService {
             let Ok(mut client) = self
                 .0
                 .channels
-                .get(&endpoint, self.0.node_token.as_deref())
+                .get(&endpoint, &node_id, self.0.node_key.as_ref())
                 .await
             else {
                 continue;
@@ -1631,7 +1645,7 @@ impl ApiService {
         let client = self
             .0
             .channels
-            .get(&endpoint, self.0.node_token.as_deref())
+            .get(&endpoint, &volume.node_id, self.0.node_key.as_ref())
             .await
             .map_err(|err| {
                 Status::unavailable(format!("cannot reach node {}: {err}", volume.node_id))
@@ -1847,7 +1861,7 @@ impl ApiService {
         let mut client = self
             .0
             .channels
-            .get(&endpoint, self.0.node_token.as_deref())
+            .get(&endpoint, &target, self.0.node_key.as_ref())
             .await
             .map_err(|err| Status::unavailable(format!("cannot reach node {target}: {err}")))?;
         self.bring_volumes(&target, &mounts).await?;
@@ -2025,7 +2039,7 @@ impl ApiService {
             let mut client = match self
                 .0
                 .channels
-                .get(&endpoint, self.0.node_token.as_deref())
+                .get(&endpoint, &node_id, self.0.node_key.as_ref())
                 .await
             {
                 Ok(client) => client,
@@ -2146,7 +2160,7 @@ impl Burrow for ApiService {
         let mut client = self
             .0
             .channels
-            .get(&endpoint, self.0.node_token.as_deref())
+            .get(&endpoint, &req.node_id, self.0.node_key.as_ref())
             .await
             .map_err(|err| Status::unavailable(format!("cannot reach node: {err}")))?;
         let mut resp = client.set_drain(req.clone()).await?.into_inner();
@@ -3061,12 +3075,15 @@ impl Burrow for ApiService {
         let holder = held
             .as_ref()
             .filter(|snapshot| !snapshot.node_id.is_empty())
-            .and_then(|snapshot| self.0.nodes.endpoint(&snapshot.node_id));
+            .and_then(|snapshot| {
+                let endpoint = self.0.nodes.endpoint(&snapshot.node_id)?;
+                Some((endpoint, snapshot.node_id.as_str()))
+            });
         let client = match holder {
-            Some(endpoint) => self
+            Some((endpoint, node_id)) => self
                 .0
                 .channels
-                .get(&endpoint, self.0.node_token.as_deref())
+                .get(&endpoint, node_id, self.0.node_key.as_ref())
                 .await
                 .ok(),
             None => match held.is_some_and(|snapshot| snapshot.is_durable) {
@@ -3155,7 +3172,7 @@ impl Burrow for ApiService {
         let made = match self
             .0
             .channels
-            .get(&endpoint, self.0.node_token.as_deref())
+            .get(&endpoint, &node_id, self.0.node_key.as_ref())
             .await
         {
             Ok(mut client) => client.create_volume(req).await,
@@ -3278,7 +3295,7 @@ impl Burrow for ApiService {
                 Some(endpoint) => match self
                     .0
                     .channels
-                    .get(&endpoint, self.0.node_token.as_deref())
+                    .get(&endpoint, &volume.node_id, self.0.node_key.as_ref())
                     .await
                 {
                     Ok(mut client) => client
@@ -3723,8 +3740,8 @@ impl Burrow for ApiService {
         // anyway, so all of them are asked at once.
         let pages = futures::future::join_all(reachable_nodes(&self.0).into_iter().map({
             let query = &query;
-            move |(_, endpoint)| async move {
-                let mut client = connect_node_unary(endpoint, self.0.node_token.as_deref())
+            move |(node_id, endpoint)| async move {
+                let mut client = connect_node_unary(endpoint, &node_id, self.0.node_key.as_ref())
                     .await
                     .ok()?;
                 client.query_audit(query.clone()).await.ok()
@@ -4553,7 +4570,7 @@ pub(crate) mod tests {
             snapshots: crate::snapshots::SnapshotRegistry::default(),
             volumes: crate::volumes::VolumeRegistry::default(),
             channels: NodeChannels::default(),
-            node_token: None,
+            node_key: None,
             node_join: Default::default(),
             sandbox_lease_secs: 0,
             ips: Default::default(),
@@ -6018,7 +6035,9 @@ mod relay_tests {
                 .add_service(Node)
                 .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
         );
-        let mut node = connect_node(format!("http://{addr}"), None).await.unwrap();
+        let mut node = connect_node(format!("http://{addr}"), "node", None)
+            .await
+            .unwrap();
         let chunk = burrow_proto::MAX_FILE_CHUNK;
         let call = |op| api::FsRequest {
             sandbox_id: "sbx_a".into(),
