@@ -14235,6 +14235,30 @@ pub(crate) mod tests {
         assert_eq!(manager.committed_cpu_millis().await, 0);
     }
 
+    /// A sandbox with no VM — stopped or failed — also leaves the ledger when
+    /// the flag is on. The FC sleep path can end here rather than Suspended.
+    #[tokio::test]
+    async fn suspend_release_covers_stopped_and_failed_sandboxes() {
+        let mut manager = manager().await;
+        manager.config.cpu_suspend_release = true;
+        let stopped = running("sbx_stopped");
+        stopped.set_state(common::SandboxState::Stopped);
+        let failed = running("sbx_failed");
+        failed.set_state(common::SandboxState::Failed);
+        let creating = running("sbx_creating");
+        creating.set_state(common::SandboxState::Creating);
+        {
+            let mut sandboxes = manager.sandboxes.lock().await;
+            sandboxes.insert("sbx_stopped".into(), stopped);
+            sandboxes.insert("sbx_failed".into(), failed);
+            sandboxes.insert("sbx_creating".into(), creating);
+        }
+        // A creating sandbox is about to take a CPU, so it stays committed.
+        assert_eq!(manager.committed_cpu_millis().await, 1000);
+        // Stopped and failed have no VM and are reported asleep.
+        assert_eq!(manager.cpu_ledger().await.1, 2000);
+    }
+
     #[tokio::test]
     async fn a_windows_workdir_boots_the_nodes_firmware() {
         let template = std::env::temp_dir().join(format!("burrow-winwork-{}", std::process::id()));
