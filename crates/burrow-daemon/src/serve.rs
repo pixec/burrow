@@ -297,10 +297,10 @@ pub struct ServeArgs {
     pub disk_overcommit: f64,
     /// How far the CPU committed to sandboxes may exceed this node's cores.
     /// Each sandbox is charged its reservation, else its cap, else every
-    /// vCPU, running or suspended: at 1.0, the default, every charged CPU has
-    /// a core behind it. At 4.0 a 4-core node admits 16 one-vCPU sandboxes,
-    /// which share the cores by their cgroup weight when all are busy. One
-    /// sandbox still gets no more vCPUs than the node has cores.
+    /// vCPU. At 1.0, the default, every charged CPU has a core behind it. At
+    /// 4.0 a 4-core node admits 16 one-vCPU sandboxes, which share the cores
+    /// by their cgroup weight when all are busy. One sandbox still gets no
+    /// more vCPUs than the node has cores.
     #[arg(
         long,
         default_value_t = 1.0,
@@ -308,6 +308,13 @@ pub struct ServeArgs {
         env = "BURROWD_CPU_OVERCOMMIT"
     )]
     pub cpu_overcommit: f64,
+    /// Release a suspended or stopped sandbox's CPU charge while it has no
+    /// VM, and re-admit it before it resumes or boots. Off by default: a
+    /// suspended sandbox keeps its charge, so a resume never finds the node
+    /// oversubscribed. On, a resume or boot can fail with RESOURCE_EXHAUSTED
+    /// while the sandbox stays suspended or stopped and its state is kept.
+    #[arg(long, default_value_t = false, env = "BURROWD_CPU_SUSPEND_RELEASE")]
+    pub cpu_suspend_release: bool,
     /// Sandboxes that may boot cold at once; more wait their turn. Booting
     /// keeps a guest's vCPUs busy until its agent accepts, so under
     /// `--cpu-overcommit` a burst of boots can take every host CPU. Creates,
@@ -1023,6 +1030,7 @@ async fn current_status(sandboxes: &SandboxManager, data_dir: &std::path::Path) 
         0 => sys.as_ref().map_or(0, sysinfo::System::free_memory),
         n => n,
     };
+    let (committed_cpu_millis, sleeping_cpu_millis) = sandboxes.cpu_ledger().await;
     NodeStatus {
         running_sandboxes: sandboxes.count().await as u32,
         free_mem_mib: avail / (1024 * 1024),
@@ -1032,9 +1040,10 @@ async fn current_status(sandboxes: &SandboxManager, data_dir: &std::path::Path) 
         build_hypervisors,
         build_kernels,
         is_draining: sandboxes.is_draining(),
-        // Suspended sandboxes count: they hold their address, disks and
-        // snapshot, and resuming must not find the node oversubscribed.
-        committed_cpu_millis: sandboxes.committed_cpu_millis().await,
+        // Suspended sandboxes count unless --cpu-suspend-release released
+        // them; either way a resume re-admits before the VM starts.
+        committed_cpu_millis,
+        sleeping_cpu_millis,
         volumes: sandboxes.volumes().list().await,
         gc_succeeded_at_unix_ms: sandboxes.metrics().collector.succeeded_at() * 1000,
         gc_error: sandboxes.metrics().collector.error().unwrap_or_default(),
@@ -2167,6 +2176,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
                 reserve_mib: args.disk_reserve_mib,
             },
             cpu_overcommit: args.cpu_overcommit,
+            cpu_suspend_release: args.cpu_suspend_release,
             cold_boots: args
                 .cold_boots
                 .unwrap_or_else(crate::coldboot::default_limit),
