@@ -473,6 +473,38 @@ macro_rules! on_pool {
     };
 }
 
+/// Opens a transaction that may write. SQLite's takes the write lock at
+/// `BEGIN`: a deferred one that reads first cannot take it once another
+/// connection has committed since that read, and fails at once with
+/// "database is locked" instead of waiting out the busy timeout.
+trait BeginWrite {
+    type Database: sqlx::Database;
+
+    fn begin_write(
+        &self,
+    ) -> impl Future<Output = sqlx::Result<sqlx::Transaction<'static, Self::Database>>> + Send;
+}
+
+impl BeginWrite for SqlitePool {
+    type Database = sqlx::Sqlite;
+
+    fn begin_write(
+        &self,
+    ) -> impl Future<Output = sqlx::Result<sqlx::Transaction<'static, sqlx::Sqlite>>> + Send {
+        self.begin_with("BEGIN IMMEDIATE")
+    }
+}
+
+impl BeginWrite for PgPool {
+    type Database = sqlx::Postgres;
+
+    fn begin_write(
+        &self,
+    ) -> impl Future<Output = sqlx::Result<sqlx::Transaction<'static, sqlx::Postgres>>> + Send {
+        self.begin()
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     db: Db,
@@ -1194,7 +1226,7 @@ impl Store {
     /// row there was.
     pub async fn remove_placement(&self, id: &str) -> Result<Option<PlacementRow>> {
         let row: Option<PlacementRaw> = on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             let row = sqlx::query_as(AssertSqlSafe(format!(
                 "DELETE FROM placements WHERE id=$1 RETURNING {PLACEMENT_COLUMNS}"
             )))
@@ -1221,7 +1253,7 @@ impl Store {
         generation: i64,
     ) -> Result<bool> {
         let done = on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             let done = sqlx::query(
                 "DELETE FROM placements WHERE id=$1 AND node_id=$2 AND generation=$3",
             )
@@ -1507,7 +1539,7 @@ impl Store {
     ) -> Result<VolumeRemoval> {
         let lock = self.row_lock();
         let removal = on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             let held: Option<(String,)> =
                 sqlx::query_as(AssertSqlSafe(format!("SELECT name FROM volumes WHERE name=$1{lock}")))
                     .bind(name)
@@ -1731,7 +1763,7 @@ impl Store {
         let (unnamed_snapshots, unnamed_volumes) =
             (unnamed("snapshots", "id"), unnamed("volumes", "name"));
         let outcome = on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             let applied = sqlx::query(
                 "UPDATE nodes SET info=$2, status=$3, last_heartbeat_ms=$4, is_reported=1,
                     cpu_capacity_millis=$5, committed_cpu_millis=$6, free_mem_mib=$7,
@@ -2289,7 +2321,7 @@ impl Store {
     ) -> Result<Option<Vec<Lost>>> {
         let lock = self.row_lock();
         let lost = on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             let done = sqlx::query(
                 "DELETE FROM nodes WHERE id=$1 AND last_heartbeat_ms < $2
                    AND (SELECT epoch FROM leader_epoch WHERE id=1) = $3",
@@ -2345,7 +2377,7 @@ impl Store {
     /// the new one. False, changing nothing, while a sandbox is placed.
     pub async fn change_address_pool(&self, v4: &str, v6: &str, blocks: u32) -> Result<bool> {
         on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             let (placed,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM placements")
                 .fetch_one(&mut *tx)
                 .await?;
@@ -2770,7 +2802,7 @@ impl Store {
     /// longer what the step was computed from.
     pub async fn commit_usage(&self, commit: &UsageCommit) -> Result<bool> {
         on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             // One commit at a time, so ids are handed out in the order rows
             // become visible and a reader paging by id never passes one that
             // commits later. SQLite has a single writer already.
@@ -3509,7 +3541,7 @@ mod tests {
             .unwrap();
         let settled = async {
             on_pool!(store, pool => {
-                let mut tx = pool.begin().await?;
+                let mut tx = pool.begin_write().await?;
                 let settled = settle_lost!(tx, &read, None::<&[u8]>);
                 tx.commit().await?;
                 Ok::<_, sqlx::Error>(settled)

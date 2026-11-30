@@ -6,7 +6,7 @@
 
 use sqlx::AssertSqlSafe;
 
-use super::{Db, Result, Store};
+use super::{BeginWrite, Db, Result, Store};
 
 pub const BUILDING: &str = "building";
 pub const READY: &str = "ready";
@@ -115,7 +115,7 @@ impl Store {
     /// one back.
     pub async fn begin_build(&self, row: &BuildRow) -> Result<()> {
         on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             sqlx::query(
                 "INSERT INTO templates (name, created_at, deleted_at) VALUES ($1, $2, 0)
                  ON CONFLICT (name) DO UPDATE SET deleted_at=0",
@@ -177,7 +177,7 @@ impl Store {
         now_ms: i64,
     ) -> Result<Finished> {
         on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             let template: Option<(String,)> = sqlx::query_as(
                 "SELECT template FROM template_builds WHERE id=$1 AND status=$2",
             )
@@ -289,7 +289,7 @@ impl Store {
     /// kept, brought back if retention had dropped it.
     pub async fn put_ready_build(&self, row: &BuildRow) -> Result<()> {
         on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             sqlx::query(
                 "INSERT INTO templates (name, created_at, deleted_at) VALUES ($1, $2, 0)
                  ON CONFLICT (name) DO NOTHING",
@@ -403,7 +403,7 @@ impl Store {
         now_ms: i64,
     ) -> Result<()> {
         on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             sqlx::query(
                 "INSERT INTO templates (name, created_at, deleted_at) VALUES ($1, $2, 0)
                  ON CONFLICT (name) DO UPDATE SET deleted_at=0",
@@ -434,7 +434,7 @@ impl Store {
     /// Removes every assignment of `template:tag`. Returns how many.
     pub async fn delete_tag(&self, template: &str, tag: &str, now_ms: i64) -> Result<usize> {
         on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             let done = sqlx::query("DELETE FROM template_tags WHERE template=$1 AND tag=$2")
                 .bind(template)
                 .bind(tag)
@@ -455,7 +455,7 @@ impl Store {
     /// retention to drop. False when there is no such template.
     pub async fn delete_template(&self, name: &str, now_ms: i64) -> Result<bool> {
         on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             let done = sqlx::query(
                 "UPDATE templates SET deleted_at=$2 WHERE name=$1 AND deleted_at=0",
             )
@@ -480,7 +480,7 @@ impl Store {
     /// Drops assignments beyond the newest `keep` of each tag.
     pub async fn prune_tags(&self, keep: usize, now_ms: i64) -> Result<usize> {
         on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             let done = sqlx::query(
                 "DELETE FROM template_tags WHERE seq IN (
                     SELECT seq FROM (
@@ -531,7 +531,7 @@ impl Store {
         now_ms: i64,
     ) -> Result<()> {
         on_pool!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_write().await?;
             sqlx::query("DELETE FROM node_builds WHERE node_id=$1")
                 .bind(node_id)
                 .execute(&mut *tx)
