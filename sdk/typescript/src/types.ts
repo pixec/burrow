@@ -1379,6 +1379,13 @@ export interface StartOptions extends CallOptions {
    * one, which a template rebuilt with another kernel has changed.
    */
   keepKernel?: boolean;
+  /**
+   * Boot this kernel of the sandbox's node instead, by the name
+   * {@link NodeInfo.kernels} lists, keeping its disks. Only a stopped
+   * sandbox changes kernel: a suspended one is refused with
+   * FAILED_PRECONDITION. Exclusive with `keepKernel`.
+   */
+  kernel?: string;
 }
 
 /** Options for {@link Burrow.drainNode}. */

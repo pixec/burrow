@@ -1380,15 +1380,20 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         hooks run again on the way up."""
         return self._apply("StopSandbox", api_pb2.SandboxRef(sandbox_id=self.id))
 
-    def start(self, *, keep_kernel: bool = False) -> SandboxInfo:
+    def start(self, *, keep_kernel: bool = False, kernel: Optional[str] = None) -> SandboxInfo:
         """Cold-boots a stopped sandbox on its existing disks. It takes as long
         as a create, since there is no memory image to restore, and the
         sandbox keeps its id, name, address and published ports. It boots its
         template's current kernel unless `keep_kernel`, which boots the one it
-        last ran."""
+        last ran, or `kernel`, which boots that kernel of its node's
+        (`NodeInfo.kernels`) and makes it the one the sandbox last ran. Only a
+        stopped sandbox changes kernel: a suspended one is refused with
+        FAILED_PRECONDITION. `keep_kernel` and `kernel` are exclusive."""
         info = self._apply(
             "StartSandbox",
-            api_pb2.StartSandboxRequest(sandbox_id=self.id, is_kernel_kept=keep_kernel),
+            api_pb2.StartSandboxRequest(
+                sandbox_id=self.id, is_kernel_kept=keep_kernel, kernel=kernel or ""
+            ),
         )
         if self._on_resume:
             self._on_resume(self)

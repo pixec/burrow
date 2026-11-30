@@ -28,6 +28,63 @@ pub use recreate::Replacement;
 /// Conventional filenames inside a template directory.
 const TEMPLATE_KERNEL: &str = crate::boot::KERNEL;
 
+/// The kernel a cold boot of a stopped sandbox runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootKernel {
+    /// Its build's.
+    Template,
+    /// The one it last ran.
+    Kept,
+    /// This node's kernel of that name.
+    Named(String),
+}
+
+impl BootKernel {
+    pub fn of(is_kernel_kept: bool, kernel: String) -> Result<Self, Status> {
+        match (is_kernel_kept, kernel.is_empty()) {
+            (false, true) => Ok(Self::Template),
+            (true, true) => Ok(Self::Kept),
+            (false, false) => Ok(Self::Named(kernel)),
+            (true, false) => Err(Status::invalid_argument(
+                "a boot keeps the kernel the sandbox last ran or names another, not both",
+            )),
+        }
+    }
+}
+
+/// Makes `source`, of `digest`, the kernel in `workdir`, unless it already
+/// is. Hard-linked when `is_linked` and the two share a filesystem, else
+/// copied.
+async fn replace_kernel(
+    workdir: &Path,
+    source: &Path,
+    digest: &str,
+    is_linked: bool,
+) -> std::io::Result<()> {
+    let current = workdir.join(TEMPLATE_KERNEL);
+    if crate::kernels::digest_unfollowed(&current)
+        .await?
+        .as_deref()
+        == Some(digest)
+    {
+        return Ok(());
+    }
+    let next = workdir.join("vmlinux.next");
+    let _ = tokio::fs::remove_file(&next).await;
+    if !is_linked || tokio::fs::hard_link(source, &next).await.is_err() {
+        let mut to = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&next)
+            .await?;
+        let mut from = tokio::fs::File::open(source).await?;
+        tokio::io::copy(&mut from, &mut to).await?;
+    }
+    tokio::fs::rename(&next, &current).await
+}
+
 /// A volume's image, hard-linked into the sandbox's working directory.
 ///
 /// Linked rather than referenced in place because firecracker takes drive
@@ -8641,7 +8698,7 @@ impl SandboxManager {
             self.close_session(sandbox, ENDED_FAILED).await;
             self.volumes.release_all(id);
             self.restage_cold(sandbox).await?;
-            self.start_now(id, true).await
+            self.start_now(id, BootKernel::Kept).await
         }
         .await;
         if let Err(cold) = booted {
@@ -11821,14 +11878,14 @@ impl SandboxManager {
         Ok(())
     }
 
-    /// Boots a stopped sandbox on its existing disks, and on its template's
-    /// current kernel unless `is_kernel_kept`, which boots the one it last ran.
-    pub async fn start(&self, id: &str, is_kernel_kept: bool) -> Result<common::Sandbox, Status> {
+    /// Boots a stopped sandbox on its existing disks, and on the kernel
+    /// `kernel` names.
+    pub async fn start(&self, id: &str, kernel: BootKernel) -> Result<common::Sandbox, Status> {
         self.require_settled(id)?;
-        self.start_now(id, is_kernel_kept).await
+        self.start_now(id, kernel).await
     }
 
-    async fn start_now(&self, id: &str, is_kernel_kept: bool) -> Result<common::Sandbox, Status> {
+    async fn start_now(&self, id: &str, kernel: BootKernel) -> Result<common::Sandbox, Status> {
         let sandbox = self.get(id).await?;
         if sandbox.durable.is_fenced() {
             return Err(Status::unavailable(format!(
@@ -11837,6 +11894,10 @@ impl SandboxManager {
             )));
         }
         let record = sandbox.record();
+        let named = match &kernel {
+            BootKernel::Named(name) => Some(self.kernel_to_take(&sandbox, &record, name)?),
+            _ => None,
+        };
         // Refused for the reason a resume is: a node past its reserve.
         if !sandbox.is_running() {
             self.admit_disk(&record.node_id, "start a sandbox", 0)
@@ -11853,8 +11914,10 @@ impl SandboxManager {
         };
         let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
         let _slot = self.reserve_mac_slot(id, guest_os).await?;
-        if !is_kernel_kept {
-            self.take_template_kernel(&sandbox).await?;
+        match (&kernel, &named) {
+            (BootKernel::Template, _) => self.take_template_kernel(&sandbox).await?,
+            (_, Some(named)) => self.take_node_kernel(&sandbox, named).await?,
+            _ => {}
         }
         let policy = record.policy.unwrap_or_default();
         self.claim_volumes(id, &policy.volumes, guest_os).await?;
@@ -12010,33 +12073,59 @@ impl SandboxManager {
                 sandbox.hypervisor
             )));
         }
-        let io =
-            |err: std::io::Error| Status::internal(format!("taking the template's kernel: {err}"));
-        if crate::kernels::digest_unfollowed(&current)
+        replace_kernel(&sandbox.workdir, &source, &inspected.digest, true)
             .await
-            .map_err(io)?
-            .as_ref()
-            != Some(&inspected.digest)
-        {
-            let next = sandbox.workdir.join("vmlinux.next");
-            let _ = tokio::fs::remove_file(&next).await;
-            if tokio::fs::hard_link(&source, &next).await.is_err() {
-                let mut to = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o644)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&next)
-                    .await
-                    .map_err(io)?;
-                let mut from = tokio::fs::File::open(&source).await.map_err(io)?;
-                tokio::io::copy(&mut from, &mut to).await.map_err(io)?;
-            }
-            tokio::fs::rename(&next, &current).await.map_err(io)?;
-        }
+            .map_err(|err| Status::internal(format!("taking the template's kernel: {err}")))?;
         let name = self.image_environment(sandbox.build()).await.kernel;
         sandbox.base_record.lock().unwrap().kernel =
             crate::kernels::in_dir(&sandbox.workdir, &name).await?;
+        Ok(())
+    }
+
+    /// This node's kernel `name` for `sandbox` to boot, refused unless the
+    /// sandbox is shut down and the kernel boots under its hypervisor, with a
+    /// display's drivers if it has a display.
+    fn kernel_to_take(
+        &self,
+        sandbox: &RunningSandbox,
+        record: &common::Sandbox,
+        name: &str,
+    ) -> Result<crate::kernels::Kernel, Status> {
+        let id = sandbox.id();
+        if record.state == common::SandboxState::Suspended as i32 {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {id} is suspended, and its memory restores only onto the kernel that \
+                 wrote it; shut it down first, then boot it on kernel {name}"
+            )));
+        }
+        if record.state != common::SandboxState::Stopped as i32 {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {id} is not shut down, and a running guest cannot change kernel; shut \
+                 it down first, then boot it on kernel {name}"
+            )));
+        }
+        if crate::boot::file(sandbox.guest_os()) != crate::boot::KERNEL {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {id} boots from firmware, not from a kernel"
+            )));
+        }
+        self.kernels()
+            .choose(sandbox.hypervisor, name, record.display.is_some())
+            .cloned()
+    }
+
+    /// Points a stopped sandbox at one of this node's kernels, which becomes
+    /// the kernel it last ran.
+    async fn take_node_kernel(
+        &self,
+        sandbox: &RunningSandbox,
+        kernel: &crate::kernels::Kernel,
+    ) -> Result<(), Status> {
+        replace_kernel(&sandbox.workdir, &kernel.path, &kernel.digest, false)
+            .await
+            .map_err(|err| Status::internal(format!("taking kernel {}: {err}", kernel.name)))?;
+        sandbox.base_record.lock().unwrap().kernel =
+            crate::kernels::in_dir(&sandbox.workdir, &kernel.name).await?;
         Ok(())
     }
 
@@ -13045,7 +13134,7 @@ impl SandboxManager {
                 if !was_running {
                     return Err(err);
                 }
-                return Err(match self.start(id, true).await {
+                return Err(match self.start(id, BootKernel::Kept).await {
                     Ok(_) => err,
                     Err(boot) => Status::new(
                         err.code(),
@@ -13417,7 +13506,7 @@ impl SandboxManager {
         sandbox
             .generation
             .store(generation, std::sync::atomic::Ordering::Relaxed);
-        if let Err(err) = self.start(&id, true).await {
+        if let Err(err) = self.start(&id, BootKernel::Kept).await {
             self.sandboxes.lock().await.remove(&id);
             if let Err(err) = self.tear_down(sandbox).await {
                 tracing::warn!(sandbox = id, %err, "could not release a failed adopt");
@@ -14448,6 +14537,25 @@ impl burrow_proxy::dns::Redirect for InspectionRedirect {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A boot keeps the kernel it last ran or names one, never both.
+    #[test]
+    fn a_boot_names_one_kernel_at_most() {
+        assert_eq!(
+            BootKernel::of(false, String::new()).unwrap(),
+            BootKernel::Template
+        );
+        assert_eq!(
+            BootKernel::of(true, String::new()).unwrap(),
+            BootKernel::Kept
+        );
+        assert_eq!(
+            BootKernel::of(false, "burrow-linux".into()).unwrap(),
+            BootKernel::Named("burrow-linux".into())
+        );
+        let both = BootKernel::of(true, "burrow-linux".into()).unwrap_err();
+        assert_eq!(both.code(), tonic::Code::InvalidArgument);
+    }
 
     /// Overcommit raises what a node admits to its cores times the ratio, and
     /// a refusal says what it ran into.

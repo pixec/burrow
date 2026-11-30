@@ -57,7 +57,7 @@ def test_a_template_and_a_sandbox_report_the_kernel_they_boot():
     assert _to_sandbox_info(common_pb2.Sandbox(id="s", kernel=KERNEL)).kernel == PARSED
 
 
-def test_a_boot_takes_the_templates_current_kernel_unless_told_to_keep_its_own(transport, sandbox):
+def test_a_boot_takes_the_templates_current_kernel_unless_told_otherwise(transport, sandbox):
     calls = []
 
     def unary(method, request, timeout=None):
@@ -67,9 +67,11 @@ def test_a_boot_takes_the_templates_current_kernel_unless_told_to_keep_its_own(t
     transport.unary = unary
     sandbox.start()
     sandbox.start(keep_kernel=True)
-    assert [(m, r.sandbox_id, r.is_kernel_kept) for m, r in calls] == [
-        ("StartSandbox", "sbx_test", False),
-        ("StartSandbox", "sbx_test", True),
+    sandbox.start(kernel="burrow-linux")
+    assert [(m, r.sandbox_id, r.is_kernel_kept, r.kernel) for m, r in calls] == [
+        ("StartSandbox", "sbx_test", False, ""),
+        ("StartSandbox", "sbx_test", True, ""),
+        ("StartSandbox", "sbx_test", False, "burrow-linux"),
     ]
 
 

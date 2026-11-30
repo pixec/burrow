@@ -510,8 +510,12 @@ enum Command {
     Boot {
         id: String,
         /// Boot the kernel it last ran instead of its template's current one.
-        #[arg(long = "keep-kernel")]
+        #[arg(long = "keep-kernel", conflicts_with = "kernel")]
         is_kernel_kept: bool,
+        /// Boot this kernel of its node's instead (`burrow nodes kernels`),
+        /// keeping its disks. It becomes the kernel the sandbox last ran.
+        #[arg(long)]
+        kernel: Option<String>,
     },
     /// Replace a sandbox's root disk, discarding everything written to it
     /// but the paths kept, while keeping its id, address, name and volumes.
@@ -2872,8 +2876,16 @@ async fn main() -> anyhow::Result<()> {
         Command::Stop { ids } => transition_each(&mut client, ids, Transition::Pause).await,
         Command::Start { id } => transition_timed(&mut client, id, Transition::Resume).await?,
         Command::Shutdown { ids } => transition_each(&mut client, ids, Transition::Stop).await,
-        Command::Boot { id, is_kernel_kept } => {
-            transition_timed(&mut client, id, Transition::Start { is_kernel_kept }).await?
+        Command::Boot {
+            id,
+            is_kernel_kept,
+            kernel,
+        } => {
+            let start = Transition::Start {
+                is_kernel_kept,
+                kernel: kernel.unwrap_or_default(),
+            };
+            transition_timed(&mut client, id, start).await?
         }
         Command::Recreate {
             id,
@@ -4237,16 +4249,23 @@ fn kit_spec(
 }
 
 /// The lifecycle moves `stop`, `start`, `shutdown` and `boot` make.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Transition {
     Pause,
     Resume,
     Stop,
-    Start { is_kernel_kept: bool },
+    Start {
+        is_kernel_kept: bool,
+        kernel: String,
+    },
 }
 
 impl Transition {
-    async fn call(self, client: &mut Client, id: String) -> Result<common::Sandbox, tonic::Status> {
+    async fn call(
+        &self,
+        client: &mut Client,
+        id: String,
+    ) -> Result<common::Sandbox, tonic::Status> {
         let resp = match self {
             Transition::Pause => {
                 client
@@ -4263,11 +4282,15 @@ impl Transition {
                     .stop_sandbox(api::SandboxRef { sandbox_id: id })
                     .await
             }
-            Transition::Start { is_kernel_kept } => {
+            Transition::Start {
+                is_kernel_kept,
+                kernel,
+            } => {
                 client
                     .start_sandbox(api::StartSandboxRequest {
                         sandbox_id: id,
-                        is_kernel_kept,
+                        is_kernel_kept: *is_kernel_kept,
+                        kernel: kernel.clone(),
                     })
                     .await
             }

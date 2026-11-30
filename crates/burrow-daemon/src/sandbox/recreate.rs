@@ -401,7 +401,7 @@ impl SandboxManager {
 
         let booted = async {
             self.sync_firewall().await?;
-            self.start_now(id, true).await?;
+            self.start_now(id, super::BootKernel::Kept).await?;
             if !keep.is_empty() {
                 let old_disk = within(&retired(&old_tree), &old_tree, &old.workdir)
                     .join(crate::rootdisk::ROOT_DISK);
@@ -479,7 +479,7 @@ impl SandboxManager {
             tracing::error!(sandbox = id, %err, "could not remove the recreate's journal");
         }
         let restarted = match was_running {
-            true => match self.start_now(id, true).await {
+            true => match self.start_now(id, super::BootKernel::Kept).await {
                 Ok(_) => crate::kit::restart(self, id).await.err(),
                 Err(err) => Some(err),
             },
@@ -857,7 +857,10 @@ mod tests {
         let refused = [
             manager.delete(&id).await.err(),
             manager.stop(&id).await.err(),
-            manager.start(&id, false).await.err(),
+            manager
+                .start(&id, super::super::BootKernel::Template)
+                .await
+                .err(),
             manager.pause(&id).await.err(),
             manager.resume(&id).await.err(),
             manager.release(&id).await.err(),

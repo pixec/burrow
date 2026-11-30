@@ -1888,12 +1888,18 @@ export class Sandbox {
    * Cold-boots a stopped sandbox on its existing disks. It takes as long as a
    * create, since there is no memory image to restore, and the sandbox keeps
    * its id, name, address and published ports. It boots its template's
-   * current kernel unless `keepKernel`, which boots the one it last ran.
+   * current kernel unless `keepKernel`, which boots the one it last ran, or
+   * `kernel`, which boots that kernel of its node's and makes it the one the
+   * sandbox last ran.
    */
   async start(options: StartOptions = {}): Promise<SandboxInfo> {
     const info = await this.mutate(
       "StartSandbox",
-      { sandboxId: this.id, isKernelKept: options.keepKernel ?? false },
+      {
+        sandboxId: this.id,
+        isKernelKept: options.keepKernel ?? false,
+        kernel: options.kernel ?? "",
+      },
       options,
     );
     await this.onResume?.(this);

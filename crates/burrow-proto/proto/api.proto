@@ -817,6 +817,12 @@ message StartSandboxRequest {
   // Boot the kernel the sandbox last ran rather than its template's current
   // one, which a template rebuilt with another `kernel` has changed.
   bool is_kernel_kept = 2;
+  // Boot this kernel instead, by the name its node lists it under
+  // (NodeInfo.kernels), keeping the sandbox's disks. Only a stopped
+  // sandbox: memory restores only onto the kernel that wrote it. It becomes
+  // the kernel the sandbox last ran, which `is_kernel_kept` boots again.
+  // Exclusive with `is_kernel_kept`.
+  string kernel = 3;
 }
 
 message UpdateNetworkPolicyRequest {

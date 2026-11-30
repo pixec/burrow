@@ -15,7 +15,7 @@ use burrow_proto::node::v1 as nodepb;
 use burrow_proto::node::v1::node_service_server::NodeService;
 use burrow_proxy::policy as proxypolicy;
 
-use crate::sandbox::{RunningSandbox, SandboxManager};
+use crate::sandbox::{BootKernel, RunningSandbox, SandboxManager};
 
 pub struct NodeApi {
     pub sandboxes: SandboxManager,
@@ -411,12 +411,10 @@ impl NodeApi {
     }
 
     /// Boots a stopped sandbox, and runs a Kit's startup again on it.
-    async fn start(&self, id: &str, is_kernel_kept: bool) -> Result<common::Sandbox, Status> {
+    async fn start(&self, id: &str, kernel: BootKernel) -> Result<common::Sandbox, Status> {
         let starting = id.to_string();
         self.sandboxes
-            .detached(
-                move |sandboxes| async move { sandboxes.start(&starting, is_kernel_kept).await },
-            )
+            .detached(move |sandboxes| async move { sandboxes.start(&starting, kernel).await })
             .await?;
         crate::kit::restart(&self.sandboxes, id).await?;
         let record = self.sandboxes.get(id).await?.record();
@@ -941,9 +939,8 @@ impl NodeService for NodeApi {
     ) -> Result<Response<common::Sandbox>, Status> {
         self.sandboxes.admit()?;
         let req = req.into_inner();
-        Ok(Response::new(
-            self.start(&req.sandbox_id, req.is_kernel_kept).await?,
-        ))
+        let kernel = BootKernel::of(req.is_kernel_kept, req.kernel)?;
+        Ok(Response::new(self.start(&req.sandbox_id, kernel).await?))
     }
 
     /// Replaces a sandbox's root disk under the same id.
@@ -1250,7 +1247,7 @@ impl NodeService for NodeApi {
             })
             .await?;
         if req.boot && sandbox.state == common::SandboxState::Stopped as i32 {
-            sandbox = self.start(&id, false).await?;
+            sandbox = self.start(&id, BootKernel::Template).await?;
         }
         Ok(Response::new(api::UpdateResourcesResponse {
             sandbox: Some(redact_secrets(sandbox)),

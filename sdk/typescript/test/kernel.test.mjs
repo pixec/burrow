@@ -38,7 +38,7 @@ test("a template and a sandbox report the kernel they boot", () => {
   assert.deepEqual(toSandboxInfo({ id: "s", kernel }).kernel, parsed);
 });
 
-test("a boot takes the template's current kernel unless told to keep its own", async () => {
+test("a boot takes the template's current kernel unless told otherwise", async () => {
   const calls = [];
   const transport = {
     async unary(method, request) {
@@ -49,11 +49,13 @@ test("a boot takes the template's current kernel unless told to keep its own", a
   const sandbox = fakeSandbox(transport, { state: "SANDBOX_STATE_STOPPED" });
   await sandbox.start();
   await sandbox.start({ keepKernel: true });
+  await sandbox.start({ kernel: "burrow-linux" });
   assert.deepEqual(
     calls.map((c) => c.request),
     [
-      { sandboxId: "sbx_test", isKernelKept: false },
-      { sandboxId: "sbx_test", isKernelKept: true },
+      { sandboxId: "sbx_test", isKernelKept: false, kernel: "" },
+      { sandboxId: "sbx_test", isKernelKept: true, kernel: "" },
+      { sandboxId: "sbx_test", isKernelKept: false, kernel: "burrow-linux" },
     ],
   );
 });

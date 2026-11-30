@@ -2652,12 +2652,20 @@ impl Burrow for ApiService {
         let req = req.into_inner();
         let id = self.resolve(&req.sandbox_id).await;
         if let Some(sandbox) = self.unplaced(&id).await {
+            if !req.kernel.is_empty() {
+                return Err(Status::failed_precondition(format!(
+                    "sandbox {id} is on no node, and only a boot without a kernel takes it up; \
+                     boot it, shut it down, then boot it on kernel {}",
+                    req.kernel
+                )));
+            }
             return Ok(Response::new(
                 self.adopt(sandbox, "", HashMap::new()).await?,
             ));
         }
         let wake = Wake::Start {
             is_kernel_kept: req.is_kernel_kept,
+            kernel: req.kernel,
         };
         Ok(Response::new(self.wake(&id, wake).await?))
     }
@@ -4738,14 +4746,17 @@ impl MoveFailure {
 pub type Relocating = std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 
 /// The call that woke a sleeping sandbox.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Wake {
     Resume,
-    Start { is_kernel_kept: bool },
+    Start {
+        is_kernel_kept: bool,
+        kernel: String,
+    },
 }
 
 impl Wake {
-    async fn send(self, client: &mut NodeClient, id: &str) -> Result<common::Sandbox, Status> {
+    async fn send(&self, client: &mut NodeClient, id: &str) -> Result<common::Sandbox, Status> {
         let sandbox_id = id.to_string();
         let answer = match self {
             Wake::Resume => {
@@ -4753,11 +4764,15 @@ impl Wake {
                     .resume_sandbox(nodepb::NodeSandboxRef { sandbox_id })
                     .await
             }
-            Wake::Start { is_kernel_kept } => {
+            Wake::Start {
+                is_kernel_kept,
+                kernel,
+            } => {
                 client
                     .start_sandbox(nodepb::NodeStartRequest {
                         sandbox_id,
-                        is_kernel_kept,
+                        is_kernel_kept: *is_kernel_kept,
+                        kernel: kernel.clone(),
                     })
                     .await
             }
@@ -5606,6 +5621,7 @@ pub(crate) mod tests {
                 &mut unreachable_client("node1"),
                 Wake::Start {
                     is_kernel_kept: false,
+                    kernel: String::new(),
                 },
                 refused,
             )
@@ -5729,7 +5745,7 @@ pub(crate) mod tests {
         let err = api
             .start_sandbox(Request::new(api::StartSandboxRequest {
                 sandbox_id: "sbx_a".into(),
-                is_kernel_kept: false,
+                ..Default::default()
             }))
             .await
             .unwrap_err();
