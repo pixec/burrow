@@ -23,6 +23,8 @@ pub const ALL: &[&str] = &[INGRESS, PUBLIC_IPS, BANDWIDTH, DISK_IO];
 pub fn enforced() -> Vec<&'static str> {
     ALL.iter()
         .copied()
-        .filter(|feature| cfg!(target_os = "linux") || !matches!(*feature, INGRESS | PUBLIC_IPS))
+        .filter(|feature| {
+            cfg!(target_os = "linux") || !matches!(*feature, INGRESS | PUBLIC_IPS | DISK_IO)
+        })
         .collect()
 }
