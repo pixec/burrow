@@ -1,0 +1,5 @@
+[advisories]
+# curve25519-dalek 4.1.3's AVX-512 backend, which RUSTSEC-2026-0620 is about,
+# is compiled only by a nightly rustc, and every binary here is built on
+# stable. boringtun and crypto_box still require the 4.x line.
+ignore = ["RUSTSEC-2026-0620"]
