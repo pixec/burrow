@@ -159,9 +159,7 @@ mod tests {
             bandwidth: Some(node().resolve(None).unwrap()),
             ..Default::default()
         }));
-        let updated = node()
-            .update(&asked(None, Some(3 * MB)), current)
-            .unwrap();
+        let updated = node().update(&asked(None, Some(3 * MB)), current).unwrap();
         assert_eq!(updated.egress.unwrap().bytes_per_sec, Some(10 * MB));
         assert_eq!(updated.ingress.unwrap().burst_bytes, Some(1_500_000));
     }

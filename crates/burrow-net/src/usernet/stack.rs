@@ -7,15 +7,15 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use burrow_common::bandwidth::Bandwidth;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
-    ETHERNET_HEADER_LEN, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint,
-    IpProtocol, Ipv4Packet, TcpPacket, UdpPacket,
+    ETHERNET_HEADER_LEN, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr,
+    IpListenEndpoint, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket,
 };
-use burrow_common::bandwidth::Bandwidth;
 use tokio::net::{TcpListener, UnixDatagram};
 use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinHandle};

@@ -173,10 +173,7 @@ impl Limiter {
     /// how long until it can pass more.
     pub fn ingress_wait(&mut self) -> Option<Duration> {
         let is_held = std::mem::take(&mut self.is_refused) || !self.held.is_empty();
-        self.ingress
-            .as_ref()
-            .filter(|_| is_held)
-            .map(Bucket::wait)
+        self.ingress.as_ref().filter(|_| is_held).map(Bucket::wait)
     }
 
     pub fn has_held(&self) -> bool {
