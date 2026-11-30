@@ -1015,8 +1015,10 @@ message NodeStatus {
   // queued, running or failed beside them. Placement prefers a node holding a
   // ready snapshot of the shape a create asks for.
   repeated WarmShape warm_shapes = 16;
-  // Host CPU promised to sandboxes on this node, running or suspended, in
-  // thousandths of a CPU: each sandbox's `cpus` where set, else its vcpus.
+  // Host CPU promised to sandboxes on this node, in thousandths of a CPU:
+  // each sandbox's `cpus` where set, else its vcpus. With
+  // `--cpu-suspend-release` off (the default), suspended and stopped
+  // sandboxes count too; with it on, only creating and running ones do.
   // Free memory alone hides a node that is memory-rich and cpu-saturated.
   uint64 committed_cpu_millis = 17;
   // The hypervisor each of `builds` runs under, so placement charges a
@@ -1031,6 +1033,11 @@ message NodeStatus {
   // Why the collector's latest pass failed. Set, the collector deletes
   // nothing and the store grows until a pass finishes.
   string gc_error = 21;
+  // Host CPU held by registered sandboxes that are neither creating nor
+  // running (suspended, stopped or failed), in thousandths of a CPU.
+  // Informational: placement uses `committed_cpu_millis`, which excludes
+  // them only when `--cpu-suspend-release` is on.
+  uint64 sleeping_cpu_millis = 22;
 }
 
 enum WarmState {

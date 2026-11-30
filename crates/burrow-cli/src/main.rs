@@ -4912,15 +4912,19 @@ fn nested_column(info: &common::NodeInfo) -> String {
 /// disk has fallen below its reserve while it runs sandboxes says `LOW` there
 /// and `disk-low` in STATE: it refuses creates, resumes and adopts until disk
 /// is freed, and its guests' writes may start failing.
+///
+/// ASLEEP is the CPU charged to suspended, stopped and failed sandboxes. CPUS
+/// includes it unless the node runs with `--cpu-suspend-release`.
 fn node_table(nodes: &[api::Node]) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<38} {:<22} {:>13} {:>9} {:>9} {:>16} {:>5} {:<9} {:<24} {:<24} HOSTNAME",
+        "{:<38} {:<22} {:>13} {:>6} {:>9} {:>9} {:>16} {:>5} {:<9} {:<24} {:<24} HOSTNAME",
         "NODE",
         "ADDRESS",
         "CPUS",
+        "ASLEEP",
         "MEM_MIB",
         "FREE_MIB",
         "DISK",
@@ -4934,10 +4938,11 @@ fn node_table(nodes: &[api::Node]) -> String {
         let status = node.status.clone().unwrap_or_default();
         let _ = writeln!(
             out,
-            "{:<38} {:<22} {:>13} {:>9} {:>9} {:>16} {:>5} {:<9} {:<24} {:<24} {}",
+            "{:<38} {:<22} {:>13} {:>6} {:>9} {:>9} {:>16} {:>5} {:<9} {:<24} {:<24} {}",
             info.id,
             info.address,
             cpus_column(&info, &status),
+            cpus_text(status.sleeping_cpu_millis),
             info.total_mem_mib,
             status.free_mem_mib,
             disk_column(&status),
@@ -6561,6 +6566,7 @@ fn nodes_json(nodes: &[api::Node]) -> String {
                 "total_vcpus": info.total_vcpus,
                 "cpu_overcommit": if info.cpu_overcommit > 0.0 { info.cpu_overcommit } else { 1.0 },
                 "committed_cpus": status.committed_cpu_millis as f64 / 1000.0,
+                "sleeping_cpus": status.sleeping_cpu_millis as f64 / 1000.0,
                 "total_mem_mib": info.total_mem_mib,
                 "free_mem_mib": status.free_mem_mib,
                 "disk_free_bytes": disk.free_bytes,
@@ -7079,7 +7085,19 @@ mod tests {
         assert!(node_table(&[dense]).contains(" 16/4x4 "));
         // A node that does not report disk shows a dash, not a full disk.
         let unreported: Vec<&str> = lines[3].split_whitespace().collect();
-        assert_eq!(unreported[5], "-", "{table}");
+        assert_eq!(unreported[6], "-", "{table}");
+        let mut sleepy = node("node-s", NodeStatus::default());
+        sleepy.status.as_mut().unwrap().sleeping_cpu_millis = 3000;
+        let sleepy_table = node_table(&[sleepy]);
+        assert_eq!(
+            sleepy_table
+                .lines()
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .nth(3),
+            Some("3")
+        );
     }
 
     /// `node ls` says whether a node supports nested virtualization and which
