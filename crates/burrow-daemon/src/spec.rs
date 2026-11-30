@@ -32,6 +32,7 @@ pub(crate) struct Sandbox<'a> {
     pub is_console_verbose: bool,
     pub is_tpm: bool,
     pub display: Option<crate::oci::Display>,
+    pub bandwidth: burrow_common::bandwidth::Bandwidth,
 }
 
 pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> MachineSpec {
@@ -45,6 +46,9 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
     let resources = sandbox.resources;
     let mut spec = base(config, guest);
     spec.devices.display = sandbox.display.map(crate::oci::Display::spec);
+    if let Some(net) = spec.devices.net.as_mut() {
+        net.bandwidth = sandbox.bandwidth;
+    }
     let capabilities = hypervisor.capabilities();
     spec.cpu.vcpus = resources.vcpus.max(1);
     if capabilities.is_vcpu_hotplug_supported {
@@ -172,6 +176,7 @@ fn base(config: &NodeConfig, guest: &Guest) -> MachineSpec {
     spec.devices.net = Some(NetSpec {
         tap: guest.tap.to_string(),
         guest_mac: Some(guest.lease.guest_mac()),
+        bandwidth: Default::default(),
     });
     spec
 }

@@ -78,6 +78,7 @@ service NodeService {
   rpc GetConsole(burrow.api.v1.GetConsoleRequest) returns (burrow.api.v1.ConsoleLog);
   rpc UpdateLifetime(NodeUpdateLifetimeRequest) returns (burrow.common.v1.Sandbox);
   rpc UpdateResources(NodeUpdateResourcesRequest) returns (burrow.api.v1.UpdateResourcesResponse);
+  rpc UpdateBandwidth(burrow.api.v1.UpdateBandwidthRequest) returns (burrow.api.v1.UpdateBandwidthResponse);
   // Forks on this node only: a sandbox's snapshot and disks are node-local, so
   // the child is built where the source already is.
   rpc ForkSandbox(NodeForkRequest) returns (burrow.common.v1.Sandbox);
@@ -464,6 +465,8 @@ message SandboxStateReport {
   uint64 cpu_usage_usec = 3;
   uint64 rx_bytes = 4;
   uint64 tx_bytes = 5;
+  uint64 egress_throttled = 15;
+  uint64 ingress_throttled = 16;
   // Whether the VM's guest agent has answered yet. Carried here for the same
   // reason as the usage figures: a warm create returns before its guest has,
   // so the record the orchestrator registered can say `running` for a sandbox

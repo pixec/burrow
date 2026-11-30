@@ -413,6 +413,30 @@ message Policy {
   // with `burrow logs --console` or GetConsole. Such a sandbox boots cold,
   // since a warm snapshot's kernel has already booted quiet.
   bool is_console_verbose = 9;
+  BandwidthPolicy bandwidth = 10;
+}
+
+// How fast a sandbox's network interface passes traffic, each direction a
+// token bucket on its virtual NIC. A create's unset fields take the node's
+// defaults (`burrowd --sandbox-egress-rate` and the like), and the record
+// carries what was resolved. A value above the node's maximum is refused.
+// Traffic between the host and the guest agent (exec, files, the display)
+// rides vsock and is not limited.
+message BandwidthPolicy {
+  // What the sandbox sends: to the internet, to peers and to the host.
+  BandwidthLimit egress = 1;
+  // What the sandbox receives, replies to its own connections included.
+  BandwidthLimit ingress = 2;
+}
+
+// One direction's token bucket.
+message BandwidthLimit {
+  // Sustained rate in bytes per second; 0 is unlimited.
+  optional uint64 bytes_per_sec = 1;
+  // Bytes that pass at once after a quiet spell, refilled at the rate; at
+  // least a fifth of a second at the rate, and never less than 65536. Unset
+  // with a rate given is half a second at that rate.
+  optional uint64 burst_bytes = 2;
 }
 
 // A volume attached to one sandbox at one path.
@@ -519,6 +543,11 @@ message Sandbox {
   // again as the proxy forwarded it.
   uint64 rx_bytes = 12;
   uint64 tx_bytes = 13;
+  // Times the sandbox's bandwidth limit held back its traffic, sending and
+  // receiving, accumulated the same way. Firecracker counts them; under
+  // Cloud Hypervisor they stay 0.
+  uint64 egress_throttled = 50;
+  uint64 ingress_throttled = 51;
   // The VM is running but its guest agent has not answered yet, or never did.
   //
   // A warm create returns as soon as the VM is restored and the firewall is in

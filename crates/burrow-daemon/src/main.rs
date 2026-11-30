@@ -3,6 +3,7 @@
 #![recursion_limit = "256"]
 
 mod access;
+mod bandwidth;
 mod blobs;
 mod boot;
 mod buildstore;

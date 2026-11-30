@@ -341,6 +341,40 @@ pub struct ServeArgs {
     /// packets are dropped; 0 is unlimited.
     #[arg(long, default_value_t = 12_500, env = "BURROWD_INGRESS_KBYTES_PER_SEC")]
     pub ingress_kbytes_per_sec: u32,
+    /// What each sandbox sends per second when its create names no egress
+    /// rate: bytes, or a number with k, m or g for thousands, millions or
+    /// billions of bytes, or with kbit, mbit or gbit for bits (`100mbit`). 0 is
+    /// unlimited.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_EGRESS_RATE")]
+    pub sandbox_egress_rate: u64,
+    /// The egress burst that goes with that rate, in bytes; 0 is half a
+    /// second at the rate.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_EGRESS_BURST")]
+    pub sandbox_egress_burst: u64,
+    /// The highest egress rate a sandbox may have. A create or update asking for
+    /// more, or for no limit, is refused. 0 is no maximum.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_EGRESS_MAX_RATE")]
+    pub sandbox_egress_max_rate: u64,
+    /// The largest egress burst a sandbox may have; 0 is no maximum.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_EGRESS_MAX_BURST")]
+    pub sandbox_egress_max_burst: u64,
+    /// What each sandbox receives per second when its create names no ingress
+    /// rate: bytes, or a number with k, m or g for thousands, millions or
+    /// billions of bytes, or with kbit, mbit or gbit for bits (`100mbit`). 0 is
+    /// unlimited.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_INGRESS_RATE")]
+    pub sandbox_ingress_rate: u64,
+    /// The ingress burst that goes with that rate, in bytes; 0 is half a
+    /// second at the rate.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_INGRESS_BURST")]
+    pub sandbox_ingress_burst: u64,
+    /// The highest ingress rate a sandbox may have. A create or update asking for
+    /// more, or for no limit, is refused. 0 is no maximum.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_INGRESS_MAX_RATE")]
+    pub sandbox_ingress_max_rate: u64,
+    /// The largest ingress burst a sandbox may have; 0 is no maximum.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_INGRESS_MAX_BURST")]
+    pub sandbox_ingress_max_burst: u64,
     /// OTLP collector to export traces and sandbox metrics to, e.g.
     /// `http://collector:4317`. Unset leaves tracing local to this node's logs.
     #[arg(long, env = "OTEL_EXPORTER_OTLP_ENDPOINT")]
@@ -736,6 +770,34 @@ fn offered_hypervisors(args: &ServeArgs) -> anyhow::Result<Vec<burrow_vmm::Hyper
         );
     }
     Ok(offered)
+}
+
+fn node_bandwidth(args: &ServeArgs) -> crate::bandwidth::NodeBandwidth {
+    use burrow_common::bandwidth::{Limit, NodeLimit};
+    let node = |rate, burst, max_rate, max_burst| NodeLimit {
+        default: Limit {
+            bytes_per_sec: rate,
+            burst_bytes: burst,
+        },
+        max: Limit {
+            bytes_per_sec: max_rate,
+            burst_bytes: max_burst,
+        },
+    };
+    crate::bandwidth::NodeBandwidth {
+        egress: node(
+            args.sandbox_egress_rate,
+            args.sandbox_egress_burst,
+            args.sandbox_egress_max_rate,
+            args.sandbox_egress_max_burst,
+        ),
+        ingress: node(
+            args.sandbox_ingress_rate,
+            args.sandbox_ingress_burst,
+            args.sandbox_ingress_max_rate,
+            args.sandbox_ingress_max_burst,
+        ),
+    }
 }
 
 fn public_config(args: &ServeArgs) -> crate::publicip::PublicConfig {
@@ -2083,6 +2145,10 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let drop_log = crate::droplog::open().await;
     #[cfg(not(target_os = "linux"))]
     let drop_log: Option<()> = None;
+    let bandwidth = node_bandwidth(&args);
+    bandwidth
+        .validate()
+        .map_err(|reason| anyhow::anyhow!("--sandbox-egress-* or --sandbox-ingress-*: {reason}"))?;
     let sandboxes = SandboxManager::new(
         NodeConfig {
             data_dir: args.data_dir.clone(),
@@ -2150,6 +2216,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             public: public_config(&args),
             warm: warm_policy(&args),
             checkpoint_min_secs: args.checkpoint_min_secs,
+            bandwidth,
         },
         Arc::clone(&proxy_policies),
         Arc::clone(&resolutions),

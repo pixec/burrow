@@ -683,6 +683,7 @@ async fn first_boot(
     spec.devices.net = Some(burrow_vmm::NetSpec {
         tap: String::new(),
         guest_mac: Some(mac.clone()),
+        bandwidth: Default::default(),
     });
     spec.devices.is_vsock_enabled = true;
     spec.cgroup_root = None;

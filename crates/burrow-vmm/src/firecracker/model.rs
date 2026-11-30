@@ -88,6 +88,63 @@ pub struct NetworkInterface {
     pub host_dev_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guest_mac: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_rate_limiter: Option<RateLimiter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_rate_limiter: Option<RateLimiter>,
+}
+
+/// New limiters for a running interface. Both are always sent, a bucket of
+/// zeroes turning one off, so whatever a snapshot carried is replaced.
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkInterfaceUpdate {
+    pub iface_id: String,
+    pub rx_rate_limiter: RateLimiter,
+    pub tx_rate_limiter: RateLimiter,
+}
+
+impl NetworkInterfaceUpdate {
+    pub fn new(iface_id: &str, bandwidth: &burrow_common::bandwidth::Bandwidth) -> Self {
+        let bucket = |limit: &burrow_common::bandwidth::Limit| RateLimiter {
+            bandwidth: TokenBucket::for_limit(limit).unwrap_or(TokenBucket {
+                size: 0,
+                refill_time: 0,
+            }),
+        };
+        Self {
+            iface_id: iface_id.into(),
+            rx_rate_limiter: bucket(&bandwidth.ingress),
+            tx_rate_limiter: bucket(&bandwidth.egress),
+        }
+    }
+}
+
+/// A byte limiter. Firecracker's receive queue is what the guest is given
+/// from the tap, its transmit queue what the guest sends.
+#[derive(Debug, Clone, Serialize)]
+pub struct RateLimiter {
+    pub bandwidth: TokenBucket,
+}
+
+impl RateLimiter {
+    pub fn for_limit(limit: &burrow_common::bandwidth::Limit) -> Option<Self> {
+        TokenBucket::for_limit(limit).map(|bandwidth| Self { bandwidth })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct TokenBucket {
+    pub size: u64,
+    /// Milliseconds from empty to full.
+    pub refill_time: u64,
+}
+
+impl TokenBucket {
+    pub fn for_limit(limit: &burrow_common::bandwidth::Limit) -> Option<Self> {
+        limit
+            .bucket()
+            .map(|(size, refill_time)| Self { size, refill_time })
+    }
 }
 
 /// Burrow's display device, which listens on `socket`.
@@ -219,5 +276,50 @@ mod tests {
             assert_eq!(body["is_read_only"], spec.is_read_only);
             assert_eq!(body["is_root_device"], spec.is_root);
         }
+    }
+
+    fn limited() -> burrow_common::bandwidth::Bandwidth {
+        burrow_common::bandwidth::Bandwidth {
+            egress: burrow_common::bandwidth::Limit {
+                bytes_per_sec: 12_500_000,
+                burst_bytes: 1_250_000,
+            },
+            ingress: burrow_common::bandwidth::Limit::default(),
+        }
+    }
+
+    /// Egress is what the guest transmits, so it limits Firecracker's tx
+    /// queue; ingress its rx queue.
+    #[test]
+    fn egress_limits_the_transmit_queue() {
+        let bandwidth = limited();
+        let body = serde_json::to_value(NetworkInterface {
+            iface_id: "eth0".into(),
+            host_dev_name: "bt7".into(),
+            guest_mac: None,
+            rx_rate_limiter: RateLimiter::for_limit(&bandwidth.ingress),
+            tx_rate_limiter: RateLimiter::for_limit(&bandwidth.egress),
+        })
+        .unwrap();
+        assert_eq!(
+            body["tx_rate_limiter"],
+            serde_json::json!({"bandwidth": {"size": 1_250_000, "refill_time": 100}})
+        );
+        assert!(body.get("rx_rate_limiter").is_none());
+    }
+
+    /// An update names both queues, turning off the one with no limit, so a
+    /// restore drops whatever buckets its snapshot carried.
+    #[test]
+    fn an_update_turns_off_what_is_unlimited() {
+        let body = serde_json::to_value(NetworkInterfaceUpdate::new("eth0", &limited())).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "iface_id": "eth0",
+                "rx_rate_limiter": {"bandwidth": {"size": 0, "refill_time": 0}},
+                "tx_rate_limiter": {"bandwidth": {"size": 1_250_000, "refill_time": 100}},
+            })
+        );
     }
 }

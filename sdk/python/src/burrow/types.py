@@ -14,6 +14,44 @@ class Usage:
     cpu_usage_usec: int = 0
     rx_bytes: int = 0
     tx_bytes: int = 0
+    # Times the bandwidth limit held back what the sandbox sent and received.
+    # Firecracker counts them; under Cloud Hypervisor they stay 0.
+    egress_throttled: int = 0
+    ingress_throttled: int = 0
+
+
+@dataclass
+class BandwidthLimit:
+    """One direction's token bucket. `None` takes the node's default on a
+    create and leaves the current value on an update."""
+
+    # Sustained rate in bytes per second; 0 is unlimited.
+    bytes_per_sec: Optional[int] = None
+    # Bytes that pass at once after a quiet spell, refilled at the rate; at
+    # least a fifth of a second at it and 65536. Left out with a rate given,
+    # half a second at it.
+    burst_bytes: Optional[int] = None
+
+
+@dataclass
+class BandwidthPolicy:
+    """How fast the sandbox's network passes traffic: `egress` is what it
+    sends, `ingress` what it receives, replies to its own connections
+    included. A value above the node's maximum is refused."""
+
+    egress: BandwidthLimit = field(default_factory=BandwidthLimit)
+    ingress: BandwidthLimit = field(default_factory=BandwidthLimit)
+
+
+@dataclass
+class BandwidthUpdate:
+    """What `Sandbox.update_bandwidth` did: "live" on a running Firecracker
+    sandbox, "next_boot" on one that is not running, "pending" on a running
+    Cloud Hypervisor sandbox, which takes the limits when its VM next starts
+    or resumes, or "unchanged"."""
+
+    change: str
+    reason: str = ""
 
 
 @dataclass
@@ -205,6 +243,7 @@ class SandboxPolicy:
     network: NetworkPolicy = field(default_factory=NetworkPolicy)
     networks: List[NetworkMembership] = field(default_factory=list)
     volumes: List[VolumeMount] = field(default_factory=list)
+    bandwidth: BandwidthPolicy = field(default_factory=BandwidthPolicy)
 
 
 @dataclass

@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pixec <noreply@pixec.net>
+Subject: [PATCH 4/4] net: limit receive and transmit separately, and charge every frame
+
+---
+diff --git a/net_util/src/queue_pair.rs b/net_util/src/queue_pair.rs
+--- a/net_util/src/queue_pair.rs
++++ b/net_util/src/queue_pair.rs
+@@ -237,7 +237,7 @@
+             // limit, and simply stop processing oncoming `avail_desc` if any.
+             if let Some(rate_limiter) = rate_limiter {
+                 rate_limit_reached = !rate_limiter.consume(1, TokenType::Ops)
+-                    || !rate_limiter.consume(bytes_sent, TokenType::Bytes);
++                    || !rate_limiter.charge(bytes_sent, TokenType::Bytes);
+             }
+ 
+             // TX descriptors are device-readable only; the device wrote
+@@ -449,7 +449,7 @@
+             // processing oncoming `avail_desc` if any.
+             if let Some(rate_limiter) = rate_limiter {
+                 rate_limit_reached = !rate_limiter.consume(1, TokenType::Ops)
+-                    || !rate_limiter.consume(len as u64, TokenType::Bytes);
++                    || !rate_limiter.charge(len as u64, TokenType::Bytes);
+             }
+ 
+             queue
+diff --git a/rate_limiter/src/lib.rs b/rate_limiter/src/lib.rs
+--- a/rate_limiter/src/lib.rs
++++ b/rate_limiter/src/lib.rs
+@@ -210,6 +210,28 @@
+         BucketReduction::Success
+     }
+ 
++    /// Takes `tokens` already spent. What the bucket lacks is owed: it is
++    /// left empty and refills only once the debt is paid, which is how long
++    /// this returns.
++    fn charge(&mut self, tokens: u64) -> Option<Duration> {
++        match self.reduce(tokens) {
++            BucketReduction::Success => None,
++            BucketReduction::Failure => {
++                let owed = u128::from(tokens - self.budget);
++                self.budget = 0;
++                let wait = Duration::from_nanos(
++                    (owed * u128::from(self.processed_refill_time)
++                        / u128::from(self.processed_capacity)) as u64,
++                );
++                self.last_update = Instant::now() + wait;
++                Some(wait)
++            }
++            BucketReduction::OverConsumption(ratio) => Some(Duration::from_millis(
++                (ratio * self.refill_time_ms() as f64).ceil() as u64,
++            )),
++        }
++    }
++
+     /// "Manually" adds tokens to bucket.
+     pub fn replenish(&mut self, tokens: u64) {
+         // This means we are still during the burst interval.
+@@ -424,6 +446,23 @@
+         }
+     }
+ 
++    /// Charges tokens already spent, as a queue that has passed its frame
++    /// does. Where the bucket lacks them, they are owed and the limiter stays
++    /// blocked until they are paid, rather than letting the frame through
++    /// free. Returns whether more may be spent now.
++    pub fn charge(&self, tokens: u64, token_type: TokenType) -> bool {
++        let mut guard = self.inner.lock().unwrap();
++        let token_bucket = match token_type {
++            TokenType::Bytes => guard.bandwidth.as_mut(),
++            TokenType::Ops => guard.ops.as_mut(),
++        };
++        let Some(wait) = token_bucket.and_then(|bucket| bucket.charge(tokens)) else {
++            return true;
++        };
++        guard.activate_timer(cmp::max(wait, Duration::from_millis(1)), &self.timer_active);
++        false
++    }
++
+     /// Adds tokens of `token_type` to their respective bucket.
+     ///
+     /// Can be used to *manually* add tokens to a bucket. Useful for reverting a
+diff --git a/vmm/src/api/openapi/cloud-hypervisor.yaml b/vmm/src/api/openapi/cloud-hypervisor.yaml
+--- a/vmm/src/api/openapi/cloud-hypervisor.yaml
++++ b/vmm/src/api/openapi/cloud-hypervisor.yaml
+@@ -1301,6 +1301,10 @@
+           type: integer
+           format: uint8
+         rate_limiter_config:
++          $ref: "#/components/schemas/RateLimiterConfig"
++        rx_rate_limiter_config:
++          $ref: "#/components/schemas/RateLimiterConfig"
++        tx_rate_limiter_config:
+           $ref: "#/components/schemas/RateLimiterConfig"
+         offload_tso:
+           type: boolean
+diff --git a/vmm/src/config.rs b/vmm/src/config.rs
+--- a/vmm/src/config.rs
++++ b/vmm/src/config.rs
+@@ -1961,6 +1961,8 @@
+             vhost_mode,
+             fds,
+             rate_limiter_config,
++            rx_rate_limiter_config: None,
++            tx_rate_limiter_config: None,
+             offload_tso,
+             offload_ufo,
+             offload_csum,
+@@ -4846,6 +4848,8 @@
+             vhost_mode: VhostMode::Client,
+             fds: None,
+             rate_limiter_config: None,
++            rx_rate_limiter_config: None,
++            tx_rate_limiter_config: None,
+             offload_tso: false,
+             offload_ufo: false,
+             offload_csum: false,
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -3172,6 +3172,10 @@
+                     .map_err(DeviceManagerError::CreateVirtioNet)?,
+                 ))
+             };
++            virtio_net.lock().unwrap().set_rate_limiters(
++                net_cfg.rx_rate_limiter_config.or(net_cfg.rate_limiter_config),
++                net_cfg.tx_rate_limiter_config.or(net_cfg.rate_limiter_config),
++            );
+ 
+             (
+                 Arc::clone(&virtio_net) as Arc<Mutex<dyn virtio_devices::VirtioDevice>>,
+diff --git a/vmm/src/vm_config.rs b/vmm/src/vm_config.rs
+--- a/vmm/src/vm_config.rs
++++ b/vmm/src/vm_config.rs
+@@ -547,6 +547,10 @@
+     pub fds: Option<Vec<i32>>,
+     #[serde(default)]
+     pub rate_limiter_config: Option<RateLimiterConfig>,
++    #[serde(default)]
++    pub rx_rate_limiter_config: Option<RateLimiterConfig>,
++    #[serde(default)]
++    pub tx_rate_limiter_config: Option<RateLimiterConfig>,
+     #[serde(default)]
+     pub offload_tso: bool,
+     #[serde(default)]
+diff --git a/virtio-devices/src/net.rs b/virtio-devices/src/net.rs
+--- a/virtio-devices/src/net.rs
++++ b/virtio-devices/src/net.rs
+@@ -508,6 +508,7 @@
+     counters: NetCounters,
+     seccomp_action: SeccompAction,
+     rate_limiter_config: Option<RateLimiterConfig>,
++    tx_rate_limiter_config: Option<RateLimiterConfig>,
+     exit_evt: EventFd,
+     device_status: Arc<AtomicU8>,
+     announce: AnnouncementState,
+@@ -642,6 +643,7 @@
+             counters: NetCounters::default(),
+             seccomp_action,
+             rate_limiter_config,
++            tx_rate_limiter_config: rate_limiter_config,
+             exit_evt,
+             device_status: Arc::new(AtomicU8::new(0)),
+             announce: AnnouncementState::new(announce_pending).map_err(Error::CreateEventFd)?,
+@@ -749,6 +751,16 @@
+             offload_ufo,
+             offload_csum,
+         )
++    }
++
++    /// Gives the receive and transmit queues limiters of their own.
++    pub fn set_rate_limiters(
++        &mut self,
++        rx: Option<RateLimiterConfig>,
++        tx: Option<RateLimiterConfig>,
++    ) {
++        self.rate_limiter_config = rx;
++        self.tx_rate_limiter_config = tx;
+     }
+ 
+     fn state(&self) -> NetState {
+@@ -971,7 +983,7 @@
+                 .map_err(ActivateError::CreateRateLimiter)?;
+ 
+             let tx_rate_limiter: Option<rate_limiter::RateLimiter> = self
+-                .rate_limiter_config
++                .tx_rate_limiter_config
+                 .map(RateLimiterConfig::try_into)
+                 .transpose()
+                 .map_err(ActivateError::CreateRateLimiter)?;

@@ -330,14 +330,30 @@ pub fn offers(info: &NodeInfo, hypervisor: &str) -> bool {
 
 /// The policy features `network` uses, which a node has to name in
 /// `NodeInfo.policy_features` to be given it.
-pub fn policy_features(network: Option<&common::NetworkPolicy>) -> Vec<&'static str> {
+pub fn policy_features(policy: Option<&common::Policy>) -> Vec<&'static str> {
     use burrow_common::features;
-    let Some(network) = network else {
+    let Some(policy) = policy else {
         return Vec::new();
     };
     let mut used = Vec::new();
-    if !network.ingress.is_empty() {
+    if policy
+        .network
+        .as_ref()
+        .is_some_and(|network| !network.ingress.is_empty())
+    {
         used.push(features::INGRESS);
+    }
+    let is_limited = |limit: &Option<common::BandwidthLimit>| {
+        limit
+            .as_ref()
+            .is_some_and(|limit| limit.bytes_per_sec.is_some() || limit.burst_bytes.is_some())
+    };
+    if policy
+        .bandwidth
+        .as_ref()
+        .is_some_and(|bandwidth| is_limited(&bandwidth.egress) || is_limited(&bandwidth.ingress))
+    {
+        used.push(features::BANDWIDTH);
     }
     used
 }
@@ -2092,8 +2108,18 @@ mod tests {
             ingress: vec![common::IngressRule::default()],
             ..Default::default()
         };
-        let used = policy_features(Some(&network));
-        assert_eq!(used, [features::INGRESS]);
+        let used = policy_features(Some(&common::Policy {
+            network: Some(network),
+            bandwidth: Some(common::BandwidthPolicy {
+                egress: Some(common::BandwidthLimit {
+                    bytes_per_sec: Some(1_000_000),
+                    burst_bytes: None,
+                }),
+                ingress: None,
+            }),
+            ..Default::default()
+        }));
+        assert_eq!(used, [features::INGRESS, features::BANDWIDTH]);
         let want = Placement {
             template: "t".into(),
             vcpus: 1,
@@ -2125,7 +2151,14 @@ mod tests {
             registry.place_for(&want),
             Err(PlacementError::NoNodeWithPolicyFeatures(_))
         ));
-        assert!(policy_features(Some(&common::NetworkPolicy::default())).is_empty());
+        assert!(
+            policy_features(Some(&common::Policy {
+                network: Some(common::NetworkPolicy::default()),
+                bandwidth: Some(common::BandwidthPolicy::default()),
+                ..Default::default()
+            }))
+            .is_empty()
+        );
     }
 
     #[test]

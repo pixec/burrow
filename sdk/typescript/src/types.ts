@@ -407,6 +407,52 @@ export interface SandboxPolicy {
   networks: Required<NetworkMembership>[];
   /** Volumes the sandbox has mounted. */
   volumes: Required<VolumeMount>[];
+  bandwidth: BandwidthPolicy;
+}
+
+/**
+ * One direction's token bucket. An omitted field takes the node's default on
+ * a create and is left as it is on an update.
+ */
+export interface BandwidthLimit {
+  /** Sustained rate in bytes per second; 0 is unlimited. */
+  bytesPerSec?: number;
+  /**
+   * Bytes that pass at once after a quiet spell, refilled at the rate; at
+   * least a fifth of a second at it and 65536. Omitted with a rate given,
+   * half a second at it.
+   */
+  burstBytes?: number;
+}
+
+/**
+ * How fast the sandbox's network passes traffic: `egress` is what it sends,
+ * `ingress` what it receives, replies to its own connections included. A
+ * value above the node's maximum is refused.
+ */
+export interface BandwidthOptions {
+  egress?: BandwidthLimit;
+  ingress?: BandwidthLimit;
+}
+
+/** The limits a sandbox runs with, as its node resolved them. */
+export interface BandwidthPolicy {
+  egress: BandwidthLimit;
+  ingress: BandwidthLimit;
+}
+
+/** Options for {@link Sandbox.updateBandwidth}. */
+export interface UpdateBandwidthOptions extends CallOptions, BandwidthOptions {}
+
+/**
+ * What {@link Sandbox.updateBandwidth} did: `live` on a running Firecracker
+ * sandbox, `next_boot` on one that is not running, `pending` on a running
+ * Cloud Hypervisor sandbox, which takes the limits when its VM next starts or
+ * resumes, or `unchanged`.
+ */
+export interface BandwidthUpdate {
+  change: ResourceChange;
+  reason: string;
 }
 
 /**
@@ -425,6 +471,12 @@ export interface Usage {
   rxBytes: number;
   /** Bytes the guest sent, counted at the same place. */
   txBytes: number;
+  /**
+   * Times the bandwidth limit held back what the sandbox sent and received.
+   * Firecracker counts them; under Cloud Hypervisor they stay 0.
+   */
+  egressThrottled: number;
+  ingressThrottled: number;
 }
 
 /**
@@ -783,6 +835,8 @@ export interface CreateOptions extends CallOptions, HandleOptions {
   lifetime?: LifetimeOptions;
   /** Retention of the snapshots taken of it. */
   snapshots?: SnapshotPolicyOptions;
+  /** Network bandwidth limits; what is omitted takes the node's default. */
+  bandwidth?: BandwidthOptions;
   /**
    * Egress policy. Defaults to `"none"`: a sandbox with no network at all.
    * Network access is opt-in, not opt-out. Pass a mode for the common case, or
@@ -940,6 +994,8 @@ export interface ForkOptions extends CallOptions {
   vcpus?: number;
   memoryMib?: number;
   diskMib?: number;
+  /** The child's bandwidth limits; a direction omitted inherits the source's. */
+  bandwidth?: BandwidthOptions;
   /**
    * Require the source's node to carry every one of these labels. A fork is
    * built where its source's state already is, so this cannot move the child:

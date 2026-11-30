@@ -1262,6 +1262,31 @@ impl NodeService for NodeApi {
         }))
     }
 
+    async fn update_bandwidth(
+        &self,
+        req: Request<api::UpdateBandwidthRequest>,
+    ) -> Result<Response<api::UpdateBandwidthResponse>, Status> {
+        let req = req.into_inner();
+        if req.egress.is_none() && req.ingress.is_none() {
+            return Err(Status::invalid_argument("name egress, ingress or both"));
+        }
+        let (sandbox, change, reason) = self
+            .sandboxes
+            .update_bandwidth(
+                &req.sandbox_id,
+                common::BandwidthPolicy {
+                    egress: req.egress,
+                    ingress: req.ingress,
+                },
+            )
+            .await?;
+        Ok(Response::new(api::UpdateBandwidthResponse {
+            sandbox: Some(redact_secrets(sandbox)),
+            change: change as i32,
+            reason,
+        }))
+    }
+
     /// Builds a sandbox from another's state.
     ///
     /// A policy override is held to exactly the checks a create is: the child

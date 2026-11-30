@@ -19,6 +19,8 @@ from ._pb import common_pb2
 from ._wire import label, value
 from .errors import BurrowError
 from .types import (
+    BandwidthLimit,
+    BandwidthPolicy,
     ExecPolicy,
     FsPolicy,
     IngressRule,
@@ -513,6 +515,59 @@ def from_volume_mounts(raw: Any) -> List[VolumeMount]:
     ]
 
 
+def bandwidth_limit(where: str, given: Any) -> BandwidthLimit:
+    limit = as_section(BandwidthLimit, where, given)
+    for name in ("bytes_per_sec", "burst_bytes"):
+        amount = getattr(limit, name)
+        if amount is not None and (
+            isinstance(amount, bool) or not isinstance(amount, int) or amount < 0
+        ):
+            raise BurrowError(
+                f"{where}.{name}: {amount!r} is not a byte count", "invalid_argument"
+            )
+    return limit
+
+
+def to_bandwidth_limit(limit: BandwidthLimit) -> Optional[common_pb2.BandwidthLimit]:
+    if limit.bytes_per_sec is None and limit.burst_bytes is None:
+        return None
+    return common_pb2.BandwidthLimit(
+        bytes_per_sec=limit.bytes_per_sec, burst_bytes=limit.burst_bytes
+    )
+
+
+def to_bandwidth(given: Any) -> Optional[common_pb2.BandwidthPolicy]:
+    """Builds the wire `BandwidthPolicy`, or nothing when no field is set,
+    which the node reads as its defaults."""
+    if given is None:
+        return None
+    policy = as_section(BandwidthPolicy, "bandwidth", given)
+    egress = to_bandwidth_limit(bandwidth_limit("bandwidth.egress", policy.egress))
+    ingress = to_bandwidth_limit(bandwidth_limit("bandwidth.ingress", policy.ingress))
+    if egress is None and ingress is None:
+        return None
+    wire = common_pb2.BandwidthPolicy()
+    if egress is not None:
+        wire.egress.CopyFrom(egress)
+    if ingress is not None:
+        wire.ingress.CopyFrom(ingress)
+    return wire
+
+
+def from_bandwidth_limit(raw: common_pb2.BandwidthLimit) -> BandwidthLimit:
+    return BandwidthLimit(
+        bytes_per_sec=raw.bytes_per_sec if raw.HasField("bytes_per_sec") else None,
+        burst_bytes=raw.burst_bytes if raw.HasField("burst_bytes") else None,
+    )
+
+
+def from_bandwidth(raw: common_pb2.BandwidthPolicy) -> BandwidthPolicy:
+    return BandwidthPolicy(
+        egress=from_bandwidth_limit(raw.egress),
+        ingress=from_bandwidth_limit(raw.ingress),
+    )
+
+
 def to_policy(
     *,
     resources: Any = None,
@@ -524,6 +579,7 @@ def to_policy(
     exec_policy: Any = None,
     fs: Any = None,
     volumes: Any = None,
+    bandwidth: Any = None,
 ) -> common_pb2.Policy:
     """Builds a whole `Policy`. Sections that are `None` are sent empty, which
     the node reads as its default; exec and fs are left off entirely, since
@@ -542,6 +598,9 @@ def to_policy(
     fs_wire = to_fs_policy(fs)
     if fs_wire is not None:
         policy.fs.CopyFrom(fs_wire)
+    bandwidth_wire = to_bandwidth(bandwidth)
+    if bandwidth_wire is not None:
+        policy.bandwidth.CopyFrom(bandwidth_wire)
     return policy
 
 
@@ -560,4 +619,5 @@ def from_policy(raw: common_pb2.Policy) -> SandboxPolicy:
         network=from_network_policy(raw.network),
         networks=from_networks(raw.networks),
         volumes=from_volume_mounts(raw.volumes),
+        bandwidth=from_bandwidth(raw.bandwidth),
     )

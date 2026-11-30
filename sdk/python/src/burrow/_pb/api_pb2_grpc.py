@@ -122,6 +122,11 @@ class BurrowStub:
                 request_serializer=api__pb2.UpdateResourcesRequest.SerializeToString,
                 response_deserializer=api__pb2.UpdateResourcesResponse.FromString,
                 _registered_method=True)
+        self.UpdateBandwidth = channel.unary_unary(
+                '/burrow.api.v1.Burrow/UpdateBandwidth',
+                request_serializer=api__pb2.UpdateBandwidthRequest.SerializeToString,
+                response_deserializer=api__pb2.UpdateBandwidthResponse.FromString,
+                _registered_method=True)
         self.ForkSandbox = channel.unary_unary(
                 '/burrow.api.v1.Burrow/ForkSandbox',
                 request_serializer=api__pb2.ForkSandboxRequest.SerializeToString,
@@ -524,6 +529,14 @@ class BurrowServicer:
         """Change a sandbox's vCPUs, memory and root disk: live where its hypervisor
         allows, while it is shut down otherwise, and refused field by field with
         the reason where neither can be done.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def UpdateBandwidth(self, request, context):
+        """Change a sandbox's network bandwidth limits: live under Firecracker, and
+        when its VM next starts or resumes under Cloud Hypervisor.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -998,6 +1011,11 @@ def add_BurrowServicer_to_server(servicer, server):
                     servicer.UpdateResources,
                     request_deserializer=api__pb2.UpdateResourcesRequest.FromString,
                     response_serializer=api__pb2.UpdateResourcesResponse.SerializeToString,
+            ),
+            'UpdateBandwidth': grpc.unary_unary_rpc_method_handler(
+                    servicer.UpdateBandwidth,
+                    request_deserializer=api__pb2.UpdateBandwidthRequest.FromString,
+                    response_serializer=api__pb2.UpdateBandwidthResponse.SerializeToString,
             ),
             'ForkSandbox': grpc.unary_unary_rpc_method_handler(
                     servicer.ForkSandbox,
@@ -1736,6 +1754,33 @@ class Burrow:
             '/burrow.api.v1.Burrow/UpdateResources',
             api__pb2.UpdateResourcesRequest.SerializeToString,
             api__pb2.UpdateResourcesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def UpdateBandwidth(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/UpdateBandwidth',
+            api__pb2.UpdateBandwidthRequest.SerializeToString,
+            api__pb2.UpdateBandwidthResponse.FromString,
             options,
             channel_credentials,
             insecure,

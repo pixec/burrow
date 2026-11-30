@@ -215,3 +215,54 @@ def test_a_fork_sends_only_the_shape_it_changes(transport, sandbox):
     assert child.id == "sbx_child"
     sandbox.fork()
     assert not calls[1][1].HasField("policy")
+
+
+def test_a_bandwidth_update_sends_only_the_direction_it_names(transport, sandbox):
+    from burrow import BandwidthLimit, BandwidthUpdate
+
+    calls = answering(
+        transport,
+        api_pb2.UpdateBandwidthResponse(
+            sandbox=common_pb2.Sandbox(
+                id="sbx_test",
+                policy=common_pb2.Policy(
+                    bandwidth=common_pb2.BandwidthPolicy(
+                        egress=common_pb2.BandwidthLimit(
+                            bytes_per_sec=12_500_000, burst_bytes=1_250_000
+                        )
+                    )
+                ),
+            ),
+            change=api_pb2.RESOURCE_CHANGE_PENDING,
+            reason="next start",
+        ),
+    )
+    updated = sandbox.update_bandwidth(egress=BandwidthLimit(bytes_per_sec=12_500_000))
+    method, request = calls[0]
+    assert method == "UpdateBandwidth"
+    assert request.egress.bytes_per_sec == 12_500_000
+    assert not request.egress.HasField("burst_bytes")
+    assert not request.HasField("ingress")
+    assert updated == BandwidthUpdate(change="pending", reason="next start")
+    assert sandbox.policy.bandwidth.egress.burst_bytes == 1_250_000
+
+
+def test_a_bandwidth_update_naming_nothing_or_a_bad_rate_is_refused(transport, sandbox):
+    calls = answering(transport, api_pb2.UpdateBandwidthResponse())
+    with pytest.raises(BurrowError):
+        sandbox.update_bandwidth()
+    with pytest.raises(BurrowError):
+        sandbox.update_bandwidth(ingress={"bytes_per_sec": -1})
+    with pytest.raises(BurrowError):
+        sandbox.update_bandwidth(ingress={"rate": 1})
+    assert calls == []
+
+
+def test_a_create_sends_bandwidth_only_when_asked():
+    from burrow._policy import to_policy
+
+    assert not to_policy().HasField("bandwidth")
+    policy = to_policy(bandwidth={"ingress": {"bytes_per_sec": 0}})
+    assert policy.bandwidth.ingress.bytes_per_sec == 0
+    assert policy.bandwidth.ingress.HasField("bytes_per_sec")
+    assert not policy.bandwidth.HasField("egress")

@@ -362,6 +362,10 @@ enum Command {
         /// it restores; never smaller than the source's.
         #[arg(long = "disk-mib", alias = "disk", value_parser = parse_size_mib)]
         disk_mib: Option<u32>,
+        /// Bandwidth for the child. A direction without a flag inherits the
+        /// source's.
+        #[command(flatten)]
+        bandwidth: BandwidthFlags,
     },
     /// Move a sandbox to another node through the object store. A running
     /// sandbox is suspended, carried over and resumed; it keeps its id, name
@@ -848,6 +852,16 @@ enum ConfigCommand {
         #[arg(long)]
         boot: bool,
     },
+    /// Change a sandbox's network bandwidth limits. A flag you leave out is
+    /// left as it is, except that a rate without a burst takes the default
+    /// burst for that rate. A running Firecracker sandbox takes the change at
+    /// once; a running Cloud Hypervisor sandbox when its VM next starts or
+    /// resumes. Above the node's maximum is refused.
+    Bandwidth {
+        id: String,
+        #[command(flatten)]
+        bandwidth: BandwidthFlags,
+    },
     /// Grow or shrink a sandbox's root disk: `config resources --disk-mib`.
     Disk {
         id: String,
@@ -925,6 +939,88 @@ impl HostLimitFlags {
     }
 }
 
+/// A sandbox's network bandwidth, shared by `create`, `run`, `fork` and
+/// `config bandwidth`. Rates and bursts are bytes, or a number with k, m or g
+/// for thousands, millions or billions of bytes, or with kbit, mbit or gbit
+/// for bits: `100mbit` is 12,500,000 bytes per second.
+#[derive(ClapArgs, Default)]
+struct BandwidthFlags {
+    /// What the sandbox may send per second, e.g. 100mbit. 0 is unlimited.
+    /// Unset takes the node's default.
+    #[arg(long = "egress-rate", value_parser = parse_bytes)]
+    egress_rate: Option<u64>,
+    /// What it may send at once after a quiet spell, refilled at the rate;
+    /// at least a fifth of a second at it and 65536. Unset with a rate is
+    /// half a second at it.
+    #[arg(long = "egress-burst", value_parser = parse_bytes)]
+    egress_burst: Option<u64>,
+    /// What the sandbox may receive per second, replies to its own
+    /// connections included. 0 is unlimited. Unset takes the node's default.
+    #[arg(long = "ingress-rate", value_parser = parse_bytes)]
+    ingress_rate: Option<u64>,
+    /// What it may receive at once after a quiet spell, with the same bounds.
+    #[arg(long = "ingress-burst", value_parser = parse_bytes)]
+    ingress_burst: Option<u64>,
+}
+
+impl BandwidthFlags {
+    fn policy(&self) -> Option<common::BandwidthPolicy> {
+        let limit = |rate: Option<u64>, burst: Option<u64>| {
+            (rate.is_some() || burst.is_some()).then_some(common::BandwidthLimit {
+                bytes_per_sec: rate,
+                burst_bytes: burst,
+            })
+        };
+        let policy = common::BandwidthPolicy {
+            egress: limit(self.egress_rate, self.egress_burst),
+            ingress: limit(self.ingress_rate, self.ingress_burst),
+        };
+        (policy.egress.is_some() || policy.ingress.is_some()).then_some(policy)
+    }
+}
+
+/// A rate or burst: bytes, or a number with k, m or g for thousands, millions
+/// or billions of bytes, or with kbit, mbit or gbit for bits.
+fn parse_bytes(text: &str) -> Result<u64, String> {
+    let lower = text.trim().to_ascii_lowercase();
+    let (digits, scale, divisor) = [
+        ("kbit", 1_000, 8),
+        ("mbit", 1_000_000, 8),
+        ("gbit", 1_000_000_000, 8),
+        ("k", 1_000, 1),
+        ("m", 1_000_000, 1),
+        ("g", 1_000_000_000, 1),
+    ]
+    .into_iter()
+    .find_map(|(suffix, scale, divisor)| {
+        lower
+            .strip_suffix(suffix)
+            .map(|digits| (digits, scale, divisor))
+    })
+    .unwrap_or((lower.as_str(), 1u64, 1u64));
+    let value: u64 = digits
+        .trim()
+        .parse()
+        .map_err(|_| format!("{text:?} is not a number of bytes like 12500000, 50m or 100mbit"))?;
+    value
+        .checked_mul(scale)
+        .map(|bytes| bytes / divisor)
+        .ok_or_else(|| format!("{text:?} is too large"))
+}
+
+/// One direction's limit as `inspect` and `config bandwidth` print it.
+fn bandwidth_text(limit: Option<&common::BandwidthLimit>) -> String {
+    match limit.and_then(|limit| limit.bytes_per_sec) {
+        None | Some(0) => "unlimited".into(),
+        Some(rate) => format!(
+            "{}/s ({} Mbit/s), burst {}",
+            bytes(rate),
+            rate as f64 * 8.0 / 1e6,
+            bytes(limit.and_then(|limit| limit.burst_bytes).unwrap_or(0))
+        ),
+    }
+}
+
 /// Everything `create` needs, shared with `run` so a sandbox made either way
 /// is configured by the same flags.
 #[derive(ClapArgs)]
@@ -994,6 +1090,8 @@ struct CreateFlags {
     is_nested_virt_enabled: bool,
     #[command(flatten)]
     limits: HostLimitFlags,
+    #[command(flatten)]
+    bandwidth: BandwidthFlags,
     /// Destroy the sandbox this many seconds after it is created.
     /// 0 (default) lets it live until something deletes it.
     #[arg(long, default_value_t = 0)]
@@ -2414,6 +2512,7 @@ async fn main() -> anyhow::Result<()> {
             vcpus,
             mem_mib,
             disk_mib,
+            bandwidth,
         } => {
             // Only an override the caller actually asked for: an unset flag
             // group means "inherit", not "no egress" and not "no access".
@@ -2422,19 +2521,22 @@ async fn main() -> anyhow::Result<()> {
                 .then(|| network_policy(network))
                 .transpose()?;
             let is_reshaped = vcpus.is_some() || mem_mib.is_some() || disk_mib.is_some();
-            let policy =
-                (egress.is_some() || access.is_stated() || is_reshaped).then(|| common::Policy {
-                    network: egress,
-                    exec: access.exec_policy(),
-                    fs: access.fs_policy(),
-                    resources: is_reshaped.then(|| common::ResourcePolicy {
-                        vcpus: vcpus.unwrap_or(0),
-                        mem_mib: mem_mib.unwrap_or(0),
-                        disk_mib: disk_mib.unwrap_or(0),
-                        ..Default::default()
-                    }),
+            let bandwidth = bandwidth.policy();
+            let is_overridden =
+                egress.is_some() || access.is_stated() || is_reshaped || bandwidth.is_some();
+            let policy = is_overridden.then(|| common::Policy {
+                network: egress,
+                bandwidth,
+                exec: access.exec_policy(),
+                fs: access.fs_policy(),
+                resources: is_reshaped.then(|| common::ResourcePolicy {
+                    vcpus: vcpus.unwrap_or(0),
+                    mem_mib: mem_mib.unwrap_or(0),
+                    disk_mib: disk_mib.unwrap_or(0),
                     ..Default::default()
-                });
+                }),
+                ..Default::default()
+            });
             let started = std::time::Instant::now();
             let sandbox = client
                 .fork_sandbox(api::ForkSandboxRequest {
@@ -2981,6 +3083,42 @@ async fn main() -> anyhow::Result<()> {
                 boot,
             };
             update_resources(&mut client, request).await?;
+        }
+        Command::Config(ConfigCommand::Bandwidth { id, bandwidth }) => {
+            let Some(policy) = bandwidth.policy() else {
+                anyhow::bail!(
+                    "name at least one of --egress-rate, --egress-burst, --ingress-rate and --ingress-burst"
+                );
+            };
+            let updated = client
+                .update_bandwidth(api::UpdateBandwidthRequest {
+                    sandbox_id: id,
+                    egress: policy.egress,
+                    ingress: policy.ingress,
+                })
+                .await?
+                .into_inner();
+            let sandbox = updated.sandbox.unwrap_or_default();
+            let bandwidth = sandbox
+                .policy
+                .unwrap_or_default()
+                .bandwidth
+                .unwrap_or_default();
+            let when = match api::ResourceChange::try_from(updated.change).unwrap_or_default() {
+                api::ResourceChange::Unchanged => "unchanged",
+                api::ResourceChange::Live => "live",
+                api::ResourceChange::Pending => "pending",
+                _ => "when it next runs",
+            };
+            println!(
+                "{} egress {}, ingress {} ({when})",
+                sandbox.id,
+                bandwidth_text(bandwidth.egress.as_ref()),
+                bandwidth_text(bandwidth.ingress.as_ref()),
+            );
+            if !updated.reason.is_empty() {
+                println!("{}", updated.reason);
+            }
         }
         Command::Config(ConfigCommand::Lifetime {
             id,
@@ -3873,6 +4011,7 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
         disk_mib,
         is_nested_virt_enabled,
         limits,
+        bandwidth,
         max_lifetime_secs,
         idle_suspend_secs,
         suspended_ttl_secs,
@@ -3951,6 +4090,7 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
                 })
                 .collect(),
             is_console_verbose: verbose_console,
+            bandwidth: bandwidth.policy(),
         }),
         tags,
         node_labels: parse_pairs("--node-label", &node_labels)?,
@@ -5477,6 +5617,26 @@ fn print_config(sandbox: &common::Sandbox) {
             .collect();
         if !parts.is_empty() {
             field("next boot", &parts.join(", "));
+        }
+    }
+    if let Some(bandwidth) = &policy.bandwidth {
+        for (name, limit, throttled) in [
+            (
+                "egress",
+                bandwidth.egress.as_ref(),
+                sandbox.egress_throttled,
+            ),
+            (
+                "ingress",
+                bandwidth.ingress.as_ref(),
+                sandbox.ingress_throttled,
+            ),
+        ] {
+            let text = match throttled {
+                0 => bandwidth_text(limit),
+                n => format!("{}, held back {n} times", bandwidth_text(limit)),
+            };
+            field(name, &text);
         }
     }
     if let Some(lifetime) = &policy.lifetime {
@@ -7765,6 +7925,7 @@ mod tests {
                 disk_mib: None,
                 is_nested_virt_enabled: false,
                 limits: Default::default(),
+                bandwidth: Default::default(),
                 snapshot_expiration_secs: 0,
                 keep_last_snapshots: 0,
                 is_evicted_snapshots_kept: false,

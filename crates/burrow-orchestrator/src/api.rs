@@ -400,9 +400,7 @@ impl ApiService {
                 cpuset_cpus: limits.cpuset_cpus,
                 blkio_weight: limits.blkio_weight,
                 node_labels: req.node_labels.clone(),
-                policy_features: crate::registry::policy_features(
-                    req.policy.as_ref().and_then(|p| p.network.as_ref()),
-                ),
+                policy_features: crate::registry::policy_features(req.policy.as_ref()),
                 ..Default::default()
             };
             let is_inspected = req
@@ -589,9 +587,7 @@ impl ApiService {
             // The build decides.
             hypervisor: self.template_hypervisor(&build).await?,
             kernel: None,
-            policy_features: crate::registry::policy_features(
-                req.policy.as_ref().and_then(|p| p.network.as_ref()),
-            ),
+            policy_features: crate::registry::policy_features(req.policy.as_ref()),
         };
         // A mounted volume fixes the node, so placement is not a choice: it is
         // a check that the node holding the volumes can take the sandbox.
@@ -621,10 +617,7 @@ impl ApiService {
             Some(node_id) => {
                 charged = false;
                 self.require_labels(&node_id, &want.node_labels)?;
-                self.require_policy_features(
-                    &node_id,
-                    req.policy.as_ref().and_then(|p| p.network.as_ref()),
-                )?;
+                self.require_policy_features(&node_id, req.policy.as_ref())?;
                 if !want.hypervisor.is_empty()
                     && !self
                         .0
@@ -960,9 +953,9 @@ impl ApiService {
     fn require_policy_features(
         &self,
         node_id: &str,
-        network: Option<&common::NetworkPolicy>,
+        policy: Option<&common::Policy>,
     ) -> Result<(), Status> {
-        let wanted = crate::registry::policy_features(network);
+        let wanted = crate::registry::policy_features(policy);
         if wanted.is_empty() {
             return Ok(());
         }
@@ -1847,10 +1840,7 @@ impl ApiService {
             self.require_restorer(node_id, &sandbox.id, &want)?;
             self.require_labels(node_id, &want.node_labels)?;
             self.require_inspection_root(node_id, &subject, &root)?;
-            self.require_policy_features(
-                node_id,
-                sandbox.policy.as_ref().and_then(|p| p.network.as_ref()),
-            )?;
+            self.require_policy_features(node_id, sandbox.policy.as_ref())?;
             (node_id.to_string(), None)
         };
         let endpoint = self
@@ -2010,9 +2000,7 @@ impl ApiService {
                     && sandbox.hypervisor != Hypervisor::Vz.as_str()
             }),
             hypervisor: sandbox.hypervisor.clone(),
-            policy_features: crate::registry::policy_features(
-                sandbox.policy.as_ref().and_then(|p| p.network.as_ref()),
-            ),
+            policy_features: crate::registry::policy_features(sandbox.policy.as_ref()),
         }
     }
 
@@ -2542,6 +2530,32 @@ impl Burrow for ApiService {
         Ok(Response::new(sandbox))
     }
 
+    /// Moves a sandbox's bandwidth limits on the owning node, which holds its
+    /// VM and the defaults and maximum they are resolved against.
+    async fn update_bandwidth(
+        &self,
+        req: Request<api::UpdateBandwidthRequest>,
+    ) -> Result<Response<api::UpdateBandwidthResponse>, Status> {
+        let mut req = req.into_inner();
+        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        self.require_policy_features(
+            &self.node_of(&req.sandbox_id)?,
+            Some(&common::Policy {
+                bandwidth: Some(common::BandwidthPolicy {
+                    egress: req.egress,
+                    ingress: req.ingress,
+                }),
+                ..Default::default()
+            }),
+        )?;
+        let mut client = self.node_for(&req.sandbox_id).await?;
+        let updated = client.update_bandwidth(req).await?.into_inner();
+        if let Some(sandbox) = &updated.sandbox {
+            self.0.sandboxes.update(sandbox.clone()).await;
+        }
+        Ok(Response::new(updated))
+    }
+
     /// Reshapes a sandbox on the owning node, which alone can see its VM and
     /// disk and admits what it grows by. The registry mirror takes the record
     /// it returns, and the node's next report carries its new commitments.
@@ -2720,10 +2734,7 @@ impl Burrow for ApiService {
         // cannot both be built.
         let mut reserved = self.0.sandboxes.reserve(&child_id, &req.name).await?;
 
-        self.require_policy_features(
-            &node_id,
-            req.policy.as_ref().and_then(|p| p.network.as_ref()),
-        )?;
+        self.require_policy_features(&node_id, req.policy.as_ref())?;
         // Charged at the shape the child ends at, which may be bigger than its
         // source's: it restores at the source's and is resized before the
         // node answers.
@@ -3477,7 +3488,13 @@ impl Burrow for ApiService {
             tags: &current.tags,
         };
         self.resolve_secret_refs(&mut network, subject).await?;
-        self.require_policy_features(&current.node_id, Some(&network))?;
+        self.require_policy_features(
+            &current.node_id,
+            Some(&common::Policy {
+                network: Some(network.clone()),
+                ..Default::default()
+            }),
+        )?;
         let mut client = self.node_for(&id).await?;
         let sandbox = client
             .update_network_policy(nodepb::NodeUpdateNetworkRequest {

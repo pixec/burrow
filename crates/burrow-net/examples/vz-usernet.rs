@@ -141,6 +141,7 @@ mod macos {
                     .collect::<Vec<_>>()
                     .join(":"),
             ),
+            bandwidth: Default::default(),
         });
         spec.devices.is_vsock_enabled = true;
         let vm = Vm::boot(spec).await?;

@@ -169,6 +169,8 @@ const HOST_PORT_RANGE: std::ops::Range<u16> = 20000..30000;
 #[derive(Clone)]
 pub struct NodeConfig {
     pub data_dir: PathBuf,
+    /// Each sandbox's default and maximum network bandwidth.
+    pub bandwidth: crate::bandwidth::NodeBandwidth,
     pub firecracker_bin: PathBuf,
     pub firecracker_io_engine: burrow_vmm::IoEngine,
     pub is_firecracker_huge_page_fill_enabled: bool,
@@ -1119,12 +1121,21 @@ fn refused(err: Status, previous: u32) -> Result<ResourceOutcome, Status> {
     }
 }
 
+fn throttled_of(record: &common::Sandbox) -> burrow_vmm::Throttled {
+    burrow_vmm::Throttled {
+        egress: record.egress_throttled,
+        ingress: record.ingress_throttled,
+    }
+}
+
 /// `record` with its totals replaced by `usage`, if given.
 fn with_totals(mut record: common::Sandbox, usage: Option<Usage>) -> common::Sandbox {
     if let Some(usage) = usage {
         record.cpu_usage_usec = usage.cpu_usec;
         record.rx_bytes = usage.rx_bytes;
         record.tx_bytes = usage.tx_bytes;
+        record.egress_throttled = usage.throttled.egress;
+        record.ingress_throttled = usage.throttled.ingress;
     }
     record
 }
@@ -1143,6 +1154,10 @@ struct Usage {
     last_cpu: u64,
     last_rx: u64,
     last_tx: u64,
+    /// Times the NIC's limiters held traffic back, and the running VM's own
+    /// count as last read.
+    throttled: burrow_vmm::Throttled,
+    last_throttled: burrow_vmm::Throttled,
 }
 
 impl Usage {
@@ -1169,6 +1184,21 @@ impl Usage {
                 .saturating_add(delta(raw.tx_bytes, self.last_tx));
             self.last_tx = raw.tx_bytes;
         }
+    }
+
+    /// Folds a VM's limiter counts into the totals. A count below the last
+    /// one is a new VM's, counted from zero.
+    fn advance_throttled(&mut self, raw: burrow_vmm::Throttled) {
+        let delta = |raw: u64, last: u64| if raw >= last { raw - last } else { raw };
+        self.throttled.egress = self
+            .throttled
+            .egress
+            .saturating_add(delta(raw.egress, self.last_throttled.egress));
+        self.throttled.ingress = self
+            .throttled
+            .ingress
+            .saturating_add(delta(raw.ingress, self.last_throttled.ingress));
+        self.last_throttled = raw;
     }
 
     /// Takes a reading as the new baseline without counting it: bytes that
@@ -1850,6 +1880,8 @@ impl RunningSandbox {
         record.cpu_usage_usec = usage.cpu_usec;
         record.rx_bytes = usage.rx_bytes;
         record.tx_bytes = usage.tx_bytes;
+        record.egress_throttled = usage.throttled.egress;
+        record.ingress_throttled = usage.throttled.ingress;
         record.is_durable = self.durable.is_current();
         record.checkpoint_at_unix_ms = 0;
         record.checkpoint_kind = common::CheckpointKind::Unspecified as i32;
@@ -1890,6 +1922,13 @@ impl RunningSandbox {
             .lock()
             .unwrap()
             .advance(vm.cpu_usage_usec(), None);
+    }
+
+    /// Folds this VM's limiter counts into the sandbox's totals.
+    async fn absorb_throttled(&self, vm: &Vm) {
+        if let Some(raw) = vm.net_throttled().await {
+            self.usage.lock().unwrap().advance_throttled(raw);
+        }
     }
 
     /// The last [`Self::absorb_cpu`] of a VM about to be killed. The next VM's
@@ -4751,6 +4790,7 @@ impl SandboxManager {
                 && let Some(vm) = slot.as_ref()
             {
                 sandbox.absorb_cpu(vm);
+                sandbox.absorb_throttled(vm).await;
             }
             sandbox.ensure_feed();
         }
@@ -4992,6 +5032,7 @@ impl SandboxManager {
             cpu_usec: record.cpu_usage_usec,
             rx_bytes: record.rx_bytes,
             tx_bytes: record.tx_bytes,
+            throttled: throttled_of(&record),
             ..Default::default()
         };
         let environment =
@@ -5014,6 +5055,7 @@ impl SandboxManager {
                 is_console_verbose: stored_policy.is_console_verbose,
                 is_tpm: record.is_tpm,
                 display: crate::oci::Display::of(&environment, record.display.as_ref()),
+                bandwidth: crate::bandwidth::of(record.policy.as_ref()),
             },
         );
 
@@ -6575,6 +6617,63 @@ impl SandboxManager {
         self.persist(&sandbox).await;
         tracing::info!(sandbox = sandbox_id, "lifetime policy updated");
         Ok(sandbox.record())
+    }
+
+    /// Changes a sandbox's network bandwidth limits: on its running VM's NIC
+    /// at once where the hypervisor can, otherwise for its VM's next start or
+    /// restore, which describes the NIC from the record.
+    pub async fn update_bandwidth(
+        &self,
+        sandbox_id: &str,
+        requested: common::BandwidthPolicy,
+    ) -> Result<(common::Sandbox, ResourceChange, String), Status> {
+        self.require_settled(sandbox_id)?;
+        let sandbox = self.get(sandbox_id).await?;
+        let current = crate::bandwidth::of(sandbox.base_record.lock().unwrap().policy.as_ref());
+        let resolved = self
+            .config
+            .bandwidth
+            .update(&requested, current, sandbox.hypervisor)?;
+        let next = crate::bandwidth::limits(Some(&resolved));
+        if next == current {
+            return Ok((sandbox.record(), ResourceChange::Unchanged, String::new()));
+        }
+        let mut slot = sandbox.vm.lock().await;
+        let (change, reason) = match slot.as_mut() {
+            Some(vm) if vm.capabilities().is_live_bandwidth_supported => {
+                vm.set_bandwidth(&next).await.map_err(|err| {
+                    Status::internal(format!("the VMM refused the new limits: {err}"))
+                })?;
+                (ResourceChange::Live, String::new())
+            }
+            Some(_) => (
+                ResourceChange::Pending,
+                "Cloud Hypervisor cannot change a running VM's limits; the sandbox takes them \
+                 when its VM next starts or resumes"
+                    .to_string(),
+            ),
+            None => (ResourceChange::NextBoot, String::new()),
+        };
+        if let Some(net) = sandbox.spec.lock().unwrap().devices.net.as_mut() {
+            net.bandwidth = next;
+        }
+        sandbox
+            .base_record
+            .lock()
+            .unwrap()
+            .policy
+            .get_or_insert_with(Default::default)
+            .bandwidth = Some(resolved);
+        drop(slot);
+        self.persist(&sandbox).await;
+        tracing::info!(
+            sandbox = sandbox_id,
+            egress = next.egress.bytes_per_sec,
+            ingress = next.ingress.bytes_per_sec,
+            change = change.as_str_name(),
+            "bandwidth limits updated"
+        );
+        Ok((sandbox.record(), change, reason))
     }
 
     /// Changes a sandbox's vCPUs, memory and root disk, each as far as its
@@ -8547,6 +8646,8 @@ impl SandboxManager {
                         cpu_usage_usec: record.cpu_usage_usec,
                         rx_bytes: record.rx_bytes,
                         tx_bytes: record.tx_bytes,
+                        egress_throttled: record.egress_throttled,
+                        ingress_throttled: record.ingress_throttled,
                     }
                 })
                 .collect(),
@@ -8664,6 +8765,8 @@ impl SandboxManager {
                 cpu_usage_usec: record.cpu_usage_usec,
                 rx_bytes: record.rx_bytes,
                 tx_bytes: record.tx_bytes,
+                egress_throttled: record.egress_throttled,
+                ingress_throttled: record.ingress_throttled,
                 is_agent_unconfirmed: record.is_agent_unconfirmed,
                 is_durable: record.is_durable,
                 state_reason: record.state_reason,
@@ -8933,8 +9036,15 @@ impl SandboxManager {
         // address already applied. What is left is stamping it with this
         // caller's policy.
 
+        let mut policy = policy;
         let resources = policy.resources.clone().unwrap_or_default();
         let machine = self.image_environment(&template).await.machine();
+        if let Ok((hypervisor, _)) = machine {
+            policy.bandwidth = self
+                .config
+                .bandwidth
+                .resolve(policy.bandwidth.as_ref(), hypervisor)?;
+        }
         if let Ok((Hypervisor::Vz, _)) = machine
             && has_host_limits(&resources)
         {
@@ -9394,6 +9504,7 @@ impl SandboxManager {
                     is_console_verbose: policy.is_console_verbose,
                     is_tpm: environment.tpm,
                     display: environment.display,
+                    bandwidth: crate::bandwidth::of(Some(&policy)),
                 },
             )
         };
@@ -10197,12 +10308,16 @@ impl SandboxManager {
         request_id: String,
     ) -> Result<common::Sandbox, Status> {
         let manifest = self.snapshots.manifest_for_restore(snapshot_id).await?;
+        let mut policy = policy;
+        policy.bandwidth = self
+            .config
+            .bandwidth
+            .resolve(policy.bandwidth.as_ref(), manifest.hypervisor()?)?;
         if manifest.is_disk_only {
             return self
                 .create_from_disk_snapshot(id, &manifest, policy, tags, node_id, name, request_id)
                 .await;
         }
-        let mut policy = policy;
         let wanted = policy.resources.clone().unwrap_or_default();
         let hypervisor = manifest.hypervisor()?;
         // The vCPUs its VM booted able to take are in the snapshot's own
@@ -10481,7 +10596,11 @@ impl SandboxManager {
                 "only a running, suspended or shut-down macOS sandbox can be forked",
             ));
         }
-        let (policy, wanted, tags) = Self::fork_policy(source, policy);
+        let (mut policy, wanted, tags) = Self::fork_policy(source, policy);
+        policy.bandwidth = self
+            .config
+            .bandwidth
+            .resolve(policy.bandwidth.as_ref(), source.hypervisor)?;
         if let Some(wanted) = &wanted {
             plan_reshape("a fork", &source.restored_shape(), wanted)?;
         }
@@ -10556,6 +10675,13 @@ impl SandboxManager {
                 over.fs = over.fs.or(inherited.fs);
                 over.lifetime = over.lifetime.or(inherited.lifetime);
                 over.snapshots = over.snapshots.or(inherited.snapshots);
+                over.bandwidth = match (over.bandwidth, inherited.bandwidth) {
+                    (Some(asked), Some(inherited)) => Some(common::BandwidthPolicy {
+                        egress: asked.egress.or(inherited.egress),
+                        ingress: asked.ingress.or(inherited.ingress),
+                    }),
+                    (asked, inherited) => asked.or(inherited),
+                };
                 over.is_console_verbose |= inherited.is_console_verbose;
                 if over.networks.is_empty() {
                     over.networks = inherited.networks;
@@ -10681,7 +10807,11 @@ impl SandboxManager {
                 "only a running or suspended sandbox can be forked",
             ));
         }
-        let (policy, wanted, tags) = Self::fork_policy(source, policy);
+        let (mut policy, wanted, tags) = Self::fork_policy(source, policy);
+        policy.bandwidth = self
+            .config
+            .bandwidth
+            .resolve(policy.bandwidth.as_ref(), source.hypervisor)?;
         // The child restores at the source's shape, which Firecracker takes
         // from the snapshot, and is changed once it runs. Whatever cannot
         // change then is refused here, before the source is paused.
@@ -11030,6 +11160,7 @@ impl SandboxManager {
                 is_console_verbose: policy.is_console_verbose,
                 is_tpm,
                 display: environment.display,
+                bandwidth: crate::bandwidth::of(Some(&policy)),
             },
         );
         // The template's plan names the pages its agent touches on the way to
@@ -11532,6 +11663,7 @@ impl SandboxManager {
                 is_console_verbose: policy.is_console_verbose,
                 is_tpm: record.is_tpm,
                 display: crate::oci::Display::of(&environment, record.display.as_ref()),
+                bandwidth: crate::bandwidth::of(Some(&policy)),
             },
         );
         let from = self.boundary(&sandbox).await;
@@ -12995,6 +13127,7 @@ impl SandboxManager {
             cpu_usec: record.cpu_usage_usec.max(manifest.cpu_usage_usec),
             rx_bytes: record.rx_bytes.max(manifest.rx_bytes),
             tx_bytes: record.tx_bytes.max(manifest.tx_bytes),
+            throttled: throttled_of(&record),
             ..Default::default()
         };
         Ok((sandbox, from, disk))
@@ -13141,6 +13274,7 @@ impl SandboxManager {
                 is_console_verbose: policy.is_console_verbose,
                 is_tpm,
                 display: crate::oci::Display::of(&manifest.image, record.display.as_ref()),
+                bandwidth: crate::bandwidth::of(Some(&policy)),
             },
         );
         let record = common::Sandbox {
@@ -13182,6 +13316,7 @@ impl SandboxManager {
                 cpu_usec: record.cpu_usage_usec.max(manifest.cpu_usage_usec),
                 rx_bytes: record.rx_bytes.max(manifest.rx_bytes),
                 tx_bytes: record.tx_bytes.max(manifest.tx_bytes),
+                throttled: throttled_of(&record),
                 ..Default::default()
             }),
             session: std::sync::Mutex::new(None),
@@ -14586,6 +14721,7 @@ pub(crate) mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut manager = SandboxManager::new(
             NodeConfig {
+                bandwidth: Default::default(),
                 data_dir: temp.path().join("data"),
                 firecracker_bin: "/nonexistent/firecracker".into(),
                 firecracker_io_engine: Default::default(),

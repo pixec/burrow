@@ -1,5 +1,6 @@
 pub mod access;
 pub mod auth;
+pub mod bandwidth;
 pub mod banner;
 pub mod build;
 pub mod cmdlog;

@@ -45,7 +45,7 @@ pub use caps::{
 pub use cgroup::{Cgroup, Limits, is_io_weight_supported, sweep_empty_cgroups};
 pub use cloud_hypervisor::{ChJail, CloudHypervisorConfig};
 pub use error::{Error, Result};
-pub use firecracker::{FirecrackerConfig, IoEngine, Jail, MemorySource, PageSource};
+pub use firecracker::{FirecrackerConfig, IoEngine, Jail, MemorySource, PageSource, Throttled};
 pub use guest::{DISPLAY_UDS, GUEST_CID, GuestAddr, VSOCK_UDS};
 pub use jail::{JailLayout, UidRange};
 use machine::Machine;
@@ -396,6 +396,21 @@ impl Vm {
     /// Only where [`Capabilities::is_vcpu_hotplug_supported`].
     pub async fn resize_vcpus(&self, vcpus: u32) -> Result<()> {
         dispatch!(self, vm => vm.resize_vcpus(vcpus).await)
+    }
+
+    /// How often the NIC's limiters have held traffic back since this VM
+    /// started; `None` for a backend that does not count it.
+    pub async fn net_throttled(&self) -> Option<Throttled> {
+        dispatch!(self, vm => vm.net_throttled().await)
+    }
+
+    /// Gives the running guest's NIC new token buckets. Only where
+    /// [`Capabilities::is_live_bandwidth_supported`].
+    pub async fn set_bandwidth(
+        &mut self,
+        bandwidth: &burrow_common::bandwidth::Bandwidth,
+    ) -> Result<()> {
+        dispatch!(self, vm => vm.set_bandwidth(bandwidth).await)
     }
 
     /// Moves the running VMM's CPU and IO limits.

@@ -57,6 +57,7 @@ import {
   resolveNetwork,
   toExecPolicy,
   toFsPolicy,
+  toBandwidthPolicy,
   toKitSpec,
   toLifetimePolicy,
   toNetworkPolicy,
@@ -69,6 +70,7 @@ import { Snapshot, type SnapshotOptions } from "./snapshot.js";
 import { Terminal, type TerminalOptions } from "./terminal.js";
 import type { ConnectionOptions, Transport, TransportOptions } from "./transport.js";
 import type {
+  BandwidthUpdate,
   CheckpointKind,
   CallOptions,
   CommandInfo,
@@ -111,6 +113,7 @@ import type {
   ShareOptions,
   StartOptions,
   UpdateAccessOptions,
+  UpdateBandwidthOptions,
   UpdateLifetimeOptions,
   Usage,
   WindowsActivation,
@@ -165,6 +168,8 @@ export function toSandboxInfo(raw: any): SandboxInfo {
       cpuUsageUsec: Number(raw.cpuUsageUsec ?? 0),
       rxBytes: Number(raw.rxBytes ?? 0),
       txBytes: Number(raw.txBytes ?? 0),
+      egressThrottled: Number(raw.egressThrottled ?? 0),
+      ingressThrottled: Number(raw.ingressThrottled ?? 0),
     },
     durable: raw.isDurable ?? false,
     hypervisor: raw.hypervisor ?? "",
@@ -407,6 +412,7 @@ export class Sandbox {
         network: toNetworkPolicy(resolveNetwork(options.networkPolicy)),
         networks: toNetworks(options.networks, options.alias),
         volumes: toVolumeMounts(options.volumes),
+        bandwidth: toBandwidthPolicy(options.bandwidth),
         isConsoleVerbose: options.verboseConsole ?? false,
       },
       tags: options.tags ?? {},
@@ -1717,6 +1723,35 @@ export class Sandbox {
     return toResourcesUpdate(raw);
   }
 
+  /**
+   * Changes the sandbox's bandwidth limits. A direction or field omitted is
+   * left as it is, except that a rate without a burst takes the default burst
+   * for that rate.
+   *
+   * A running Firecracker sandbox takes the change at once (`live`); a running
+   * Cloud Hypervisor sandbox when its VM next starts or resumes (`pending`,
+   * with the reason). A value above the node's maximum throws
+   * `invalid_argument`, as does any limit on a macOS sandbox.
+   *
+   * ```ts
+   * await sandbox.updateBandwidth({ egress: { bytesPerSec: 12_500_000 } });
+   * ```
+   */
+  async updateBandwidth(options: UpdateBandwidthOptions): Promise<BandwidthUpdate> {
+    const wire = toBandwidthPolicy(options);
+    if (!wire) throw new BurrowError("name egress, ingress or both", "invalid_argument");
+    const raw = await this.call<any>(
+      "UpdateBandwidth",
+      { sandboxId: this.id, egress: wire.egress, ingress: wire.ingress },
+      options,
+    );
+    if (raw.sandbox) this.info = toSandboxInfo(raw.sandbox);
+    return {
+      change: enumOf(raw.change, "RESOURCE_CHANGE_", RESOURCE_CHANGES),
+      reason: raw.reason ?? "",
+    };
+  }
+
   /** Replaces the sandbox's tags. An empty map clears them. */
   updateTags(tags: Record<string, string>, options: CallOptions = {}): Promise<SandboxInfo> {
     return this.mutate("UpdateTags", { sandboxId: this.id, tags }, options);
@@ -1939,8 +1974,10 @@ export class Sandbox {
       options.vcpus !== undefined ||
       options.memoryMib !== undefined ||
       options.diskMib !== undefined;
+    const bandwidth = toBandwidthPolicy(options.bandwidth);
     const stated =
       reshaped ||
+      bandwidth !== undefined ||
       network !== undefined ||
       options.networks !== undefined ||
       options.exec !== undefined ||
@@ -1961,6 +1998,7 @@ export class Sandbox {
           // strip the others off the child.
           exec: toExecPolicy(options.exec),
           fs: toFsPolicy(options.fs),
+          bandwidth,
         };
     return {
       sandboxId: this.id,

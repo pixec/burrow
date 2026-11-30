@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds Cloud Hypervisor with Burrow's display device.
+# Builds Cloud Hypervisor with Burrow's display device and a rate limiter of
+# its own on each direction of a NIC.
 #
 #   build.sh SOURCE DISPLAY OUT
 #

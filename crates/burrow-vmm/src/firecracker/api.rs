@@ -85,6 +85,18 @@ impl FcApi {
             .await
     }
 
+    /// Replaces a running interface's rate limiters.
+    pub async fn update_network_interface(&self, update: &NetworkInterfaceUpdate) -> Result<()> {
+        self.http
+            .call(
+                Method::PATCH,
+                &format!("/network-interfaces/{}", update.iface_id),
+                Some(update),
+            )
+            .await
+            .map(|_| ())
+    }
+
     pub async fn set_vsock(&self, vsock: &Vsock) -> Result<()> {
         self.http.put("/vsock", vsock).await
     }
@@ -95,6 +107,26 @@ impl FcApi {
 
     pub async fn set_logger(&self, logger: &Logger) -> Result<()> {
         self.http.put("/logger", logger).await
+    }
+
+    /// Only valid before `InstanceStart` or a snapshot load.
+    pub async fn set_metrics(&self, metrics_path: &str) -> Result<()> {
+        self.http
+            .put(
+                "/metrics",
+                &serde_json::json!({ "metrics_path": metrics_path }),
+            )
+            .await
+    }
+
+    /// Has the VMM write its metrics now rather than at its next minute.
+    pub async fn flush_metrics(&self) -> Result<()> {
+        self.http
+            .put(
+                "/actions",
+                &serde_json::json!({ "action_type": "FlushMetrics" }),
+            )
+            .await
     }
 
     pub async fn start_instance(&self) -> Result<()> {

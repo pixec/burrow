@@ -2,6 +2,7 @@
 //! socket, boot it, and drive pause/resume/snapshot.
 
 mod api;
+mod metrics;
 mod model;
 mod process;
 #[cfg(target_os = "linux")]
@@ -11,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub use api::FcApi;
+pub use metrics::{METRICS_FIFO, Throttled};
 pub use model::{InstanceInfo, NetworkOverride, SnapshotType, VmState};
 pub use process::Jail;
 #[cfg(target_os = "linux")]
@@ -116,6 +118,8 @@ pub const API_SOCK: &str = "fc.sock";
 pub use crate::guest::VSOCK_UDS;
 pub const SNAPSHOT_FILE: &str = "snapshot.vmstate";
 pub const SNAPSHOT_MEM_FILE: &str = "snapshot.mem";
+/// The guest's one NIC.
+const IFACE_ID: &str = "eth0";
 
 pub use crate::guest::GUEST_CID;
 
@@ -131,6 +135,8 @@ pub struct MicroVm {
     /// Time from process spawn to a successful `InstanceStart`.
     boot_latency: Duration,
     phases: crate::Phases,
+    /// Where the VMM writes its metrics, read for the NIC limiters' counts.
+    metrics: metrics::MetricsPipe,
     /// Serves this VM's page faults when restored with lazy memory. Dropped
     /// only after the VMM is gone, because a live guest whose faults stop being
     /// answered hangs instead of failing.
@@ -153,7 +159,7 @@ async fn spawn(
     spec: &MachineSpec,
     config: &FirecrackerConfig,
     phases: &mut crate::Phases,
-) -> Result<(VmmProcess, pipe::Sender)> {
+) -> Result<(VmmProcess, pipe::Sender, metrics::MetricsPipe)> {
     let cgroup = Cgroup::for_vm(
         spec.cgroup_root.as_deref(),
         &spec.vm_id,
@@ -171,7 +177,11 @@ async fn spawn(
             u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64,
         )?;
     }
-    process::spawn(
+    let metrics = metrics::MetricsPipe::create(
+        &spec.workdir,
+        config.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
+    )?;
+    let (mut process, console_in) = process::spawn(
         &config.bin,
         &spec.vm_id,
         &spec.workdir,
@@ -181,7 +191,15 @@ async fn spawn(
         cgroup,
         phases,
     )
-    .await
+    .await?;
+    if let Err(err) = FcApi::new(spec.workdir.join(API_SOCK))
+        .set_metrics(METRICS_FIFO)
+        .await
+    {
+        let _ = process.kill().await;
+        return Err(err);
+    }
+    Ok((process, console_in, metrics))
 }
 
 impl MicroVm {
@@ -193,7 +211,7 @@ impl MicroVm {
         if spec.devices.is_vsock_enabled {
             crate::guest::clear_stale_sockets(&spec.workdir).await?;
         }
-        let (process, console_in) = spawn(&spec, &config, &mut phases).await?;
+        let (process, console_in, metrics) = spawn(&spec, &config, &mut phases).await?;
         let api = FcApi::new(spec.workdir.join(API_SOCK));
 
         // Configure, then start. Any failure here kills the VMM so we never
@@ -206,6 +224,7 @@ impl MicroVm {
             config,
             boot_latency: Duration::ZERO,
             phases,
+            metrics,
             #[cfg(target_os = "linux")]
             memory: None,
         };
@@ -266,9 +285,11 @@ impl MicroVm {
         if let Some(net) = &self.spec.devices.net {
             self.api
                 .add_network_interface(&NetworkInterface {
-                    iface_id: "eth0".into(),
+                    iface_id: IFACE_ID.into(),
                     host_dev_name: net.tap.clone(),
                     guest_mac: net.guest_mac.clone(),
+                    rx_rate_limiter: RateLimiter::for_limit(&net.bandwidth.ingress),
+                    tx_rate_limiter: RateLimiter::for_limit(&net.bandwidth.egress),
                 })
                 .await?;
         }
@@ -499,7 +520,7 @@ impl MicroVm {
             crate::guest::clear_stale_sockets(&spec.workdir).await?;
         }
         phases.mark("sockets");
-        let (process, console_in) = spawn(&spec, &config, &mut phases).await?;
+        let (process, console_in, metrics) = spawn(&spec, &config, &mut phases).await?;
         let api = FcApi::new(spec.workdir.join(API_SOCK));
         Ok(Self {
             process,
@@ -509,6 +530,7 @@ impl MicroVm {
             config,
             boot_latency: start.elapsed(),
             phases,
+            metrics,
             #[cfg(target_os = "linux")]
             memory: None,
         })
@@ -544,7 +566,9 @@ impl MicroVm {
             // restore mapping the memory file itself needs KVM's dirty log.
             is_diff_snapshots_enabled: self.spec.restore.is_dirty_pages_tracked
                 && !self.is_lazy_memory_active(),
-            is_vm_resumed: resume,
+            // Resumed only once the NIC has this VM's limiters, not the
+            // snapshot's.
+            is_vm_resumed: resume && self.spec.devices.net.is_none(),
             // Point the snapshotted interface at this sandbox's own tap.
             network_overrides: self
                 .spec
@@ -553,7 +577,7 @@ impl MicroVm {
                 .as_ref()
                 .map(|net| {
                     vec![NetworkOverride {
-                        iface_id: "eth0".into(),
+                        iface_id: IFACE_ID.into(),
                         host_dev_name: net.tap.clone(),
                     }]
                 })
@@ -581,6 +605,24 @@ impl MicroVm {
         #[cfg(target_os = "linux")]
         if let Some(memory) = &self.memory {
             memory.restored();
+        }
+        if let Some(net) = &self.spec.devices.net {
+            let limited = async {
+                self.api
+                    .update_network_interface(&NetworkInterfaceUpdate::new(
+                        IFACE_ID,
+                        &net.bandwidth,
+                    ))
+                    .await?;
+                match resume {
+                    true => self.api.set_vm_state(VmState::Resumed).await,
+                    false => Ok(()),
+                }
+            };
+            if let Err(err) = limited.await {
+                let _ = self.process.kill().await;
+                return Err(err);
+            }
         }
         self.phases.mark("load");
         // The VMM's own time, not the time it spent waiting to be loaded.
@@ -729,6 +771,28 @@ impl Machine for MicroVm {
     async fn snapshot(&self) -> Result<()> {
         self.snapshot_to(SnapshotType::Full, SNAPSHOT_MEM_FILE)
             .await
+    }
+
+    async fn net_throttled(&self) -> Option<Throttled> {
+        self.api.flush_metrics().await.ok()?;
+        Some(self.metrics.read())
+    }
+
+    async fn set_bandwidth(
+        &mut self,
+        bandwidth: &burrow_common::bandwidth::Bandwidth,
+    ) -> Result<()> {
+        let Some(net) = self.spec.devices.net.as_mut() else {
+            return Err(Error::Unsupported {
+                hypervisor: crate::Hypervisor::Firecracker,
+                what: "limit a guest without a network",
+            });
+        };
+        self.api
+            .update_network_interface(&NetworkInterfaceUpdate::new(IFACE_ID, bandwidth))
+            .await?;
+        net.bandwidth = *bandwidth;
+        Ok(())
     }
 
     async fn kill(mut self) -> Result<()> {

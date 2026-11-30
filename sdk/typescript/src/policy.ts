@@ -6,6 +6,9 @@
 import { BurrowError } from "./errors.js";
 import type {
   AppliedRule,
+  BandwidthLimit,
+  BandwidthOptions,
+  BandwidthPolicy,
   ExecOptions,
   ExecPolicy,
   FsOptions,
@@ -583,6 +586,43 @@ export function toKitSpec(kit: KitOptions | undefined): any {
   };
 }
 
+const BANDWIDTH_KEYS = new Set(["bytesPerSec", "burstBytes"]);
+
+function toBandwidthLimit(where: string, limit: BandwidthLimit | undefined): any {
+  if (limit === undefined) return undefined;
+  for (const [key, amount] of Object.entries(limit)) {
+    if (!BANDWIDTH_KEYS.has(key)) {
+      throw new BurrowError(
+        `${where}: unknown key ${JSON.stringify(key)}; one of bytesPerSec, burstBytes`,
+        "invalid_argument",
+      );
+    }
+    if (amount !== undefined && (!Number.isInteger(amount) || amount < 0)) {
+      throw new BurrowError(`${where}.${key}: ${amount} is not a byte count`, "invalid_argument");
+    }
+  }
+  if (limit.bytesPerSec === undefined && limit.burstBytes === undefined) return undefined;
+  return { bytesPerSec: limit.bytesPerSec, burstBytes: limit.burstBytes };
+}
+
+/** Builds the wire `BandwidthPolicy`, or nothing when no field is set. */
+export function toBandwidthPolicy(options: BandwidthOptions | undefined): any {
+  const egress = toBandwidthLimit("bandwidth.egress", options?.egress);
+  const ingress = toBandwidthLimit("bandwidth.ingress", options?.ingress);
+  return egress || ingress ? { egress, ingress } : undefined;
+}
+
+function fromBandwidthLimit(raw: any): BandwidthLimit {
+  const limit: BandwidthLimit = {};
+  if (raw?.bytesPerSec != null) limit.bytesPerSec = Number(raw.bytesPerSec);
+  if (raw?.burstBytes != null) limit.burstBytes = Number(raw.burstBytes);
+  return limit;
+}
+
+export function fromBandwidthPolicy(raw: any): BandwidthPolicy {
+  return { egress: fromBandwidthLimit(raw?.egress), ingress: fromBandwidthLimit(raw?.ingress) };
+}
+
 export function fromPolicy(raw: any): SandboxPolicy {
   return {
     resources: fromResourcePolicy(raw?.resources),
@@ -593,5 +633,6 @@ export function fromPolicy(raw: any): SandboxPolicy {
     network: fromNetworkPolicy(raw?.network),
     networks: fromNetworks(raw?.networks),
     volumes: fromVolumeMounts(raw?.volumes),
+    bandwidth: fromBandwidthPolicy(raw?.bandwidth),
   };
 }

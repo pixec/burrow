@@ -14,8 +14,10 @@ from ._os import os_error
 from ._pathlib import SandboxPath
 from ._pb import api_pb2, common_pb2
 from ._policy import (
+    bandwidth_limit,
     from_policy,
     network_policy,
+    to_bandwidth_limit,
     to_exec_policy,
     to_fs_policy,
     to_network_policy,
@@ -31,6 +33,7 @@ from .ip import to_public_ip
 from .snapshot import Snapshot
 from .terminal import Terminal
 from .types import (
+    BandwidthUpdate,
     CommandInfo,
     DeletedGroup,
     DeletedUser,
@@ -108,6 +111,8 @@ def _to_sandbox_info(raw: common_pb2.Sandbox) -> SandboxInfo:
             cpu_usage_usec=raw.cpu_usage_usec,
             rx_bytes=raw.rx_bytes,
             tx_bytes=raw.tx_bytes,
+            egress_throttled=raw.egress_throttled,
+            ingress_throttled=raw.ingress_throttled,
         ),
         durable=raw.is_durable,
         hypervisor=raw.hypervisor,
@@ -1121,6 +1126,42 @@ class Sandbox(ShutilMixin, SubprocessMixin):
             ),
         )
 
+    def update_bandwidth(self, *, egress: Any = None, ingress: Any = None) -> BandwidthUpdate:
+        """Changes the sandbox's bandwidth limits. Each direction takes a
+        `BandwidthLimit` or a dict of its fields; a direction or field left out
+        is left as it is, except that a rate without a burst takes the default
+        burst for that rate.
+
+        A running Firecracker sandbox takes the change at once ("live"); a
+        running Cloud Hypervisor sandbox when its VM next starts or resumes
+        ("pending", with the reason). A value above the node's maximum raises
+        `invalid_argument`, as does any limit on a macOS sandbox.
+
+        ```python
+        sandbox.update_bandwidth(egress={"bytes_per_sec": 12_500_000})
+        ```
+        """
+        limits = {
+            name: to_bandwidth_limit(bandwidth_limit(name, given))
+            for name, given in (("egress", egress), ("ingress", ingress))
+            if given is not None
+        }
+        if not any(limits.values()):
+            raise BurrowError("name egress, ingress or both", "invalid_argument")
+        self._assert_live()
+        raw = self._transport.unary(
+            "UpdateBandwidth",
+            api_pb2.UpdateBandwidthRequest(
+                sandbox_id=self.id, egress=limits.get("egress"), ingress=limits.get("ingress")
+            ),
+        )
+        if raw.HasField("sandbox"):
+            self._info = _to_sandbox_info(raw.sandbox)
+        return BandwidthUpdate(
+            change=label(api_pb2.ResourceChange, raw.change, "RESOURCE_CHANGE_"),
+            reason=raw.reason,
+        )
+
     def update_resources(
         self,
         *,
@@ -1391,6 +1432,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         vcpus: Optional[int] = None,
         memory_mib: Optional[int] = None,
         disk_mib: Optional[int] = None,
+        bandwidth: Any = None,
     ) -> "Sandbox":
         """Creates a sandbox from this one's current state.
 
@@ -1417,7 +1459,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         request = api_pb2.ForkSandboxRequest(
             sandbox_id=self.id, name=name, node_labels=node_labels or {}
         )
-        sections = (network_policy, networks, exec_policy, fs, volumes)
+        sections = (network_policy, networks, exec_policy, fs, volumes, bandwidth)
         shape = (vcpus, memory_mib, disk_mib)
         is_reshaped = any(field is not None for field in shape)
         if is_reshaped or any(section is not None for section in sections):
@@ -1428,6 +1470,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
                 exec_policy=exec_policy,
                 fs=fs,
                 volumes=volumes,
+                bandwidth=bandwidth,
             )
             # Each inherited section stays off the wire, so overriding one does
             # not strip the others off the child.

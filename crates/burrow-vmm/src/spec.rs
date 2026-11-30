@@ -55,6 +55,10 @@ pub struct NetSpec {
     /// snapshot was taken with.
     pub tap: String,
     pub guest_mac: Option<String>,
+    /// Token buckets on the NIC, egress on what the guest transmits and
+    /// ingress on what it receives. A restore applies them over whatever the
+    /// snapshot was taken with.
+    pub bandwidth: burrow_common::bandwidth::Bandwidth,
 }
 
 /// The hypervisor a VM runs under, and how this node runs it.

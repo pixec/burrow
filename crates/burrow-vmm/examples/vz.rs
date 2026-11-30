@@ -129,6 +129,7 @@ mod macos {
         spec.devices.net = Some(NetSpec {
             tap: String::new(),
             guest_mac: Some(mac.map_or_else(|| derived_mac(dir), Ok)?),
+            bandwidth: Default::default(),
         });
         spec.devices.is_vsock_enabled = true;
         Ok(spec)

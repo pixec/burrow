@@ -174,6 +174,7 @@ fn template_spec(dir: &Path, installed: &InstalledImage) -> Result<MachineSpec> 
     spec.devices.net = Some(NetSpec {
         tap: String::new(),
         guest_mac: None,
+        bandwidth: Default::default(),
     });
     Ok(spec)
 }

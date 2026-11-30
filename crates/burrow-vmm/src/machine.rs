@@ -84,6 +84,19 @@ pub(crate) trait Machine {
         Err(self.unsupported("change a running guest's memory"))
     }
 
+    /// How often the NIC's limiters have held traffic back since the VM
+    /// started, where the backend counts it.
+    async fn net_throttled(&self) -> Option<crate::firecracker::Throttled> {
+        None
+    }
+
+    async fn set_bandwidth(
+        &mut self,
+        _bandwidth: &burrow_common::bandwidth::Bandwidth,
+    ) -> Result<()> {
+        Err(self.unsupported("change a running guest's bandwidth limits"))
+    }
+
     async fn plugged_memory(&self) -> Result<u32> {
         Ok(0)
     }

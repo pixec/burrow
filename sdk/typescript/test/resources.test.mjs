@@ -188,3 +188,33 @@ test("a fork sends only the shape it changes", async () => {
   await sandbox.fork();
   assert.equal(calls[1].request.policy, undefined);
 });
+
+test("a bandwidth update sends only the direction it names", async () => {
+  const { sandbox, calls } = sandboxAnswering({
+    sandbox: {
+      id: "sbx_test",
+      state: "SANDBOX_STATE_RUNNING",
+      policy: { bandwidth: { egress: { bytesPerSec: 12500000, burstBytes: 1250000 } } },
+    },
+    change: "RESOURCE_CHANGE_PENDING",
+    reason: "next start",
+  });
+  const updated = await sandbox.updateBandwidth({ egress: { bytesPerSec: 12_500_000 } });
+  assert.equal(calls[0].method, "UpdateBandwidth");
+  assert.deepEqual(calls[0].request.egress, { bytesPerSec: 12_500_000, burstBytes: undefined });
+  assert.equal(calls[0].request.ingress, undefined);
+  assert.deepEqual(updated, { change: "pending", reason: "next start" });
+  assert.deepEqual(sandbox.info.policy.bandwidth.egress, {
+    bytesPerSec: 12_500_000,
+    burstBytes: 1_250_000,
+  });
+  assert.deepEqual(sandbox.info.policy.bandwidth.ingress, {});
+});
+
+test("a bandwidth update naming nothing or a bad rate is refused before the call", async () => {
+  const { sandbox, calls } = sandboxAnswering({});
+  await assert.rejects(sandbox.updateBandwidth({}), BurrowError);
+  await assert.rejects(sandbox.updateBandwidth({ ingress: { bytesPerSec: -1 } }), BurrowError);
+  await assert.rejects(sandbox.updateBandwidth({ ingress: { rate: 1 } }), BurrowError);
+  assert.equal(calls.length, 0);
+});

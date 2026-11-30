@@ -53,14 +53,45 @@ pub(crate) fn disk(drive: &crate::DriveSpec, guest_os: GuestOs) -> Value {
 /// TCP ran at 2 to 6 Gbit/s against Firecracker's 30 to 37 on the same
 /// host. The guest negotiates the features at boot and a restore keeps
 /// them, so this applies to VMs booted since.
-fn nic(tap: &str) -> Value {
-    json!({
+fn nic(net: &crate::NetSpec) -> Value {
+    let mut nic = json!({
         "id": NET_ID,
-        "tap": tap,
+        "tap": net.tap,
         "offload_csum": true,
         "offload_tso": true,
         "offload_ufo": true,
-    })
+    });
+    if let Some(mac) = &net.guest_mac {
+        nic["mac"] = json!(mac);
+    }
+    limit(&mut nic, &net.bandwidth);
+    nic
+}
+
+/// Gives the NIC its limiters, the receive queue the guest's ingress and the
+/// transmit queue its egress, under keys the node's build of Cloud Hypervisor
+/// reads (deploy/cloud-hypervisor), its own `rate_limiter_config` putting one
+/// limit on both.
+fn limit(nic: &mut Value, bandwidth: &burrow_common::bandwidth::Bandwidth) {
+    let Some(nic) = nic.as_object_mut() else {
+        return;
+    };
+    for (key, limit) in [
+        ("rx_rate_limiter_config", &bandwidth.ingress),
+        ("tx_rate_limiter_config", &bandwidth.egress),
+    ] {
+        match limit.bucket() {
+            Some((size, refill_time)) => {
+                nic.insert(
+                    key.into(),
+                    json!({ "bandwidth": { "size": size, "refill_time": refill_time } }),
+                );
+            }
+            None => {
+                nic.remove(key);
+            }
+        }
+    }
 }
 
 /// Where the guest's console goes, per architecture.
@@ -174,11 +205,7 @@ pub(crate) fn vm_config(
         vm["cpus"]["kvm_hyperv"] = json!(true);
     }
     if let Some(net) = &spec.devices.net {
-        let mut nic = nic(&net.tap);
-        if let Some(mac) = &net.guest_mac {
-            nic["mac"] = json!(mac);
-        }
-        vm["net"] = json!([nic]);
+        vm["net"] = json!([nic(net)]);
     }
     if spec.devices.is_vsock_enabled {
         vm["vsock"] = json!({ "id": "vsock", "cid": GUEST_CID, "socket": VSOCK_UDS });
@@ -292,6 +319,7 @@ pub(crate) fn retarget(snapshot: &mut Value, spec: &MachineSpec) -> Result<()> {
     if let (Some(net), Some(nics)) = (&spec.devices.net, snapshot["net"].as_array_mut()) {
         for nic in nics.iter_mut().filter(|nic| nic["id"] == NET_ID) {
             nic["tap"] = json!(net.tap);
+            limit(nic, &net.bandwidth);
         }
     }
     Ok(())
@@ -336,6 +364,7 @@ mod tests {
         spec.devices.net = Some(NetSpec {
             tap: "bt7".into(),
             guest_mac: Some("06:00:0a:00:00:1e".into()),
+            bandwidth: Default::default(),
         });
         spec.devices.is_vsock_enabled = true;
         spec
@@ -560,6 +589,56 @@ mod tests {
             retarget(&mut snapshot, &mine),
             Err(Error::Snapshot(_))
         ));
+    }
+
+    fn limited() -> burrow_common::bandwidth::Bandwidth {
+        burrow_common::bandwidth::Bandwidth {
+            egress: burrow_common::bandwidth::Limit {
+                bytes_per_sec: 12_500_000,
+                burst_bytes: 1_250_000,
+            },
+            ingress: burrow_common::bandwidth::Limit {
+                bytes_per_sec: 1_000_000,
+                burst_bytes: 100_000,
+            },
+        }
+    }
+
+    /// Ingress limits what the guest receives, Cloud Hypervisor's rx queue,
+    /// and egress what it transmits.
+    #[test]
+    fn each_direction_limits_its_own_queue() {
+        let mut limited_spec = spec();
+        limited_spec.devices.net.as_mut().unwrap().bandwidth = limited();
+        let vm = vm_config(&limited_spec, &config(), "aarch64").unwrap();
+        assert_eq!(
+            vm["net"][0]["tx_rate_limiter_config"],
+            json!({ "bandwidth": { "size": 1_250_000, "refill_time": 100 } })
+        );
+        assert_eq!(
+            vm["net"][0]["rx_rate_limiter_config"],
+            json!({ "bandwidth": { "size": 100_000, "refill_time": 100 } })
+        );
+        assert!(vm["net"][0].get("rate_limiter_config").is_none());
+    }
+
+    /// A restore takes the restoring sandbox's limits, whatever the snapshot
+    /// was taken with: a warm snapshot has none, and a fork's source may have
+    /// had others.
+    #[test]
+    fn a_restore_takes_its_own_limits() {
+        let mut snapshot = vm_config(&spec(), &config(), "aarch64").unwrap();
+        let mut mine = spec();
+        mine.devices.net.as_mut().unwrap().bandwidth = limited();
+        retarget(&mut snapshot, &mine).unwrap();
+        assert_eq!(
+            snapshot["net"][0]["rx_rate_limiter_config"]["bandwidth"]["size"],
+            100_000
+        );
+        let unlimited = spec();
+        retarget(&mut snapshot, &unlimited).unwrap();
+        assert!(snapshot["net"][0].get("rx_rate_limiter_config").is_none());
+        assert!(snapshot["net"][0].get("tx_rate_limiter_config").is_none());
     }
 
     /// A snapshot from before the console pipe names a console file a jailed
