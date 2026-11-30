@@ -1,38 +1,33 @@
-//! The fleet's object store, spoken to as S3 through the AWS SDK.
+//! The fleet's object store, spoken to as S3 through Apache OpenDAL.
 //!
-//! Whole objects only: put, get, head, delete and a prefix listing. The SDK is
-//! built on the node's own TLS stack, rustls on ring, so the musl cross build
-//! stays free of a second one. Credentials come from the environment,
-//! `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, the way every S3 tool
-//! reads them; the endpoint is always addressed path-style, which every
-//! self-hosted store supports and which a bucket name with a dot needs.
+//! Whole objects only: put, get, head, delete and a prefix listing. Requests
+//! go out on the node's own TLS stack, reqwest on rustls and ring, so the
+//! musl cross build stays free of a second one. Credentials come from the
+//! environment, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, the way
+//! every S3 tool reads them; the endpoint is always addressed path-style,
+//! which every self-hosted store supports and which a bucket name with a dot
+//! needs.
 //!
 //! Every request is retried on throttling (S3's `503 SlowDown`) and on
-//! transient failures, with exponential backoff and jitter. Standard mode
-//! rather than adaptive: adaptive's rate limiter, measuring a node that has
-//! sent little, held a cold upload to a request every several seconds after
-//! one throttle. The bounds on chunk uploads keep the pressure down instead.
+//! transient failures, with exponential backoff and jitter. A read that
+//! breaks part way is taken up again from where it stopped.
 //!
 //! Every request is bounded in time, so a store that stops answering fails
-//! a request rather than holding it forever: opening a connection, waiting
-//! for an answer to start, each try, and all tries together. A body that
-//! stops moving part way is cut off by the SDK's stalled-stream protection.
+//! a request rather than holding it forever: opening a connection, each step
+//! of a try (waiting for an answer to start, each piece of a body), and all
+//! tries together. Sockets carry TCP keepalive, and the pool drops a
+//! connection idle long enough that the network may have forgotten it.
 
+use std::future::IntoFuture;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aws_sdk_s3::Client;
-use aws_sdk_s3::config::retry::{RetryConfig, RetryPartition, TokenBucket};
-use aws_sdk_s3::config::timeout::TimeoutConfig;
-use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
-use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::operation::create_bucket::CreateBucketError;
-use aws_sdk_s3::operation::get_object::GetObjectError;
-use aws_sdk_s3::operation::head_object::HeadObjectError;
-use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
-use aws_smithy_http_client::tls;
+use futures::TryStreamExt as _;
+use opendal::layers::{RetryLayer, TimeoutLayer};
+use opendal::{ErrorKind, HttpTransporter, Operator};
+use opendal_http_transport_reqwest::ReqwestTransport;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tonic::Status;
 
 /// Names chunks: by SHA-256 in the clear, by a MAC under the data key when
@@ -50,9 +45,19 @@ impl ChunkIds {
     }
 }
 
+type Signer = reqsign_core::Signer<reqsign_aws_v4::Credential>;
+
 #[derive(Clone)]
 pub struct ObjectStore {
-    client: Client,
+    op: Operator,
+    /// The same store with a whole try for each part of a file's upload, a
+    /// part being far larger than [`Timeouts::read`] is sized for.
+    bulk: Operator,
+    /// For the bucket itself, which OpenDAL does not reach.
+    http: reqwest::Client,
+    signer: Arc<Signer>,
+    attempts: u32,
+    region: String,
     endpoint: String,
     bucket: String,
     /// Key prefix inside the bucket, empty or ending in `/`.
@@ -84,8 +89,13 @@ pub struct Options {
     pub uploads_per_sandbox: usize,
 }
 
-/// The SDK's backoff between tries: full jitter over a cap that starts here
-/// and doubles up to [`MAX_BACKOFF`].
+struct Credentials {
+    access_key: String,
+    secret_key: String,
+}
+
+/// The backoff between tries: doubling from here up to [`MAX_BACKOFF`], with
+/// jitter.
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(20);
 
@@ -93,16 +103,33 @@ const MAX_BACKOFF: Duration = Duration::from_secs(20);
 const REQUEUE_AFTER: Duration = Duration::from_secs(30);
 const MAX_REQUEUE_AFTER: Duration = Duration::from_secs(600);
 
+/// Each part of a file's upload. A file no larger goes up in one request.
+const PART_SIZE: usize = 16 << 20;
+
+/// Idle time before a socket's first keepalive probe, the time between
+/// probes, and the probes unanswered before the socket is given up on. A
+/// connection moving data sends none; an idle one the network dropped is
+/// found within two minutes.
+const KEEPALIVE: Duration = Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const KEEPALIVE_RETRIES: u32 = 4;
+
+/// How long a connection may sit unused in the pool: shorter than the idle
+/// timeout of the NAT gateways and load balancers in front of most stores,
+/// so a request is not sent down a connection one of them already dropped.
+const POOL_IDLE: Duration = Duration::from_secs(30);
+
 /// How long each request to the store may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Timeouts {
     /// Opening a connection.
     pub connect: Duration,
-    /// From sending a request to the first byte of its answer, the request's
-    /// body included. A whole file's upload is given [`Self::attempt`]
-    /// instead, its body being as large as the file.
+    /// Each step of a try: from sending a request to the first byte of its
+    /// answer, the request's body included, and each wait for more of an
+    /// answer's body. A part of a file's upload is given [`Self::attempt`]
+    /// instead.
     pub read: Duration,
-    /// One try, a whole file's upload included.
+    /// One try of a part of a file's upload.
     pub attempt: Duration,
     /// Every try of one request, with the waits between them.
     pub operation: Duration,
@@ -115,15 +142,6 @@ impl Timeouts {
         attempt: Duration::from_secs(600),
         operation: Duration::from_secs(900),
     };
-
-    fn config(&self, read: Duration) -> TimeoutConfig {
-        TimeoutConfig::builder()
-            .connect_timeout(self.connect)
-            .read_timeout(read)
-            .operation_attempt_timeout(self.attempt)
-            .operation_timeout(self.operation)
-            .build()
-    }
 }
 
 impl ObjectStore {
@@ -144,21 +162,16 @@ impl ObjectStore {
         if access_key.is_empty() || secret_key.is_empty() {
             anyhow::bail!("--object-store needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY");
         }
-        Ok(Self::with_credentials(
+        Self::with_timeouts(
             options,
             bucket,
             prefix,
-            Credentials::new(access_key, secret_key, None, None, "burrow-flags"),
-        ))
-    }
-
-    fn with_credentials(
-        options: &Options,
-        bucket: &str,
-        prefix: &str,
-        credentials: Credentials,
-    ) -> Self {
-        Self::with_timeouts(options, bucket, prefix, credentials, Timeouts::DEFAULT)
+            Credentials {
+                access_key,
+                secret_key,
+            },
+            Timeouts::DEFAULT,
+        )
     }
 
     fn with_timeouts(
@@ -167,50 +180,59 @@ impl ObjectStore {
         prefix: &str,
         credentials: Credentials,
         timeouts: Timeouts,
-    ) -> Self {
-        let http = aws_smithy_http_client::Builder::new()
-            .tls_provider(tls::Provider::Rustls(
-                tls::rustls_provider::CryptoMode::Ring,
-            ))
-            .build_https();
-        let config = aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(Region::new(options.region.clone()))
-            .endpoint_url(options.endpoint.trim_end_matches('/'))
-            .credentials_provider(credentials)
-            .force_path_style(true)
-            // No trailing checksum on puts: a memory image is streamed with a
-            // known length, and the self-hosted stores this targets either
-            // ignore the trailer or pay for parsing it.
-            .request_checksum_calculation(
-                aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired,
-            )
-            .response_checksum_validation(
-                aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired,
-            )
-            .http_client(http)
-            .timeout_config(timeouts.config(timeouts.read))
-            .retry_config(
-                RetryConfig::standard()
-                    .with_max_attempts(options.attempts.max(1))
-                    .with_initial_backoff(INITIAL_BACKOFF)
-                    .with_max_backoff(MAX_BACKOFF),
-            )
-            // Without a retry quota: the default one runs dry in a burst of
-            // throttled chunk puts, which is when retries are needed most.
-            // Attempts and the upload bounds limit them instead.
-            .retry_partition(
-                RetryPartition::custom(format!("burrow {}", options.endpoint))
-                    .token_bucket(TokenBucket::unlimited())
-                    .build(),
-            )
-            .sleep_impl(aws_sdk_s3::config::SharedAsyncSleep::new(
-                aws_smithy_async::rt::sleep::TokioSleep::new(),
-            ))
-            .build();
-        Self {
-            client: Client::from_conf(config),
-            endpoint: options.endpoint.trim_end_matches('/').to_string(),
+    ) -> anyhow::Result<Self> {
+        let endpoint = options.endpoint.trim_end_matches('/');
+        let http = crate::oci::http_client()
+            .connect_timeout(timeouts.connect)
+            .tcp_keepalive(KEEPALIVE)
+            .tcp_keepalive_interval(KEEPALIVE_INTERVAL)
+            .tcp_keepalive_retries(KEEPALIVE_RETRIES)
+            .pool_idle_timeout(POOL_IDLE)
+            .build()?;
+        let s3 = opendal::services::S3::default()
+            .endpoint(endpoint)
+            .region(&options.region)
+            .bucket(bucket)
+            .root(&format!("/{prefix}"))
+            .access_key_id(&credentials.access_key)
+            .secret_access_key(&credentials.secret_key)
+            .disable_config_load()
+            .disable_ec2_metadata();
+        let base = Operator::new(s3)?;
+        let transport = HttpTransporter::new(ReqwestTransport::new(http.clone()));
+        let base = base
+            .clone()
+            .with_context(base.base_context().with_http_transport(transport));
+        let retry = RetryLayer::new()
+            .with_jitter()
+            .with_factor(2.0)
+            .with_min_delay(INITIAL_BACKOFF)
+            .with_max_delay(MAX_BACKOFF)
+            .with_max_times(options.attempts.max(1) as usize - 1);
+        let timeout = |io| {
+            TimeoutLayer::new()
+                .with_timeout(timeouts.read)
+                .with_io_timeout(io)
+        };
+        let signer = Signer::new(
+            reqsign_core::Context::new(),
+            reqsign_aws_v4::StaticCredentialProvider::new(
+                &credentials.access_key,
+                &credentials.secret_key,
+            ),
+            reqsign_aws_v4::RequestSigner::new("s3", &options.region),
+        );
+        Ok(Self {
+            op: base
+                .clone()
+                .layer(timeout(timeouts.read))
+                .layer(retry.clone()),
+            bulk: base.layer(timeout(timeouts.attempt)).layer(retry),
+            http,
+            signer: Arc::new(signer),
+            attempts: options.attempts.max(1),
+            region: options.region.clone(),
+            endpoint: endpoint.to_string(),
             bucket: bucket.to_string(),
             prefix: if prefix.is_empty() {
                 String::new()
@@ -222,7 +244,7 @@ impl ObjectStore {
             requeue_after: REQUEUE_AFTER,
             timeouts,
             seal: None,
-        }
+        })
     }
 
     /// This store, sealing chunks and files under `key`: the handle for one
@@ -324,40 +346,84 @@ impl ObjectStore {
     /// there is only looked at, so a pre-created one needs no
     /// `s3:CreateBucket`.
     pub async fn ensure_bucket(&self) -> Result<(), Status> {
-        match self.client.head_bucket().bucket(&self.bucket).send().await {
-            Ok(_) => return Ok(()),
-            Err(SdkError::ServiceError(err)) if err.err().is_not_found() => {}
-            Err(err) => return Err(unavailable("head bucket", &self.bucket, err)),
+        let head = self.bucket_request(http::Method::HEAD, Vec::new()).await?;
+        match head.status().as_u16() {
+            200 => return Ok(()),
+            404 => {}
+            status => {
+                return Err(Status::unavailable(format!(
+                    "object store head bucket {}: {status}",
+                    self.bucket
+                )));
+            }
         }
         // S3 refuses a create without the bucket's region everywhere but
         // us-east-1, where it refuses one with it.
-        let region = self.client.config().region().map(Region::as_ref);
-        let configuration = region
-            .filter(|region| !region.is_empty() && *region != "us-east-1")
-            .map(|region| {
-                CreateBucketConfiguration::builder()
-                    .location_constraint(BucketLocationConstraint::from(region))
-                    .build()
-            });
-        match self
-            .client
-            .create_bucket()
-            .bucket(&self.bucket)
-            .set_create_bucket_configuration(configuration)
-            .send()
-            .await
+        let body = match self.region.as_str() {
+            "" | "us-east-1" => Vec::new(),
+            region => format!(
+                "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                 <LocationConstraint>{region}</LocationConstraint></CreateBucketConfiguration>"
+            )
+            .into_bytes(),
+        };
+        let create = self.bucket_request(http::Method::PUT, body).await?;
+        let status = create.status().as_u16();
+        let text = create.text().await.unwrap_or_default();
+        if status == 200
+            || text.contains("<Code>BucketAlreadyOwnedByYou</Code>")
+            || text.contains("<Code>BucketAlreadyExists</Code>")
         {
-            Ok(_) => Ok(()),
-            Err(SdkError::ServiceError(err))
-                if matches!(
-                    err.err(),
-                    CreateBucketError::BucketAlreadyOwnedByYou(_)
-                        | CreateBucketError::BucketAlreadyExists(_)
-                ) =>
-            {
-                Ok(())
+            return Ok(());
+        }
+        Err(Status::unavailable(format!(
+            "object store create bucket {}: {status} {text}",
+            self.bucket
+        )))
+    }
+
+    /// A signed request to the bucket itself, tried as often as any other
+    /// while the store cannot be reached or answers with a server error.
+    async fn bucket_request(
+        &self,
+        method: http::Method,
+        body: Vec<u8>,
+    ) -> Result<reqwest::Response, Status> {
+        let fail = |err: &dyn std::fmt::Display| {
+            Status::unavailable(format!(
+                "object store {method} bucket {}: {err}",
+                self.bucket
+            ))
+        };
+        let mut backoff = INITIAL_BACKOFF;
+        let mut attempt = 1;
+        loop {
+            let (mut parts, ()) = http::Request::builder()
+                .method(method.clone())
+                .uri(format!("{}/{}", self.endpoint, self.bucket))
+                .body(())
+                .map_err(|err| fail(&err))?
+                .into_parts();
+            self.signer
+                .sign(&mut parts, None)
+                .await
+                .map_err(|err| fail(&err))?;
+            let request =
+                reqwest::Request::try_from(http::Request::from_parts(parts, body.clone()))
+                    .map_err(|err| fail(&err))?;
+            let sent = tokio::time::timeout(self.timeouts.read, self.http.execute(request)).await;
+            let err: Box<dyn std::fmt::Display> = match sent {
+                Ok(Ok(response)) if !response.status().is_server_error() => return Ok(response),
+                Ok(Ok(response)) => Box::new(response.status()),
+                Ok(Err(err)) => Box::new(err),
+                Err(_) => Box::new("timed out"),
+            };
+            if attempt >= self.attempts {
+                return Err(fail(&err));
             }
-            Err(err) => Err(unavailable("create bucket", &self.bucket, err)),
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            attempt += 1;
         }
     }
 
@@ -367,11 +433,22 @@ impl ObjectStore {
 
     /// Where `key` is, as `s3://bucket/prefix/key`.
     pub fn url(&self, key: &str) -> String {
-        format!("s3://{}/{}", self.bucket, self.key(key))
+        format!("s3://{}/{}{key}", self.bucket, self.prefix)
     }
 
-    fn key(&self, key: &str) -> String {
-        format!("{}{key}", self.prefix)
+    /// `fut` bounded by [`Timeouts::operation`].
+    async fn bounded<T>(
+        &self,
+        fut: impl IntoFuture<Output = opendal::Result<T>>,
+    ) -> opendal::Result<T> {
+        tokio::time::timeout(self.timeouts.operation, fut)
+            .await
+            .unwrap_or_else(|_| {
+                Err(opendal::Error::new(
+                    ErrorKind::Unexpected,
+                    "every try together took too long",
+                ))
+            })
     }
 
     /// Puts an object, sealed whole when this handle seals, as
@@ -381,7 +458,8 @@ impl ObjectStore {
         self.put_bytes(key, bytes).await
     }
 
-    /// Puts a file, sealed whole when this handle seals.
+    /// Puts a file, sealed whole when this handle seals. A plain file larger
+    /// than a part goes up in parts, one at a time.
     pub async fn put_file(&self, key: &str, path: &Path) -> Result<(), Status> {
         if self.seal.is_some() {
             let bytes = tokio::fs::read(path).await.map_err(|err| {
@@ -390,32 +468,42 @@ impl ObjectStore {
             let sealed = self.seal_bytes(key, bytes)?;
             return self.put_bytes(key, sealed).await;
         }
-        let body = ByteStream::from_path(path).await.map_err(|err| {
-            Status::internal(format!("opening {} to upload: {err}", path.display()))
-        })?;
-        self.client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(self.key(key))
-            .body(body)
-            .customize()
-            .config_override(
-                aws_sdk_s3::Config::builder()
-                    .timeout_config(self.timeouts.config(self.timeouts.attempt)),
-            )
-            .send()
+        let reading =
+            |err| Status::internal(format!("reading {} to upload: {err}", path.display()));
+        let mut file = tokio::fs::File::open(path).await.map_err(reading)?;
+        let mut writer = self
+            .bounded(self.bulk.writer(key))
             .await
-            .map(drop)
-            .map_err(|err| unavailable("put", key, err))
+            .map_err(|err| unavailable("put", key, err))?;
+        let sent = async {
+            loop {
+                let mut part = Vec::with_capacity(PART_SIZE);
+                (&mut file)
+                    .take(PART_SIZE as u64)
+                    .read_to_end(&mut part)
+                    .await
+                    .map_err(reading)?;
+                if part.is_empty() {
+                    break;
+                }
+                self.bounded(writer.write(part))
+                    .await
+                    .map_err(|err| unavailable("put", key, err))?;
+            }
+            self.bounded(writer.close())
+                .await
+                .map(drop)
+                .map_err(|err| unavailable("put", key, err))
+        }
+        .await;
+        if sent.is_err() {
+            let _ = writer.abort().await;
+        }
+        sent
     }
 
     pub async fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> Result<(), Status> {
-        self.client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(self.key(key))
-            .body(ByteStream::from(bytes))
-            .send()
+        self.bounded(self.op.write(key, bytes))
             .await
             .map(drop)
             .map_err(|err| unavailable("put", key, err))
@@ -434,26 +522,24 @@ impl ObjectStore {
         bytes: Vec<u8>,
         expect: Option<&str>,
     ) -> Result<Option<String>, Status> {
-        let put = self
-            .client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(self.key(key))
-            .body(ByteStream::from(bytes));
+        let put = self.op.write_with(key, bytes);
         let put = match expect {
             Some(etag) => put.if_match(etag),
-            None => put.if_none_match("*"),
+            None => put.if_not_exists(true),
         };
-        match put.send().await {
-            Ok(out) => out
-                .e_tag()
+        match self.bounded(put).await {
+            Ok(meta) => meta
+                .etag()
                 .map(|etag| Some(etag.to_string()))
                 .ok_or_else(|| Status::unavailable(format!("object store put {key}: no ETag"))),
-            // 412 is the precondition failing, 404 an `If-Match` on an object
-            // that is gone, and 409 S3 refusing one of two conditional writes
-            // racing each other: all mean another version is there.
-            Err(SdkError::ServiceError(err))
-                if matches!(err.raw().status().as_u16(), 404 | 409 | 412) =>
+            // A failed precondition, an `If-Match` on an object that is gone,
+            // and S3 refusing one of two conditional writes racing each other
+            // all mean another version is there.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConditionNotMatch | ErrorKind::Conflict
+                ) =>
             {
                 Ok(None)
             }
@@ -476,32 +562,6 @@ impl ObjectStore {
         Ok(created.is_some() && recreated.is_none() && mismatched.is_none())
     }
 
-    async fn get(&self, key: &str) -> Result<Option<ByteStream>, Status> {
-        Ok(self.get_versioned(key).await?.map(|(body, _)| body))
-    }
-
-    async fn get_versioned(&self, key: &str) -> Result<Option<(ByteStream, String)>, Status> {
-        match self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(self.key(key))
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                let etag = resp.e_tag().unwrap_or_default().to_string();
-                Ok(Some((resp.body, etag)))
-            }
-            Err(SdkError::ServiceError(err))
-                if matches!(err.err(), GetObjectError::NoSuchKey(_)) =>
-            {
-                Ok(None)
-            }
-            Err(err) => Err(unavailable("get", key, err)),
-        }
-    }
-
     /// Streams an object into a file, created fresh. `None` when it does not
     /// exist.
     pub async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<()>, Status> {
@@ -514,26 +574,29 @@ impl ObjectStore {
                 .map_err(|err| Status::internal(format!("writing {}: {err}", path.display())))?;
             return Ok(Some(()));
         }
-        let Some(body) = self.get(key).await? else {
-            return Ok(None);
-        };
-        let mut file = tokio::fs::File::create(path)
+        let read = |err| unavailable("get", key, err);
+        let writing = |err| Status::internal(format!("writing {}: {err}", path.display()));
+        let mut body = self
+            .bounded(async { self.op.reader(key).await?.into_stream(..).await })
             .await
-            .map_err(|err| Status::internal(format!("creating {}: {err}", path.display())))?;
-        tokio::io::copy(&mut body.into_async_read(), &mut file)
-            .await
-            .map_err(|err| Status::unavailable(format!("object store read {key}: {err}")))?;
+            .map_err(read)?;
+        match self.bounded(body.metadata()).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(read(err)),
+        }
+        let mut file = tokio::fs::File::create(path).await.map_err(writing)?;
+        while let Some(buffer) = self.bounded(body.try_next()).await.map_err(read)? {
+            for bytes in buffer {
+                file.write_all(&bytes).await.map_err(writing)?;
+            }
+        }
+        file.flush().await.map_err(writing)?;
         Ok(Some(()))
     }
 
     pub async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, Status> {
-        let Some(body) = self.get(key).await? else {
-            return Ok(None);
-        };
-        body.collect()
-            .await
-            .map(|data| Some(data.into_bytes().to_vec()))
-            .map_err(|err| Status::unavailable(format!("object store read {key}: {err}")))
+        Ok(self.get_bytes_versioned(key).await?.map(|(bytes, _)| bytes))
     }
 
     /// An object with the ETag it was read at, for a write conditional on it.
@@ -541,153 +604,112 @@ impl ObjectStore {
         &self,
         key: &str,
     ) -> Result<Option<(Vec<u8>, String)>, Status> {
-        let Some((body, etag)) = self.get_versioned(key).await? else {
-            return Ok(None);
+        let read = async {
+            let reader = self.op.reader(key).await?;
+            let bytes = reader.read(..).await?.to_vec();
+            let etag = reader
+                .metadata()
+                .and_then(|meta| meta.etag())
+                .unwrap_or_default()
+                .to_string();
+            Ok((bytes, etag))
         };
-        let data = body
-            .collect()
-            .await
-            .map_err(|err| Status::unavailable(format!("object store read {key}: {err}")))?;
-        Ok(Some((data.into_bytes().to_vec(), etag)))
+        match self.bounded(read).await {
+            Ok(read) => Ok(Some(read)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(unavailable("get", key, err)),
+        }
     }
 
     pub async fn exists(&self, key: &str) -> Result<bool, Status> {
-        match self
-            .client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(self.key(key))
-            .send()
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(SdkError::ServiceError(err))
-                if matches!(err.err(), HeadObjectError::NotFound(_)) =>
-            {
-                Ok(false)
-            }
-            Err(err) => Err(unavailable("head", key, err)),
-        }
+        Ok(self.stat(key).await?.is_some())
     }
 
     /// When the object at `key` was last written, or `None` when there is
     /// none.
     pub async fn modified(&self, key: &str) -> Result<Option<std::time::SystemTime>, Status> {
-        match self
-            .client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(self.key(key))
-            .send()
-            .await
-        {
-            Ok(head) => Ok(head
-                .last_modified()
-                .and_then(|at| std::time::SystemTime::try_from(*at).ok())),
-            Err(SdkError::ServiceError(err))
-                if matches!(err.err(), HeadObjectError::NotFound(_)) =>
-            {
-                Ok(None)
-            }
+        Ok(self
+            .stat(key)
+            .await?
+            .and_then(|meta| meta.last_modified())
+            .map(std::time::SystemTime::from))
+    }
+
+    async fn stat(&self, key: &str) -> Result<Option<opendal::Metadata>, Status> {
+        match self.bounded(self.op.stat(key)).await {
+            Ok(meta) => Ok(Some(meta)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(unavailable("head", key, err)),
         }
     }
 
     pub async fn delete(&self, key: &str) -> Result<(), Status> {
-        self.client
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(self.key(key))
-            .send()
+        self.bounded(self.op.delete(key))
             .await
-            .map(drop)
             .map_err(|err| unavailable("delete", key, err))
     }
 
     /// Whether any object is under `prefix`.
     pub async fn has_any(&self, prefix: &str) -> Result<bool, Status> {
-        self.client
-            .list_objects_v2()
-            .bucket(&self.bucket)
-            .prefix(self.key(prefix))
-            .max_keys(1)
-            .send()
+        let found = async {
+            let mut lister = self.op.lister_with(prefix).recursive(true).limit(1).await?;
+            while let Some(entry) = lister.try_next().await? {
+                if entry.metadata().is_file() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        self.bounded(found)
             .await
-            .map(|page| !page.contents().is_empty())
             .map_err(|err| unavailable("list", prefix, err))
     }
 
     /// Keys under `prefix`, relative to the store's own prefix.
     pub async fn list(&self, prefix: &str) -> Result<Vec<String>, Status> {
-        let mut keys = Vec::new();
-        let mut pages = self
-            .client
-            .list_objects_v2()
-            .bucket(&self.bucket)
-            .prefix(self.key(prefix))
-            .into_paginator()
-            .send();
-        while let Some(page) = pages.next().await {
-            let page = page.map_err(|err| unavailable("list", prefix, err))?;
-            for object in page.contents() {
-                if let Some(rest) = object.key().and_then(|k| k.strip_prefix(&self.prefix)) {
-                    keys.push(rest.to_string());
-                }
-            }
-        }
-        Ok(keys)
+        Ok(self
+            .list_aged(prefix)
+            .await?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect())
     }
-}
 
-impl ObjectStore {
     /// Keys under `prefix` with when each was last written, for collecting
     /// what nothing references any more.
     pub async fn list_aged(
         &self,
         prefix: &str,
     ) -> Result<Vec<(String, Option<std::time::SystemTime>)>, Status> {
+        let list = |err| unavailable("list", prefix, err);
+        let mut lister = self
+            .bounded(self.op.lister_with(prefix).recursive(true))
+            .await
+            .map_err(list)?;
         let mut keys = Vec::new();
-        let mut pages = self
-            .client
-            .list_objects_v2()
-            .bucket(&self.bucket)
-            .prefix(self.key(prefix))
-            .into_paginator()
-            .send();
-        while let Some(page) = pages.next().await {
-            let page = page.map_err(|err| unavailable("list", prefix, err))?;
-            for object in page.contents() {
-                if let Some(rest) = object.key().and_then(|k| k.strip_prefix(&self.prefix)) {
-                    let modified = object
-                        .last_modified()
-                        .and_then(|at| std::time::SystemTime::try_from(*at).ok());
-                    keys.push((rest.to_string(), modified));
-                }
+        while let Some(entry) = self.bounded(lister.try_next()).await.map_err(list)? {
+            if entry.metadata().is_file() {
+                let modified = entry
+                    .metadata()
+                    .last_modified()
+                    .map(std::time::SystemTime::from);
+                keys.push((entry.path().to_string(), modified));
             }
         }
         Ok(keys)
     }
 }
 
-fn unavailable<E: std::error::Error + 'static, R: std::fmt::Debug>(
-    what: &str,
-    key: &str,
-    err: SdkError<E, R>,
-) -> Status {
-    // The service error carries the message; the SDK's Display for the
-    // wrapper says only that a service error happened.
-    let detail = match &err {
-        SdkError::ServiceError(inner) => inner.err().to_string(),
-        other => other.to_string(),
-    };
-    Status::unavailable(format!("object store {what} {key}: {detail}"))
+fn unavailable(what: &str, key: &str, err: opendal::Error) -> Status {
+    Status::unavailable(format!("object store {what} {key}: {err}"))
 }
 
 #[cfg(test)]
 pub(crate) mod fake {
-    //! An S3 server of objects in a map, enough of one for the SDK: get,
+    //! An S3 server of objects in a map, enough of one for the client: get,
     //! head, put (conditional or not), delete, a one-page listing and head
-    //! and create of a bucket, over HTTP/1.1. Puts can be throttled, as S3 throttles them with `SlowDown`.
+    //! and create of a bucket, over HTTP/1.1. Puts can be throttled, as S3
+    //! throttles them with `SlowDown`.
 
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -695,7 +717,7 @@ pub(crate) mod fake {
 
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
-    use super::{ObjectStore, Options};
+    use super::{Credentials, ObjectStore, Options, Timeouts};
 
     #[derive(Default)]
     pub struct Objects {
@@ -824,13 +846,68 @@ pub(crate) mod fake {
                 held.push(stream);
             }
         });
-        ObjectStore::with_timeouts(
-            &options,
-            "test",
-            "",
-            aws_sdk_s3::config::Credentials::new("test", "test", None, None, "test"),
-            timeouts,
-        )
+        ObjectStore::with_timeouts(&options, "test", "", credentials(), timeouts).unwrap()
+    }
+
+    /// A store that sends the first `sent` bytes of `body` and then holds the
+    /// connection without a word more, the first `stalls` times it is asked;
+    /// after that it answers in full, from the range asked for.
+    pub async fn stalling(
+        body: Vec<u8>,
+        sent: usize,
+        stalls: usize,
+        timeouts: Timeouts,
+    ) -> (ObjectStore, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut options = options(3, 1, 1);
+        options.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let gets = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&gets);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut from = 0;
+                loop {
+                    let mut header = String::new();
+                    stream.read_line(&mut header).await.unwrap();
+                    if header.trim_end().is_empty() {
+                        break;
+                    }
+                    if let Some(range) = header.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        from = range.trim().trim_end_matches('-').parse().unwrap();
+                    }
+                }
+                let rest = &body[from..];
+                let status = if from == 0 {
+                    "200 OK"
+                } else {
+                    "206 Partial Content"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nETag: \"1\"\r\nContent-Length: {}\r\n\r\n",
+                    rest.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                if counted.fetch_add(1, Ordering::Relaxed) < stalls {
+                    stream.write_all(&rest[..sent]).await.unwrap();
+                    held.push(stream);
+                } else {
+                    stream.write_all(rest).await.unwrap();
+                }
+            }
+        });
+        let store =
+            ObjectStore::with_timeouts(&options, "test", "", credentials(), timeouts).unwrap();
+        (store, gets)
+    }
+
+    pub(super) fn credentials() -> Credentials {
+        Credentials {
+            access_key: "test".into(),
+            secret_key: "test".into(),
+        }
     }
 
     pub fn options(attempts: u32, uploads: usize, uploads_per_sandbox: usize) -> Options {
@@ -864,12 +941,7 @@ pub(crate) mod fake {
                 ));
             }
         });
-        ObjectStore::with_credentials(
-            &options,
-            "test",
-            "",
-            aws_sdk_s3::config::Credentials::new("test", "test", None, None, "test"),
-        )
+        ObjectStore::with_timeouts(&options, "test", "", credentials(), Timeouts::DEFAULT).unwrap()
     }
 
     async fn serve(
@@ -981,15 +1053,12 @@ pub(crate) mod fake {
                                 let written = objects
                                     .written
                                     .get(stored)
-                                    .map(|at| {
-                                        aws_sdk_s3::primitives::DateTime::from(*at)
-                                            .fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-                                            .unwrap()
-                                    })
-                                    .unwrap_or_default();
+                                    .map(|at| opendal::raw::Timestamp::try_from(*at).unwrap())
+                                    .unwrap_or(opendal::raw::Timestamp::MIN);
                                 format!(
-                                    "<Contents><Key>{}</Key><LastModified>{written}</LastModified></Contents>",
-                                    &stored[bucket.len()..]
+                                    "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{written}</LastModified></Contents>",
+                                    &stored[bucket.len()..],
+                                    objects.by_key[stored].0.len(),
                                 )
                             })
                             .collect();
@@ -1036,9 +1105,9 @@ pub(crate) mod fake {
                 && !is_listing
                 && let Some(at) = objects.lock().unwrap().written.get(&object)
             {
-                let at = aws_sdk_s3::primitives::DateTime::from(*at)
-                    .fmt(aws_sdk_s3::primitives::DateTimeFormat::HttpDate)
-                    .unwrap();
+                let at = opendal::raw::Timestamp::try_from(*at)
+                    .unwrap()
+                    .format_http_date();
                 response.push_str(&format!("Last-Modified: {at}\r\n"));
             }
             let sent = if method == "HEAD" { 0 } else { payload.len() };
@@ -1137,33 +1206,51 @@ mod tests {
     fn requeues_back_off_to_a_cap() {
         let mut options = super::fake::options(1, 1, 1);
         options.endpoint = "http://127.0.0.1:1".into();
-        let store = super::ObjectStore::with_credentials(
+        let store = super::ObjectStore::with_timeouts(
             &options,
             "test",
             "",
-            aws_sdk_s3::config::Credentials::new("test", "test", None, None, "test"),
-        );
+            super::fake::credentials(),
+            super::Timeouts::DEFAULT,
+        )
+        .unwrap();
         let first = store.requeue_delay(1);
         assert!(first >= super::REQUEUE_AFTER / 2 && first <= super::REQUEUE_AFTER);
         assert!(store.requeue_delay(40) <= super::MAX_REQUEUE_AFTER);
         assert!(store.requeue_delay(40) >= super::MAX_REQUEUE_AFTER / 2);
     }
 
-    #[test]
-    fn every_request_is_bounded() {
-        let store = super::ObjectStore::with_credentials(
-            &super::fake::options(1, 1, 1),
-            "test",
-            "",
-            aws_sdk_s3::config::Credentials::new("test", "test", None, None, "test"),
-        );
-        let config = store.client.config().timeout_config().unwrap();
-        let default = super::Timeouts::DEFAULT;
-        assert_eq!(config.connect_timeout(), Some(default.connect));
-        assert_eq!(config.read_timeout(), Some(default.read));
-        assert_eq!(config.operation_attempt_timeout(), Some(default.attempt));
-        assert_eq!(config.operation_timeout(), Some(default.operation));
-        assert!(default.read < default.attempt && default.attempt < default.operation);
+    /// A read whose body stops moving part way, as one does down a
+    /// connection the network dropped, fails within the read timeout rather
+    /// than hanging, and is taken up again from where it stopped.
+    #[tokio::test]
+    async fn a_stalled_read_is_cut_off_and_resumed() {
+        let ms = std::time::Duration::from_millis;
+        let timeouts = super::Timeouts {
+            connect: ms(200),
+            read: ms(300),
+            attempt: ms(300),
+            operation: ms(5000),
+        };
+        let body: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+
+        let (store, gets) = super::fake::stalling(body.clone(), 40_000, 1, timeouts).await;
+        let started = std::time::Instant::now();
+        assert_eq!(store.get_bytes("state").await.unwrap().unwrap(), body);
+        assert_eq!(gets.load(Ordering::Relaxed), 2);
+        assert!(started.elapsed() < ms(2000), "{:?}", started.elapsed());
+
+        let (store, _) = super::fake::stalling(body.clone(), 40_000, 1, timeouts).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        store.get_to_file("state", &path).await.unwrap().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+
+        let (store, _) = super::fake::stalling(body, 40_000, usize::MAX, timeouts).await;
+        let started = std::time::Instant::now();
+        let err = store.get_bytes("state").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+        assert!(started.elapsed() < ms(3000), "{:?}", started.elapsed());
     }
 
     /// A store that takes a request and never answers fails it once its
