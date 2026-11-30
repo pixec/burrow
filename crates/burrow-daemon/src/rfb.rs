@@ -6,8 +6,15 @@
 //! whatever it asks for, since some clients ask incrementally from the start
 //! and would otherwise show black until the guest next draws. Rectangles go
 //! out as Tight or ZRLE, whichever the client lists first, with raw as the
-//! fallback; a resolution change goes out as ExtendedDesktopSize or
-//! DesktopSize, and the guest's cursor as a cursor pseudo-rectangle.
+//! fallback; Tight sends a rectangle of too many colours for a palette as
+//! JPEG when the client asks for a JPEG quality level. A resolution change
+//! goes out as ExtendedDesktopSize or DesktopSize, and the guest's cursor as a
+//! cursor pseudo-rectangle.
+//!
+//! A client that enables continuous updates is sent damage as it happens,
+//! without asking for each update. When it also takes fences, a fence follows
+//! each update and no more than two go unanswered, so a slow link is sent
+//! fewer, larger updates rather than a queue.
 //!
 //! Keyboard and pointer events become evdev events on the display's keyboard
 //! and tablet, and a client's SetDesktopSize becomes a resolution offer, but
@@ -25,7 +32,7 @@ use burrow_display::input::{
     REL_WHEEL, TABLET_MAX,
 };
 use flate2::{Compress, Compression, FlushCompress};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::display::{Event, Viewer};
@@ -39,12 +46,43 @@ const ENC_EXTENDED_DESKTOP_SIZE: i32 = -308;
 const ENC_QEMU_KEY: i32 = -258;
 const ENC_COMPRESS_0: i32 = -256;
 const ENC_COMPRESS_9: i32 = -247;
+const ENC_QUALITY_0: i32 = -32;
+const ENC_QUALITY_9: i32 = -23;
+const ENC_FENCE: i32 = -312;
+const ENC_CONTINUOUS_UPDATES: i32 = -313;
+
+const MSG_END_OF_CONTINUOUS_UPDATES: u8 = 150;
+const MSG_FENCE: u8 = 248;
+const FENCE_REQUEST: u32 = 1 << 31;
+/// BlockBefore, BlockAfter and SyncNext: each holds here, since messages are
+/// handled and answered in order.
+const FENCE_FLAGS: u32 = 0b111;
+/// Updates sent under continuous updates whose fences are unanswered before
+/// the next waits.
+const MAX_UNFENCED: u32 = 2;
+/// JPEG quality and whether chroma is subsampled for each Tight quality
+/// level, as TigerVNC maps them.
+const JPEG_QUALITY: [(u8, bool); 10] = [
+    (15, true),
+    (29, true),
+    (41, true),
+    (42, true),
+    (62, true),
+    (77, true),
+    (79, false),
+    (86, false),
+    (92, false),
+    (100, false),
+];
 
 /// Tight's limits on one rectangle.
 const TIGHT_MAX_WIDTH: u32 = 2048;
 const TIGHT_MAX_PIXELS: u32 = 65536;
 /// Damage rectangles kept apart before they are merged into their bounds.
 const MAX_DIRTY: usize = 32;
+/// The largest piece of a server message sent at once, well inside any
+/// gRPC client's default message limit.
+const MAX_PIECE: usize = 1 << 20;
 /// The largest clipboard text read from a client, which is then dropped.
 const MAX_CUT_TEXT: usize = 1 << 20;
 
@@ -179,15 +217,7 @@ struct Dirty(Vec<Rect>);
 
 impl Dirty {
     fn add(&mut self, rect: Rect) {
-        if rect.is_empty() || self.0.iter().any(|held| held.union(&rect) == *held) {
-            return;
-        }
-        self.0.retain(|held| rect.union(held) != rect);
-        self.0.push(rect);
-        if self.0.len() > MAX_DIRTY {
-            let bounds = self.0.iter().skip(1).fold(self.0[0], |a, b| a.union(b));
-            self.0 = vec![bounds];
-        }
+        burrow_display::add_damage(&mut self.0, rect, MAX_DIRTY);
     }
 
     fn take(&mut self, width: u32, height: u32) -> Vec<Rect> {
@@ -227,6 +257,14 @@ enum ClientMessage {
     SetDesktopSize {
         width: u16,
         height: u16,
+    },
+    EnableContinuousUpdates {
+        is_enabled: bool,
+        rect: Rect,
+    },
+    Fence {
+        flags: u32,
+        payload: Vec<u8>,
     },
 }
 
@@ -284,6 +322,29 @@ async fn read_client<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<ClientMessag
                 r.read_exact(&mut text).await?;
                 continue;
             }
+            150 => {
+                let is_enabled = r.read_u8().await? != 0;
+                let x = r.read_u16().await?;
+                let y = r.read_u16().await?;
+                let w = r.read_u16().await?;
+                let h = r.read_u16().await?;
+                ClientMessage::EnableContinuousUpdates {
+                    is_enabled,
+                    rect: Rect::new(x.into(), y.into(), w.into(), h.into()),
+                }
+            }
+            248 => {
+                let mut pad = [0u8; 3];
+                r.read_exact(&mut pad).await?;
+                let flags = r.read_u32().await?;
+                let len = r.read_u8().await?;
+                if len > 64 {
+                    return Err(invalid("a fence payload over 64 bytes"));
+                }
+                let mut payload = vec![0u8; usize::from(len)];
+                r.read_exact(&mut payload).await?;
+                ClientMessage::Fence { flags, payload }
+            }
             251 => {
                 r.read_u8().await?;
                 let width = r.read_u16().await?;
@@ -315,17 +376,22 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
-/// Runs the RFB protocol for one client on `stream`, until either side ends.
-pub async fn serve<S>(stream: S, viewer: Viewer, access: Access, name: &str) -> io::Result<()>
+/// Runs the RFB protocol for one client, reading what it sends from `reader`
+/// and sending each server message whole on `out`, until either side ends.
+pub async fn serve<R>(
+    mut reader: R,
+    out: mpsc::Sender<Vec<u8>>,
+    viewer: Viewer,
+    access: Access,
+    name: &str,
+) -> io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Send + 'static,
+    R: AsyncRead + Unpin + Send + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let version = handshake(&mut reader, &mut writer).await?;
+    let mut session = Session::new(viewer, access, out);
+    let version = handshake(&mut reader, &session).await?;
     tracing::debug!(version, "rfb client connected");
     reader.read_u8().await?;
-
-    let mut session = Session::new(viewer, access);
     let (width, height) = session.size;
     let mut init = Vec::new();
     init.extend_from_slice(&(width as u16).to_be_bytes());
@@ -333,7 +399,7 @@ where
     init.extend_from_slice(&PixelFormat::SERVER.to_bytes());
     init.extend_from_slice(&(name.len() as u32).to_be_bytes());
     init.extend_from_slice(name.as_bytes());
-    writer.write_all(&init).await?;
+    session.send(init).await?;
 
     let (tx, mut messages) = mpsc::channel(256);
     let reading = tokio::spawn(async move {
@@ -345,17 +411,16 @@ where
             }
         }
     });
-    let result = session.run(&mut messages, &mut writer).await;
+    let result = session.run(&mut messages).await;
     reading.abort();
     result
 }
 
-async fn handshake<R, W>(reader: &mut R, writer: &mut W) -> io::Result<u8>
+async fn handshake<R>(reader: &mut R, session: &Session) -> io::Result<u8>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
 {
-    writer.write_all(b"RFB 003.008\n").await?;
+    session.send(b"RFB 003.008\n".to_vec()).await?;
     let mut version = [0u8; 12];
     reader.read_exact(&mut version).await?;
     let minor = match &version {
@@ -366,17 +431,17 @@ where
     };
     // The Access token has admitted the caller: no RFB authentication.
     if minor == 3 {
-        writer.write_all(&1u32.to_be_bytes()).await?;
+        session.send(1u32.to_be_bytes().to_vec()).await?;
         return Ok(minor);
     }
-    writer.write_all(&[1, 1]).await?;
+    session.send(vec![1, 1]).await?;
     if reader.read_u8().await? != 1 {
         return Err(invalid(
             "the client chose a security type it was not offered",
         ));
     }
     if minor == 8 {
-        writer.write_all(&0u32.to_be_bytes()).await?;
+        session.send(0u32.to_be_bytes().to_vec()).await?;
     }
     Ok(minor)
 }
@@ -384,6 +449,7 @@ where
 struct Session {
     viewer: Viewer,
     access: Access,
+    out: mpsc::Sender<Vec<u8>>,
     frame: Option<Arc<Frame>>,
     /// The framebuffer size the client knows.
     size: (u32, u32),
@@ -394,6 +460,13 @@ struct Session {
     can_extended_resize: bool,
     can_cursor: bool,
     can_qemu_key: bool,
+    /// The JPEG quality level the client asked for, which turns JPEG on.
+    quality: Option<usize>,
+    can_continuous: bool,
+    can_fence: bool,
+    is_continuous: bool,
+    /// Updates sent since the client last answered a fence.
+    unfenced: u32,
     dirty: Dirty,
     is_requested: bool,
     is_first_served: bool,
@@ -410,7 +483,7 @@ struct Session {
 }
 
 impl Session {
-    fn new(viewer: Viewer, access: Access) -> Self {
+    fn new(viewer: Viewer, access: Access, out: mpsc::Sender<Vec<u8>>) -> Self {
         let frame = viewer.frame.clone();
         let size = frame
             .as_ref()
@@ -420,6 +493,7 @@ impl Session {
         Self {
             viewer,
             access,
+            out,
             frame,
             size,
             format: PixelFormat::SERVER,
@@ -429,6 +503,11 @@ impl Session {
             can_extended_resize: false,
             can_cursor: false,
             can_qemu_key: false,
+            quality: None,
+            can_continuous: false,
+            can_fence: false,
+            is_continuous: false,
+            unfenced: 0,
             dirty: Dirty::default(),
             is_requested: false,
             is_first_served: false,
@@ -443,16 +522,35 @@ impl Session {
         }
     }
 
-    async fn run<W: AsyncWrite + Unpin>(
+    /// Sends `message` whole, or in pieces of [`MAX_PIECE`] when larger.
+    async fn send(&self, message: Vec<u8>) -> io::Result<()> {
+        let pieces = match message.len() > MAX_PIECE {
+            true => message.chunks(MAX_PIECE).map(<[u8]>::to_vec).collect(),
+            false => vec![message],
+        };
+        for piece in pieces {
+            self.out
+                .send(piece)
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        }
+        Ok(())
+    }
+
+    async fn run(
         &mut self,
         messages: &mut mpsc::Receiver<io::Result<ClientMessage>>,
-        writer: &mut W,
     ) -> io::Result<()> {
         loop {
-            if self.is_requested && self.has_update() {
+            let may_send =
+                self.is_requested || (self.is_continuous && self.unfenced < MAX_UNFENCED);
+            if may_send && self.has_update() {
                 let update = self.update();
-                writer.write_all(&update).await?;
-                writer.flush().await?;
+                self.send(update).await?;
+                if self.is_continuous && self.can_fence {
+                    self.unfenced += 1;
+                    self.send(fence(FENCE_REQUEST | FENCE_FLAGS, &[1])).await?;
+                }
             }
             tokio::select! {
                 message = messages.recv() => match message {
@@ -539,6 +637,18 @@ impl Session {
                 self.can_extended_resize = encodings.contains(&ENC_EXTENDED_DESKTOP_SIZE);
                 self.can_cursor = encodings.contains(&ENC_CURSOR);
                 self.can_qemu_key = encodings.contains(&ENC_QEMU_KEY);
+                self.quality = encodings
+                    .iter()
+                    .find(|e| (ENC_QUALITY_0..=ENC_QUALITY_9).contains(*e))
+                    .map(|level| (level - ENC_QUALITY_0) as usize);
+                if encodings.contains(&ENC_CONTINUOUS_UPDATES) && !self.can_continuous {
+                    self.can_continuous = true;
+                    self.send(vec![MSG_END_OF_CONTINUOUS_UPDATES]).await?;
+                }
+                if encodings.contains(&ENC_FENCE) && !self.can_fence {
+                    self.can_fence = true;
+                    self.send(fence(FENCE_REQUEST | FENCE_FLAGS, &[])).await?;
+                }
                 // Tell a client that can follow resizes the screen it has.
                 if self.can_extended_resize && !self.is_first_served {
                     self.resize = Some((0, 0));
@@ -570,6 +680,23 @@ impl Session {
                 }
             }
             ClientMessage::Pointer { buttons, x, y } => self.pointer(buttons, x, y).await,
+            ClientMessage::EnableContinuousUpdates { is_enabled, rect } => {
+                if !self.can_continuous {
+                    return Err(invalid("continuous updates were not offered"));
+                }
+                self.is_continuous = is_enabled;
+                match is_enabled {
+                    true => self.dirty.add(rect),
+                    false => self.send(vec![MSG_END_OF_CONTINUOUS_UPDATES]).await?,
+                }
+            }
+            ClientMessage::Fence { flags, payload } => {
+                if flags & FENCE_REQUEST != 0 {
+                    self.send(fence(flags & FENCE_FLAGS, &payload)).await?;
+                } else if !payload.is_empty() {
+                    self.unfenced = self.unfenced.saturating_sub(1);
+                }
+            }
             ClientMessage::SetDesktopSize { width, height } => {
                 let (width, height) = (u32::from(width), u32::from(height));
                 let status = if self.access != Access::Control {
@@ -652,29 +779,32 @@ impl Session {
     /// One FramebufferUpdate with everything the client is owed.
     fn update(&mut self) -> Vec<u8> {
         self.is_requested = false;
-        let mut rects: Vec<Vec<u8>> = Vec::new();
+        let mut out = vec![0, 0, 0, 0];
+        let mut count = 0u16;
         if self.can_qemu_key && !self.is_qemu_key_acked {
             self.is_qemu_key_acked = true;
-            rects.push(header(Rect::default(), ENC_QEMU_KEY));
+            out.extend_from_slice(&header(Rect::default(), ENC_QEMU_KEY));
+            count += 1;
         }
         if self.is_cursor_stale && self.can_cursor {
             self.is_cursor_stale = false;
-            rects.push(self.cursor());
+            out.extend_from_slice(&self.cursor());
+            count += 1;
         }
         // A size change ends its update: the client resizes, and the whole
         // frame follows in the next.
         if let Some((reason, status)) = self.resize.take() {
-            rects.push(self.size_rect(reason, status));
+            out.extend_from_slice(&self.size_rect(reason, status));
             self.dirty_all();
             self.is_requested = true;
-            return finish(rects);
+            return finish(out, count + 1);
         }
         self.is_first_served = true;
         let (width, height) = self.size;
         for rect in self.dirty.take(width, height) {
-            self.encode(rect, &mut rects);
+            count = count.saturating_add(self.encode(rect, &mut out));
         }
-        finish(rects)
+        finish(out, count)
     }
 
     fn size_rect(&self, reason: u16, status: u16) -> Vec<u8> {
@@ -759,42 +889,42 @@ impl Session {
             .collect()
     }
 
-    fn encode(&mut self, rect: Rect, rects: &mut Vec<Vec<u8>>) {
-        match self.encoding {
+    /// Appends `rect` to `out` in the client's encoding, as however many
+    /// rectangles that takes, and returns how many.
+    fn encode(&mut self, rect: Rect, out: &mut Vec<u8>) -> u16 {
+        let parts = match self.encoding {
             ENC_TIGHT => {
                 let rows = (TIGHT_MAX_PIXELS / rect.width.min(TIGHT_MAX_WIDTH)).max(1);
-                for part in split(rect, TIGHT_MAX_WIDTH, rows) {
-                    let pixels = self.pixels(part);
-                    rects.push(self.tight(part, &pixels));
-                }
+                split(rect, TIGHT_MAX_WIDTH, rows)
             }
-            ENC_ZRLE => {
-                for part in split(rect, 1024, 1024) {
-                    let pixels = self.pixels(part);
-                    rects.push(self.zrle(part, &pixels));
-                }
-            }
-            _ => {
-                for part in split(rect, 1024, 64) {
-                    let pixels = self.pixels(part);
-                    let mut out = header(part, ENC_RAW);
+            ENC_ZRLE => split(rect, 1024, 1024),
+            _ => split(rect, 1024, 64),
+        };
+        for part in &parts {
+            let pixels = self.pixels(*part);
+            match self.encoding {
+                ENC_TIGHT => self.tight(*part, &pixels, out),
+                ENC_ZRLE => self.zrle(*part, &pixels, out),
+                _ => {
+                    out.extend_from_slice(&header(*part, ENC_RAW));
                     for px in pixels {
-                        self.format.put(px, &mut out);
+                        self.format.put(px, out);
                     }
-                    rects.push(out);
                 }
             }
         }
+        parts.len() as u16
     }
 
-    fn tight(&mut self, rect: Rect, pixels: &[[u8; 3]]) -> Vec<u8> {
-        let mut out = header(rect, ENC_TIGHT);
+    fn tight(&mut self, rect: Rect, pixels: &[[u8; 3]], out: &mut Vec<u8>) {
+        out.extend_from_slice(&header(rect, ENC_TIGHT));
         let format = self.format;
         let level = self.compression;
+        let quality = self.quality;
         if pixels.iter().all(|px| *px == pixels[0]) {
             out.push(0x80);
-            format.put_tight(pixels[0], &mut out);
-            return out;
+            format.put_tight(pixels[0], out);
+            return;
         }
         let streams = self.tight.get_or_insert_with(|| {
             [
@@ -809,7 +939,7 @@ impl Session {
                 out.push(1);
                 out.push((colours.len() - 1) as u8);
                 for colour in &colours {
-                    format.put_tight(*colour, &mut out);
+                    format.put_tight(*colour, out);
                 }
                 if colours.len() == 2 {
                     for row in indices.chunks(rect.width as usize) {
@@ -826,6 +956,14 @@ impl Session {
                 }
                 1
             }
+            None if let Some(level) = quality
+                && format.bits >= 16 =>
+            {
+                out.push(0x90);
+                let (quality, is_subsampled) = JPEG_QUALITY[level];
+                put_compact(&jpeg(rect, pixels, quality, is_subsampled), out);
+                return;
+            }
             None => {
                 out.push(0);
                 for px in pixels {
@@ -836,22 +974,12 @@ impl Session {
         };
         if data.len() < 12 {
             out.extend_from_slice(&data);
-            return out;
+            return;
         }
-        let compressed = deflate(&mut streams[stream], &data);
-        let len = compressed.len();
-        out.push((len & 0x7f) as u8 | if len > 0x7f { 0x80 } else { 0 });
-        if len > 0x7f {
-            out.push(((len >> 7) & 0x7f) as u8 | if len > 0x3fff { 0x80 } else { 0 });
-            if len > 0x3fff {
-                out.push((len >> 14) as u8);
-            }
-        }
-        out.extend_from_slice(&compressed);
-        out
+        put_compact(&deflate(&mut streams[stream], &data), out);
     }
 
-    fn zrle(&mut self, rect: Rect, pixels: &[[u8; 3]]) -> Vec<u8> {
+    fn zrle(&mut self, rect: Rect, pixels: &[[u8; 3]], out: &mut Vec<u8>) {
         let format = self.format;
         let level = self.compression;
         let width = rect.width as usize;
@@ -908,11 +1036,51 @@ impl Session {
             .zrle
             .get_or_insert_with(|| Compress::new(Compression::new(level), true));
         let compressed = deflate(stream, &data);
-        let mut out = header(rect, ENC_ZRLE);
+        out.extend_from_slice(&header(rect, ENC_ZRLE));
         out.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
         out.extend_from_slice(&compressed);
-        out
     }
+}
+
+/// Tight's compact length, then `data`.
+fn put_compact(data: &[u8], out: &mut Vec<u8>) {
+    let len = data.len();
+    out.push((len & 0x7f) as u8 | if len > 0x7f { 0x80 } else { 0 });
+    if len > 0x7f {
+        out.push(((len >> 7) & 0x7f) as u8 | if len > 0x3fff { 0x80 } else { 0 });
+        if len > 0x3fff {
+            out.push((len >> 14) as u8);
+        }
+    }
+    out.extend_from_slice(data);
+}
+
+fn jpeg(rect: Rect, pixels: &[[u8; 3]], quality: u8, is_subsampled: bool) -> Vec<u8> {
+    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out, quality);
+    encoder.set_sampling_factor(match is_subsampled {
+        true => SamplingFactor::R_4_2_0,
+        false => SamplingFactor::R_4_4_4,
+    });
+    encoder
+        .encode(
+            pixels.as_flattened(),
+            rect.width as u16,
+            rect.height as u16,
+            ColorType::Rgb,
+        )
+        .expect("encoding a JPEG to memory");
+    out
+}
+
+fn fence(flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![MSG_FENCE, 0, 0, 0];
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.push(payload.len() as u8);
+    out.extend_from_slice(payload);
+    out
 }
 
 fn header(rect: Rect, encoding: i32) -> Vec<u8> {
@@ -924,13 +1092,10 @@ fn header(rect: Rect, encoding: i32) -> Vec<u8> {
     out
 }
 
-fn finish(rects: Vec<Vec<u8>>) -> Vec<u8> {
-    let mut out = vec![0, 0];
-    out.extend_from_slice(&(rects.len() as u16).to_be_bytes());
-    for rect in rects {
-        out.extend_from_slice(&rect);
-    }
-    out
+/// Fills in the rectangle count of an update built after its header.
+fn finish(mut update: Vec<u8>, count: u16) -> Vec<u8> {
+    update[2..4].copy_from_slice(&count.to_be_bytes());
+    update
 }
 
 fn split(rect: Rect, max_width: u32, max_height: u32) -> Vec<Rect> {
@@ -1178,6 +1343,26 @@ mod tests {
             Some((vec![[0, 0, 0], [1, 1, 1]], vec![0, 1, 0]))
         );
         assert_eq!(palette(&pixels, 1), None);
+    }
+
+    #[test]
+    fn tight_lengths_are_compact_and_jpegs_whole() {
+        let mut out = Vec::new();
+        put_compact(&[7; 10], &mut out);
+        assert_eq!(&out[..2], &[10, 7]);
+        out.clear();
+        put_compact(&vec![0; 0x4001], &mut out);
+        assert_eq!(&out[..3], &[0x81, 0x80, 1]);
+        let pixels: Vec<[u8; 3]> = (0..64u32 * 32)
+            .map(|i| [i as u8, (i >> 3) as u8, 9])
+            .collect();
+        let jpeg = jpeg(Rect::new(0, 0, 64, 32), &pixels, 62, true);
+        assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xff, 0xd9]);
+        assert_eq!(
+            fence(FENCE_REQUEST | 1, &[5]),
+            [248, 0, 0, 0, 0x80, 0, 0, 1, 1, 5]
+        );
     }
 
     #[test]

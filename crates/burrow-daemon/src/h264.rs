@@ -362,19 +362,7 @@ impl Session {
     }
 
     fn add_dirty(&mut self, rect: Rect) {
-        if rect.is_empty() || self.dirty.iter().any(|held| held.union(&rect) == *held) {
-            return;
-        }
-        self.dirty.retain(|held| rect.union(held) != rect);
-        self.dirty.push(rect);
-        if self.dirty.len() > MAX_DIRTY {
-            let bounds = self
-                .dirty
-                .iter()
-                .skip(1)
-                .fold(self.dirty[0], |a, b| a.union(b));
-            self.dirty = vec![bounds];
-        }
+        burrow_display::add_damage(&mut self.dirty, rect, MAX_DIRTY);
     }
 
     async fn set_frame(&mut self, frame: Option<Arc<Frame>>) -> io::Result<()> {

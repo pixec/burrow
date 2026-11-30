@@ -214,7 +214,12 @@ async fn relay(socket: TcpStream, grant: api::AccessGrant, insecure: bool) -> an
         while let Some(message) = output.next().await {
             let data = message?.data;
             match is_websocket {
-                true => writer.write_all(&ws_frame(0x2, &data)).await?,
+                true => {
+                    let head = ws_head(0x2, data.len());
+                    writer
+                        .write_all_buf(&mut bytes::Buf::chain(&head[..], &data[..]))
+                        .await?
+                }
                 false => writer.write_all(&data).await?,
             }
         }
@@ -337,9 +342,16 @@ async fn next_frame<R: AsyncRead + Unpin>(reader: &mut R) -> anyhow::Result<Opti
 }
 
 fn ws_frame(opcode: u8, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 10);
+    let mut out = ws_head(opcode, data.len());
+    out.extend_from_slice(data);
+    out
+}
+
+/// A WebSocket frame's header, for `len` bytes of payload.
+fn ws_head(opcode: u8, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
     out.push(0x80 | opcode);
-    match data.len() {
+    match len {
         n if n < 126 => out.push(n as u8),
         n if n <= 0xffff => {
             out.push(126);
@@ -350,7 +362,6 @@ fn ws_frame(opcode: u8, data: &[u8]) -> Vec<u8> {
             out.extend_from_slice(&(n as u64).to_be_bytes());
         }
     }
-    out.extend_from_slice(data);
     out
 }
 

@@ -45,6 +45,8 @@ rustls = { workspace = true }
 serde = { workspace = true }
 futures = { workspace = true }
 flate2 = { workspace = true }
+# Tight's JPEG rectangles. Pure Rust, MIT or Apache-2.0.
+jpeg-encoder = "0.7"
 memchr = { workspace = true }
 tar = { workspace = true }
 tracing-subscriber = { workspace = true }

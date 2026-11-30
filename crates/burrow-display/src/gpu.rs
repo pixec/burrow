@@ -34,6 +34,8 @@ pub const MAX_BACKING_ENTRIES: usize = 1 << 18;
 pub const MAX_REQUEST: usize = HDR + 8 + (1 << 16) * 16;
 
 const BPP: u32 = 4;
+/// Damage rectangles kept apart in one notice before they merge.
+pub const MAX_DAMAGE: usize = 16;
 const CURSOR_DIM: u32 = 64;
 const HDR: usize = 24;
 const FLAG_FENCE: u32 = 1;
@@ -258,6 +260,9 @@ pub struct Gpu<S: Surface = HeapSurface> {
     cursor_hot: (u32, u32),
     is_subscribed: bool,
     shadow: Option<(S, Mode)>,
+    /// What transfers changed in the shadow since it was last flushed, in
+    /// resource pixels.
+    changed: Vec<Rect>,
     /// Asked for by the host since the device last serviced it.
     pending: Pending,
     notices: VecDeque<Notice>,
@@ -285,6 +290,7 @@ impl<S: Surface> Gpu<S> {
             cursor_hot: (0, 0),
             is_subscribed: false,
             shadow: None,
+            changed: Vec::new(),
             pending: Pending::default(),
             notices: VecDeque::new(),
         }
@@ -702,14 +708,37 @@ impl<S: Surface> Gpu<S> {
             return resp::OK_NODATA;
         };
         // The shadow mirrors the whole resource, so rows land where they are
-        // in it.
+        // in it. Each row is compared with what it replaces, so damage covers
+        // only the pixels that changed, however much the guest transfers.
         let pixels = surface.pixels();
+        let mut fresh = vec![0u8; row as usize];
+        let mut band: Option<Rect> = None;
         for h in 0..rect.height {
             let src = offset + stride * u64::from(h);
             let dst = (u64::from(rect.y + h) * stride + u64::from(rect.x * BPP)) as usize;
-            if !resource.read(mem, src, &mut pixels[dst..dst + row as usize]) {
+            if !resource.read(mem, src, &mut fresh) {
                 return resp::ERR_UNSPEC;
             }
+            let held = &mut pixels[dst..dst + row as usize];
+            let first = held.iter().zip(&fresh).position(|(a, b)| a != b);
+            let Some(first) = first else {
+                if let Some(done) = band.take() {
+                    crate::add_damage(&mut self.changed, done, MAX_DAMAGE);
+                }
+                continue;
+            };
+            let last = held
+                .iter()
+                .zip(&fresh)
+                .rposition(|(a, b)| a != b)
+                .unwrap_or(first);
+            held.copy_from_slice(&fresh);
+            let (x0, x1) = (first as u32 / BPP, last as u32 / BPP + 1);
+            let span = Rect::new(rect.x + x0, rect.y + h, x1 - x0, 1);
+            band = Some(band.map_or(span, |b| b.union(&span)));
+        }
+        if let Some(done) = band {
+            crate::add_damage(&mut self.changed, done, MAX_DAMAGE);
         }
         resp::OK_NODATA
     }
@@ -723,14 +752,26 @@ impl<S: Surface> Gpu<S> {
         }
         if let Some(scanout) = self.scanout.filter(|s| s.resource_id == id)
             && self.shadow.is_some()
-            && let Some(damage) = rect.intersect(&scanout.rect)
+            && let Some(flushed) = rect.intersect(&scanout.rect)
         {
-            self.notify(Notice::Damage(vec![Rect::new(
-                damage.x - scanout.rect.x,
-                damage.y - scanout.rect.y,
-                damage.width,
-                damage.height,
-            )]));
+            let damage: Vec<Rect> = self
+                .changed
+                .iter()
+                .filter_map(|changed| changed.intersect(&flushed))
+                .map(|d| {
+                    Rect::new(
+                        d.x - scanout.rect.x,
+                        d.y - scanout.rect.y,
+                        d.width,
+                        d.height,
+                    )
+                })
+                .collect();
+            self.changed
+                .retain(|changed| changed.union(&flushed) != flushed);
+            if !damage.is_empty() {
+                self.notify(Notice::Damage(damage));
+            }
         }
         resp::OK_NODATA
     }
@@ -760,6 +801,7 @@ impl<S: Surface> Gpu<S> {
         if !is_reusable {
             self.shadow = S::alloc(len).ok().map(|surface| (surface, mode));
         }
+        self.changed.clear();
         if let Some((surface, _)) = self.shadow.as_mut() {
             // Backing too short for the frame shows as black where it runs
             // out.
@@ -793,8 +835,9 @@ impl<S: Surface> Gpu<S> {
                 .retain(|n| !matches!(n, Notice::Mode(_) | Notice::Damage(_) | Notice::Disabled)),
             Notice::Damage(ref rects) => {
                 if let Some(Notice::Damage(queued)) = self.notices.back_mut() {
-                    let merged = rects.iter().fold(queued[0], |acc, r| acc.union(r));
-                    *queued = vec![merged];
+                    for rect in rects {
+                        crate::add_damage(queued, *rect, MAX_DAMAGE);
+                    }
                     return;
                 }
             }
@@ -1199,7 +1242,20 @@ mod tests {
         assert_eq!(&gpu.surface().unwrap().0.0[20..24], &[9, 9, 9, 9]);
         assert_eq!(
             gpu.take_notices(),
-            vec![Notice::Damage(vec![Rect::new(1, 0, 3, 2)])]
+            vec![Notice::Damage(vec![Rect::new(1, 1, 1, 1)])]
+        );
+
+        // A whole-frame transfer and flush reports only what changed, and an
+        // unchanged one nothing.
+        mem.0[0x100..0x104].copy_from_slice(&[7, 7, 7, 7]);
+        let whole = req(cmd::TRANSFER_TO_HOST_2D, &[0, 0, 4, 2, 0, 0, 1, 0]);
+        code(&mut gpu, &mem, &whole);
+        code(&mut gpu, &mem, &req(cmd::RESOURCE_FLUSH, &[0, 0, 4, 2, 1]));
+        code(&mut gpu, &mem, &whole);
+        code(&mut gpu, &mem, &req(cmd::RESOURCE_FLUSH, &[0, 0, 4, 2, 1]));
+        assert_eq!(
+            gpu.take_notices(),
+            vec![Notice::Damage(vec![Rect::new(0, 1, 1, 1)])]
         );
 
         gpu.unsubscribe();

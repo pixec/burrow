@@ -105,6 +105,20 @@ impl Rect {
     }
 }
 
+/// Adds `rect` to the damage in `rects`, kept apart from the rest unless one
+/// holds the other, and merged into their bounds past `max`.
+pub fn add_damage(rects: &mut Vec<Rect>, rect: Rect, max: usize) {
+    if rect.is_empty() || rects.iter().any(|held| held.union(&rect) == *held) {
+        return;
+    }
+    rects.retain(|held| rect.union(held) != rect);
+    rects.push(rect);
+    if rects.len() > max {
+        let bounds = rects.iter().skip(1).fold(rects[0], |a, b| a.union(b));
+        *rects = vec![bounds];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +133,21 @@ mod tests {
         assert!(a.fits(100, 50));
         assert!(!a.fits(99, 50));
         assert!(!Rect::new(u32::MAX, 0, 2, 1).fits(u32::MAX, 1));
+    }
+
+    #[test]
+    fn damage_is_kept_apart_until_there_is_too_much_of_it() {
+        let mut rects = Vec::new();
+        add_damage(&mut rects, Rect::new(0, 0, 10, 10), 4);
+        add_damage(&mut rects, Rect::new(2, 2, 3, 3), 4);
+        add_damage(&mut rects, Rect::new(50, 50, 10, 10), 4);
+        assert_eq!(rects.len(), 2);
+        add_damage(&mut rects, Rect::new(0, 0, 100, 100), 4);
+        assert_eq!(rects, [Rect::new(0, 0, 100, 100)]);
+        for i in 0..4 {
+            add_damage(&mut rects, Rect::new(200 + i * 2, 0, 1, 1), 4);
+        }
+        assert_eq!(rects, [Rect::new(0, 0, 207, 100)]);
     }
 
     #[test]

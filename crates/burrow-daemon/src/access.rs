@@ -564,12 +564,14 @@ fn relay_rfb(
     access: crate::rfb::Access,
     name: String,
 ) -> impl Stream<Item = Result<api::DisplayOutput, Status>> + Send + 'static {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
 
-    let (server, client) = tokio::io::duplex(256 * 1024);
-    let (mut from_server, mut to_server) = tokio::io::split(client);
+    // What the client sends is small and goes through a pipe; each server
+    // message goes out whole as one stream message.
+    let (from_client, mut to_server) = tokio::io::duplex(64 * 1024);
+    let (to_client, from_session) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move {
-        if let Err(err) = crate::rfb::serve(server, viewer, access, &name).await {
+        if let Err(err) = crate::rfb::serve(from_client, to_client, viewer, access, &name).await {
             tracing::debug!(%err, "display session ended");
         }
     });
@@ -584,15 +586,8 @@ fn relay_rfb(
         }
         let _ = to_server.shutdown().await;
     });
-    async_stream::stream! {
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match from_server.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => yield Ok(api::DisplayOutput { data: buf[..n].to_vec() }),
-            }
-        }
-    }
+    tokio_stream::wrappers::ReceiverStream::new(from_session)
+        .map(|data| Ok(api::DisplayOutput { data }))
 }
 
 #[cfg(test)]
