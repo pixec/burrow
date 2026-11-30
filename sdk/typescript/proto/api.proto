@@ -52,8 +52,7 @@ service Burrow {
   // Change a sandbox's network bandwidth limits: live under Firecracker, and
   // when its VM next starts or resumes under Cloud Hypervisor.
   rpc UpdateBandwidth(UpdateBandwidthRequest) returns (UpdateBandwidthResponse);
-  // Change a sandbox's disk I/O limits: live under Firecracker, and when its
-  // VM next starts or resumes under Cloud Hypervisor.
+  // Change a sandbox's disk I/O limits, live on a running sandbox.
   rpc UpdateDiskIo(UpdateDiskIoRequest) returns (UpdateDiskIoResponse);
   // Create a sandbox from another's current state, on the source's node.
   rpc ForkSandbox(ForkSandboxRequest) returns (burrow.common.v1.Sandbox);
@@ -1003,15 +1002,11 @@ message UpdateDiskIoRequest {
   burrow.common.v1.DiskIoPolicy disk_io = 2;
 }
 
-// `change` is LIVE for a running Firecracker sandbox, NEXT_BOOT for one that
-// is not running, and PENDING for a running Cloud Hypervisor sandbox, whose
-// VMM cannot change a limit while it runs: `sandbox.policy.disk_io` holds the
-// new limits from now on, and its VM takes them when it next starts or
-// resumes. `reason` says so.
+// `change` is LIVE for a running sandbox and NEXT_BOOT for one that is not
+// running, whose VM takes the limits when it next starts or resumes.
 message UpdateDiskIoResponse {
   burrow.common.v1.Sandbox sandbox = 1;
   ResourceChange change = 2;
-  string reason = 3;
 }
 
 // What became of the host limits of an UpdateResourcesRequest, all of which

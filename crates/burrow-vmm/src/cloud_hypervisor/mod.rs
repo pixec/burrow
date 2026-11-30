@@ -596,6 +596,27 @@ impl Machine for ChVm {
             .await
     }
 
+    /// Gives every disk the VM has, attached at boot or since, new buckets.
+    async fn set_disk_io(&mut self, disk_io: &burrow_common::diskio::DiskIo) -> Result<()> {
+        let info: Value = self.api.get_json("/api/v1/vm.info").await?;
+        let limiter = config::rate_limiter(disk_io);
+        for id in info["config"]["disks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|disk| disk["id"].as_str())
+        {
+            self.api
+                .put(
+                    "/api/v1/vm.update-disk-rate-limiter",
+                    &json!({ "id": id, "rate_limiter_config": limiter }),
+                )
+                .await?;
+        }
+        self.disk_io = *disk_io;
+        Ok(())
+    }
+
     /// Hotplugs or unplugs vCPUs.
     async fn resize_vcpus(&self, vcpus: u32) -> Result<()> {
         self.api

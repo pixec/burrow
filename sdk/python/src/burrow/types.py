@@ -70,13 +70,10 @@ class DiskIoPolicy:
 
 @dataclass
 class DiskIoUpdate:
-    """What `Sandbox.update_disk_io` did: "live" on a running Firecracker
-    sandbox, "next_boot" on one that is not running, "pending" on a running
-    Cloud Hypervisor sandbox, which takes the limits when its VM next starts
-    or resumes, or "unchanged"."""
+    """What `Sandbox.update_disk_io` did: "live" on a running sandbox,
+    "next_boot" on one that is not running, or "unchanged"."""
 
     change: str
-    reason: str = ""
 
 
 @dataclass

@@ -1762,10 +1762,9 @@ export class Sandbox {
    * omitted is left as it is, except that a rate without a burst takes the
    * default burst for that rate.
    *
-   * A running Firecracker sandbox takes the change at once (`live`); a running
-   * Cloud Hypervisor sandbox when its VM next starts or resumes (`pending`,
-   * with the reason). A value above the node's maximum throws
-   * `invalid_argument`, as does any limit on a macOS sandbox.
+   * A running sandbox takes the change at once (`live`). A value above the
+   * node's maximum throws `invalid_argument`, as does any limit on a macOS
+   * sandbox.
    *
    * ```ts
    * await sandbox.updateDiskIo({ bytesPerSec: 100_000_000, opsPerSec: 2000 });
@@ -1782,10 +1781,7 @@ export class Sandbox {
     }
     const raw = await this.call<any>("UpdateDiskIo", { sandboxId: this.id, diskIo }, options);
     if (raw.sandbox) this.info = toSandboxInfo(raw.sandbox);
-    return {
-      change: enumOf(raw.change, "RESOURCE_CHANGE_", RESOURCE_CHANGES),
-      reason: raw.reason ?? "",
-    };
+    return { change: enumOf(raw.change, "RESOURCE_CHANGE_", RESOURCE_CHANGES) };
   }
 
   /** Replaces the sandbox's tags. An empty map clears them. */

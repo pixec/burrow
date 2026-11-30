@@ -1300,14 +1300,13 @@ impl NodeService for NodeApi {
                 "name bytes_per_sec, burst_bytes, ops_per_sec or burst_ops",
             ));
         };
-        let (sandbox, change, reason) = self
+        let (sandbox, change) = self
             .sandboxes
             .update_disk_io(&req.sandbox_id, disk_io)
             .await?;
         Ok(Response::new(api::UpdateDiskIoResponse {
             sandbox: Some(redact_secrets(sandbox)),
             change: change as i32,
-            reason,
         }))
     }
 

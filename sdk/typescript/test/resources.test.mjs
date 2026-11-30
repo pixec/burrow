@@ -231,7 +231,7 @@ test("a disk I/O update sends only what it names", async () => {
   const updated = await sandbox.updateDiskIo({ bytesPerSec: 100_000_000 });
   assert.equal(calls[0].method, "UpdateDiskIo");
   assert.deepEqual(calls[0].request.diskIo, { bytesPerSec: 100_000_000 });
-  assert.deepEqual(updated, { change: "live", reason: "" });
+  assert.deepEqual(updated, { change: "live" });
   assert.deepEqual(sandbox.info.policy.diskIo, {
     bytesPerSec: 100_000_000,
     burstBytes: 50_000_000,

@@ -2933,6 +2933,7 @@ impl RunningSandbox {
         crate::keys::installed()
             .prepare(self.id(), &mut sealed)
             .await?;
+        let deferred = crate::diskio::defer(&mut sealed);
         let mut vm = Vm::boot(sealed)
             .await
             .map_err(|err| Status::internal(format!("boot failed: {err}")))?;
@@ -2959,6 +2960,10 @@ impl RunningSandbox {
             let reason = no_agent_reason(&mut vm, failure).await;
             let _ = vm.kill().await;
             return Err(Status::internal(reason));
+        }
+        if let Err(err) = crate::diskio::apply(&mut vm, &deferred).await {
+            let _ = vm.kill().await;
+            return Err(err);
         }
         start_cpu_cap(&vm, &spec.limits, self.id());
         self.handshake.send_replace(Handshake::Done);
@@ -6707,13 +6712,13 @@ impl SandboxManager {
     }
 
     /// Changes a sandbox's disk I/O limits: on every drive of its running VM
-    /// at once where the hypervisor can, otherwise for its VM's next start or
-    /// restore, which describes the drives from the record.
+    /// at once, otherwise for its VM's next start or restore, which describes
+    /// the drives from the record.
     pub async fn update_disk_io(
         &self,
         sandbox_id: &str,
         requested: common::DiskIoPolicy,
-    ) -> Result<(common::Sandbox, ResourceChange, String), Status> {
+    ) -> Result<(common::Sandbox, ResourceChange), Status> {
         self.require_settled(sandbox_id)?;
         let sandbox = self.get(sandbox_id).await?;
         let current = crate::diskio::of(sandbox.base_record.lock().unwrap().policy.as_ref());
@@ -6723,23 +6728,17 @@ impl SandboxManager {
             .update(&requested, current, sandbox.hypervisor)?;
         let next = crate::diskio::limits(Some(&resolved));
         if next == current {
-            return Ok((sandbox.record(), ResourceChange::Unchanged, String::new()));
+            return Ok((sandbox.record(), ResourceChange::Unchanged));
         }
         let mut slot = sandbox.vm.lock().await;
-        let (change, reason) = match slot.as_mut() {
-            Some(vm) if vm.capabilities().is_live_disk_io_supported => {
+        let change = match slot.as_mut() {
+            Some(vm) => {
                 vm.set_disk_io(&next).await.map_err(|err| {
                     Status::internal(format!("the VMM refused the new limits: {err}"))
                 })?;
-                (ResourceChange::Live, String::new())
+                ResourceChange::Live
             }
-            Some(_) => (
-                ResourceChange::Pending,
-                "Cloud Hypervisor cannot change a running VM's limits; the sandbox takes them \
-                 when its VM next starts or resumes"
-                    .to_string(),
-            ),
-            None => (ResourceChange::NextBoot, String::new()),
+            None => ResourceChange::NextBoot,
         };
         sandbox.spec.lock().unwrap().devices.disk_io = next;
         sandbox
@@ -6758,7 +6757,7 @@ impl SandboxManager {
             change = change.as_str_name(),
             "disk I/O limits updated"
         );
-        Ok((sandbox.record(), change, reason))
+        Ok((sandbox.record(), change))
     }
 
     /// Changes a sandbox's vCPUs, memory and root disk, each as far as its
@@ -9784,7 +9783,7 @@ impl SandboxManager {
             launched
                 .load(true)
                 .await
-                .map(|vm| (vm, boot_spec))
+                .map(|vm| (vm, boot_spec, Default::default()))
                 .map_err(|err| {
                     self.discard_unrestorable_warm(snapshot, &template, &workdir, hypervisor, &err);
                     Status::internal(format!("warm restore failed: {err}"))
@@ -9870,6 +9869,10 @@ impl SandboxManager {
             }
             record_working_set(&mut spec, self.config.object_store.is_some());
             phases.mark("spec");
+            let deferred = match is_warm {
+                true => Default::default(),
+                false => crate::diskio::defer(&mut spec),
+            };
             match is_warm {
                 true => Vm::restore(spec, true).await.map_err(|err| {
                     if let Some(snapshot) = &warm {
@@ -9883,17 +9886,17 @@ impl SandboxManager {
                     .await
                     .map_err(|err| Status::internal(format!("boot failed: {err}"))),
             }
-            .map(|vm| (vm, boot_spec))
+            .map(|vm| (vm, boot_spec, deferred))
         };
         let from_warm = is_warm;
         let started = std::time::Instant::now();
-        let boot_spec = match started_vm {
-            Ok((vm, boot_spec)) => {
+        let (boot_spec, deferred_disk_io) = match started_vm {
+            Ok((vm, boot_spec, deferred)) => {
                 guard.vm = Some(vm);
                 if from_warm {
                     self.restored_warm(&workdir, hypervisor);
                 }
-                boot_spec
+                (boot_spec, deferred)
             }
             Err(err) => return Err(guard.fail(err).await),
         };
@@ -10037,6 +10040,9 @@ impl SandboxManager {
                     return Err(guard.fail(Status::internal(reason)).await);
                 }
             };
+            if let Err(err) = crate::diskio::apply(guard.vm_mut(), &deferred_disk_io).await {
+                return Err(guard.fail(err).await);
+            }
             start_cpu_cap(guard.vm(), &boot_spec.limits, &id);
             (
                 settled(),

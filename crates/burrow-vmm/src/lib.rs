@@ -414,7 +414,7 @@ impl Vm {
     }
 
     /// Gives every drive of the running guest new token buckets. Only where
-    /// [`Capabilities::is_live_disk_io_supported`].
+    /// [`Capabilities::is_disk_io_limited`].
     pub async fn set_disk_io(&mut self, disk_io: &burrow_common::diskio::DiskIo) -> Result<()> {
         dispatch!(self, vm => vm.set_disk_io(disk_io).await)
     }

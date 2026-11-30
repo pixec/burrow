@@ -548,8 +548,7 @@ class BurrowServicer:
         raise NotImplementedError('Method not implemented!')
 
     def UpdateDiskIo(self, request, context):
-        """Change a sandbox's disk I/O limits: live under Firecracker, and when its
-        VM next starts or resumes under Cloud Hypervisor.
+        """Change a sandbox's disk I/O limits, live on a running sandbox.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

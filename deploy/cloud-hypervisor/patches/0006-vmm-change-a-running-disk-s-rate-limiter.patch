@@ -1,0 +1,360 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pixec <noreply@pixec.net>
+Subject: [PATCH 6/6] vmm: change a running disk's rate limiter
+
+---
+diff --git a/rate_limiter/src/group.rs b/rate_limiter/src/group.rs
+--- a/rate_limiter/src/group.rs
++++ b/rate_limiter/src/group.rs
+@@ -14,7 +14,7 @@
+ use thiserror::Error;
+ use vmm_sys_util::eventfd::EventFd;
+ 
+-use crate::{RateLimiter, TokenType};
++use crate::{BucketUpdate, RateLimiter, TokenType};
+ 
+ /// Errors associated with rate-limiter group.
+ #[derive(Debug, Error)]
+@@ -209,6 +209,11 @@
+         })
+     }
+ 
++    /// Replaces the group's buckets while its consumers run.
++    pub fn update_buckets(&self, bytes: BucketUpdate, ops: BucketUpdate) {
++        self.inner.rate_limiter.update_buckets(bytes, ops);
++    }
++
+     /// Create a new RateLimiterGroupHandle.
+     pub fn new_handle(&self) -> result::Result<RateLimiterGroupHandle, Error> {
+         RateLimiterGroupHandle::new(Arc::clone(&self.inner))
+diff --git a/rate_limiter/src/lib.rs b/rate_limiter/src/lib.rs
+--- a/rate_limiter/src/lib.rs
++++ b/rate_limiter/src/lib.rs
+@@ -528,8 +528,8 @@
+ 
+     /// Updates the parameters of the token buckets associated with this RateLimiter.
+     // TODO: Please note that, right now, the buckets become full after being updated.
+-    pub fn update_buckets(&mut self, bytes: BucketUpdate, ops: BucketUpdate) {
+-        let guard = self.inner.get_mut().unwrap();
++    pub fn update_buckets(&self, bytes: BucketUpdate, ops: BucketUpdate) {
++        let mut guard = self.inner.lock().unwrap();
+         match bytes {
+             BucketUpdate::Disabled => guard.bandwidth = None,
+             BucketUpdate::Update(tb) => guard.bandwidth = Some(tb),
+diff --git a/virtio-devices/src/block.rs b/virtio-devices/src/block.rs
+--- a/virtio-devices/src/block.rs
++++ b/virtio-devices/src/block.rs
+@@ -32,7 +32,7 @@
+ };
+ use event_monitor::event;
+ use log::{debug, error, info, warn};
+-use rate_limiter::TokenType;
++use rate_limiter::{BucketUpdate, TokenBucket, TokenType};
+ use rate_limiter::group::{RateLimiterGroup, RateLimiterGroupHandle};
+ use seccompiler::SeccompAction;
+ use serde::{Deserialize, Serialize};
+@@ -53,7 +53,7 @@
+ };
+ use crate::device::ActivationContext;
+ use crate::seccomp_filters::Thread;
+-use crate::{GuestMemoryMmap, VirtioInterrupt};
++use crate::{GuestMemoryMmap, RateLimiterConfig, TokenBucketConfig, VirtioInterrupt};
+ 
+ const SECTOR_SHIFT: u8 = 9;
+ pub const SECTOR_SIZE: u64 = 0x01 << SECTOR_SHIFT;
+@@ -772,6 +772,23 @@
+ }
+ 
+ impl Block {
++    /// Gives the disk's limiter new buckets while the guest runs. Only a disk
++    /// created with a limiter has one to change.
++    pub fn update_rate_limiter(&self, config: RateLimiterConfig) -> io::Result<()> {
++        let group = self.rate_limiter.as_ref().ok_or_else(|| {
++            io::Error::other(format!("disk {} has no rate limiter", self.id))
++        })?;
++        let bucket = |config: Option<TokenBucketConfig>| {
++            config
++                .and_then(|tb| {
++                    TokenBucket::new(tb.size, tb.one_time_burst.unwrap_or(0), tb.refill_time)
++                })
++                .map_or(BucketUpdate::Disabled, BucketUpdate::Update)
++        };
++        group.update_buckets(bucket(config.bandwidth), bucket(config.ops));
++        Ok(())
++    }
++
+     /// Create a new virtio block device that operates on the given file.
+     #[expect(clippy::too_many_arguments)]
+     pub fn new(
+diff --git a/vmm/src/api/http/http_endpoint.rs b/vmm/src/api/http/http_endpoint.rs
+--- a/vmm/src/api/http/http_endpoint.rs
++++ b/vmm/src/api/http/http_endpoint.rs
+@@ -54,6 +54,7 @@
+     VmCancelMigration, VmConfig, VmCounters, VmDelete, VmNmi, VmPause, VmPowerButton, VmReboot,
+     VmReceiveMigration, VmReceiveMigrationData, VmRemoveDevice, VmResize, VmResizeDisk,
+     VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown, VmSnapshot,
++    VmUpdateDiskRateLimiter,
+ };
+ use crate::config::RestoreConfig;
+ use crate::cpu::Error as CpuError;
+@@ -483,6 +484,7 @@
+ vm_action_put_handler_body!(VmAddUserDevice);
+ vm_action_put_handler_body!(VmRemoveDevice);
+ vm_action_put_handler_body!(VmResizeDisk);
++vm_action_put_handler_body!(VmUpdateDiskRateLimiter);
+ vm_action_put_handler_body!(VmResizeZone);
+ vm_action_put_handler_body!(VmSnapshot);
+ vm_action_put_handler_body!(VmSendMigration);
+diff --git a/vmm/src/api/http/mod.rs b/vmm/src/api/http/mod.rs
+--- a/vmm/src/api/http/mod.rs
++++ b/vmm/src/api/http/mod.rs
+@@ -33,7 +33,7 @@
+     VmAddPmem, VmAddUserDevice, VmAddVdpa, VmAddVsock, VmBoot, VmCancelMigration, VmCounters,
+     VmDelete, VmNmi, VmPause, VmPowerButton, VmReboot, VmReceiveMigration, VmRemoveDevice,
+     VmResize, VmResizeDisk, VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown,
+-    VmSnapshot,
++    VmSnapshot, VmUpdateDiskRateLimiter,
+ };
+ use crate::config::ValidationError;
+ use crate::device_manager::DeviceManagerError;
+@@ -314,6 +314,10 @@
+     r.routes.insert(
+         endpoint!("/vm.resize-zone"),
+         Box::new(VmActionHandler::new(&VmResizeZone)),
++    );
++    r.routes.insert(
++        endpoint!("/vm.update-disk-rate-limiter"),
++        Box::new(VmActionHandler::new(&VmUpdateDiskRateLimiter)),
+     );
+     r.routes.insert(
+         endpoint!("/vm.restore"),
+diff --git a/vmm/src/api/mod.rs b/vmm/src/api/mod.rs
+--- a/vmm/src/api/mod.rs
++++ b/vmm/src/api/mod.rs
+@@ -146,6 +146,10 @@
+     #[error("The disk could not be resized")]
+     VmResizeDisk(#[source] VmError),
+ 
++    /// The disk's rate limiter could not be changed.
++    #[error("The disk's rate limiter could not be changed")]
++    VmUpdateDiskRateLimiter(#[source] VmError),
++
+     /// The memory zone could not be resized.
+     #[error("The memory zone could not be resized")]
+     VmResizeZone(#[source] VmError),
+@@ -255,6 +259,12 @@
+ }
+ 
+ #[derive(Clone, Deserialize, Serialize, Default, Debug)]
++pub struct VmUpdateDiskRateLimiterData {
++    pub id: String,
++    pub rate_limiter_config: virtio_devices::RateLimiterConfig,
++}
++
++#[derive(Clone, Deserialize, Serialize, Default, Debug)]
+ pub struct VmResizeZoneData {
+     pub id: String,
+     pub desired_ram: u64,
+@@ -924,6 +934,12 @@
+ 
+     fn vm_resize_disk(&mut self, id: String, desired_size: u64) -> Result<(), VmError>;
+ 
++    fn vm_update_disk_rate_limiter(
++        &mut self,
++        id: String,
++        rate_limiter_config: virtio_devices::RateLimiterConfig,
++    ) -> Result<(), VmError>;
++
+     fn vm_add_device(&mut self, device_cfg: DeviceConfig) -> Result<Option<Vec<u8>>, VmError>;
+ 
+     fn vm_add_user_device(
+@@ -1895,6 +1911,37 @@
+     }
+ }
+ 
++pub struct VmUpdateDiskRateLimiter;
++
++impl ApiAction for VmUpdateDiskRateLimiter {
++    type RequestBody = VmUpdateDiskRateLimiterData;
++    type ResponseBody = Option<Body>;
++
++    fn request(&self, data: Self::RequestBody, response_sender: Sender<ApiResponse>) -> ApiRequest {
++        Box::new(move |vmm| {
++            let response = vmm
++                .vm_update_disk_rate_limiter(data.id, data.rate_limiter_config)
++                .map_err(ApiError::VmUpdateDiskRateLimiter)
++                .map(|_| ApiResponsePayload::Empty);
++
++            response_sender
++                .send(response)
++                .map_err(VmmError::ApiResponseSend)?;
++
++            Ok(false)
++        })
++    }
++
++    fn send(
++        &self,
++        api_evt: EventFd,
++        api_sender: Sender<ApiRequest>,
++        data: Self::RequestBody,
++    ) -> ApiResult<Self::ResponseBody> {
++        get_response_body(self, api_evt, api_sender, data)
++    }
++}
++
+ pub struct VmResizeZone;
+ 
+ impl ApiAction for VmResizeZone {
+diff --git a/vmm/src/api/openapi/cloud-hypervisor.yaml b/vmm/src/api/openapi/cloud-hypervisor.yaml
+--- a/vmm/src/api/openapi/cloud-hypervisor.yaml
++++ b/vmm/src/api/openapi/cloud-hypervisor.yaml
+@@ -221,6 +221,26 @@
+           description: The operation conflicts with the current state of the VM.
+         500:
+           description: The disk could not be resized.
++
++  /vm.update-disk-rate-limiter:
++    put:
++      summary: Change a disk's rate limiter
++      requestBody:
++        description: Replaces the token buckets of a running disk created with a rate limiter
++        content:
++          application/json:
++            schema:
++              $ref: "#/components/schemas/VmUpdateDiskRateLimiter"
++        required: true
++      responses:
++        204:
++          description: The disk's rate limiter was changed.
++        404:
++          description: The VM is not created, or no disk with the given identifier exists.
++        409:
++          description: The operation conflicts with the current state of the VM.
++        500:
++          description: The disk's rate limiter could not be changed.
+ 
+   /vm.resize-zone:
+     put:
+@@ -1670,6 +1690,18 @@
+           type: integer
+           format: int64
+ 
++    VmUpdateDiskRateLimiter:
++      required:
++        - id
++        - rate_limiter_config
++      type: object
++      properties:
++        id:
++          description: disk identifier
++          type: string
++        rate_limiter_config:
++          $ref: "#/components/schemas/RateLimiterConfig"
++
+     VmResizeZone:
+       type: object
+       properties:
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -120,8 +120,8 @@
+ };
+ use virtio_devices::vhost_user::VhostUserConfig;
+ use virtio_devices::{
+-    AccessPlatformMapping, Block, Endpoint, IommuMapping, VdpaDmaMapping, VirtioMemMappingSource,
+-    balloon, mem, net, transport, vdpa, vhost_user, vsock,
++    AccessPlatformMapping, Block, Endpoint, IommuMapping, RateLimiterConfig, VdpaDmaMapping,
++    VirtioMemMappingSource, balloon, mem, net, transport, vdpa, vhost_user, vsock,
+ };
+ use vm_allocator::page_size::get_page_size;
+ use vm_allocator::{AddressAllocator, InterruptAllocError, SystemAllocator};
+@@ -677,6 +677,10 @@
+     /// Disk resizing failed.
+     #[error("Disk resize error")]
+     DiskResize(#[source] VirtioBlockError),
++
++    /// Changing a disk's rate limiter failed.
++    #[error("Disk rate limiter error")]
++    DiskRateLimiter(#[source] io::Error),
+ }
+ 
+ pub type DeviceManagerResult<T> = result::Result<T, DeviceManagerError>;
+@@ -6100,6 +6104,33 @@
+         Err(DeviceManagerError::UnknownDeviceId(device_id.to_string()))
+     }
+ 
++    /// Changes a running disk's limiter, and the config a snapshot records.
++    pub fn update_disk_rate_limiter(
++        &mut self,
++        device_id: &str,
++        rate_limiter_config: RateLimiterConfig,
++    ) -> DeviceManagerResult<()> {
++        let disk = self
++            .block_devices
++            .iter()
++            .find(|dev| dev.lock().unwrap().id() == device_id)
++            .ok_or_else(|| DeviceManagerError::UnknownDeviceId(device_id.to_string()))?;
++        disk.lock()
++            .unwrap()
++            .update_rate_limiter(rate_limiter_config)
++            .map_err(DeviceManagerError::DiskRateLimiter)?;
++        let mut config = self.config.lock().unwrap();
++        if let Some(disk_cfg) = config
++            .disks
++            .iter_mut()
++            .flatten()
++            .find(|disk_cfg| disk_cfg.pci_common.id.as_deref() == Some(device_id))
++        {
++            disk_cfg.rate_limiter_config = Some(rate_limiter_config);
++        }
++        Ok(())
++    }
++
+     pub fn device_tree(&self) -> Arc<Mutex<DeviceTree>> {
+         Arc::clone(&self.device_tree)
+     }
+diff --git a/vmm/src/lib.rs b/vmm/src/lib.rs
+--- a/vmm/src/lib.rs
++++ b/vmm/src/lib.rs
+@@ -2968,6 +2968,18 @@
+             VmOwnership::Owned(ref mut vm) => vm.resize_disk(&id, desired_size),
+             VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
+             VmOwnership::None => Err(VmError::ResizeDisk),
++        }
++    }
++
++    fn vm_update_disk_rate_limiter(
++        &mut self,
++        id: String,
++        rate_limiter_config: virtio_devices::RateLimiterConfig,
++    ) -> result::Result<(), VmError> {
++        match self.vm {
++            VmOwnership::Owned(ref mut vm) => vm.update_disk_rate_limiter(&id, rate_limiter_config),
++            VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
++            VmOwnership::None => Err(VmError::VmNotRunning),
+         }
+     }
+ 
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -2165,6 +2165,18 @@
+         event!("vm", "resized");
+ 
+         Ok(())
++    }
++
++    pub fn update_disk_rate_limiter(
++        &mut self,
++        id: &str,
++        rate_limiter_config: virtio_devices::RateLimiterConfig,
++    ) -> Result<()> {
++        self.device_manager
++            .lock()
++            .unwrap()
++            .update_disk_rate_limiter(id, rate_limiter_config)
++            .map_err(Error::DeviceManager)
+     }
+ 
+     pub fn resize_disk(&mut self, id: &str, desired_size: u64) -> Result<()> {

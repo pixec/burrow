@@ -440,14 +440,11 @@ export interface DiskIoPolicy {
 export interface UpdateDiskIoOptions extends CallOptions, DiskIoPolicy {}
 
 /**
- * What {@link Sandbox.updateDiskIo} did: `live` on a running Firecracker
- * sandbox, `next_boot` on one that is not running, `pending` on a running
- * Cloud Hypervisor sandbox, which takes the limits when its VM next starts or
- * resumes, or `unchanged`.
+ * What {@link Sandbox.updateDiskIo} did: `live` on a running sandbox,
+ * `next_boot` on one that is not running, or `unchanged`.
  */
 export interface DiskIoUpdate {
   change: ResourceChange;
-  reason: string;
 }
 
 /**

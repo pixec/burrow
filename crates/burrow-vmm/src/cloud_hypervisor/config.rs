@@ -53,12 +53,17 @@ pub(crate) fn disk(
 
 /// Gives a disk its own limiter, which Cloud Hypervisor builds into a rate
 /// limit group of that disk alone: each drive is limited apart, as under
-/// Firecracker.
+/// Firecracker. An unlimited disk takes one with no buckets, which
+/// [`rate_limiter`] can fill while the guest runs.
 fn limit_disk(disk: &mut Value, disk_io: &burrow_common::diskio::DiskIo) {
+    if let Some(disk) = disk.as_object_mut() {
+        disk.insert("rate_limiter_config".into(), rate_limiter(disk_io));
+    }
+}
+
+/// A disk's `rate_limiter_config`: a bucket for each limited unit.
+pub(crate) fn rate_limiter(disk_io: &burrow_common::diskio::DiskIo) -> Value {
     use burrow_common::diskio::Unit;
-    let Some(disk) = disk.as_object_mut() else {
-        return;
-    };
     let mut config = serde_json::Map::new();
     for (key, limit, unit) in [
         ("bandwidth", &disk_io.bytes, Unit::Bytes),
@@ -71,10 +76,7 @@ fn limit_disk(disk: &mut Value, disk_io: &burrow_common::diskio::DiskIo) {
             );
         }
     }
-    match config.is_empty() {
-        true => disk.remove("rate_limiter_config"),
-        false => disk.insert("rate_limiter_config".into(), Value::Object(config)),
-    };
+    Value::Object(config)
 }
 
 /// The NIC on the sandbox's tap, with checksum and segmentation offload.
@@ -466,7 +468,15 @@ mod tests {
             keys.sort_unstable();
             assert_eq!(
                 keys,
-                ["direct", "id", "image_type", "path", "readonly", "serial"]
+                [
+                    "direct",
+                    "id",
+                    "image_type",
+                    "path",
+                    "rate_limiter_config",
+                    "readonly",
+                    "serial"
+                ]
             );
         }
         let hotplugged = disk(
@@ -477,7 +487,7 @@ mod tests {
         assert_eq!(hotplugged["image_type"], "Raw");
         assert_eq!(hotplugged["serial"], "scratch");
         assert_eq!(hotplugged["direct"], true);
-        assert_eq!(hotplugged.as_object().unwrap().len(), 6);
+        assert_eq!(hotplugged.as_object().unwrap().len(), 7);
     }
 
     /// A Linux guest finds its disks by order, so the order is the spec's; a
@@ -687,8 +697,9 @@ mod tests {
         }
     }
 
-    /// Every disk takes a limiter of its own, and a restore takes the
-    /// restoring sandbox's limits over the snapshot's.
+    /// Every disk takes a limiter of its own, an unlimited one with no
+    /// buckets to fill later, and a restore takes the restoring sandbox's
+    /// limits over the snapshot's.
     #[test]
     fn each_disk_is_limited_apart() {
         let mut limited_spec = spec();
@@ -703,7 +714,7 @@ mod tests {
         }
         retarget(&mut snapshot, &spec()).unwrap();
         for disk in snapshot["disks"].as_array().unwrap() {
-            assert!(disk.get("rate_limiter_config").is_none());
+            assert_eq!(disk["rate_limiter_config"], json!({}));
         }
         retarget(&mut snapshot, &limited_spec).unwrap();
         assert_eq!(

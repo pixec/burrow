@@ -869,9 +869,7 @@ enum ConfigCommand {
     /// Change a sandbox's disk I/O limits, which each of its drives takes on
     /// its own. A flag you leave out is left as it is, except that a rate
     /// without a burst takes the default burst for that rate. A running
-    /// Firecracker sandbox takes the change at once; a running Cloud
-    /// Hypervisor sandbox when its VM next starts or resumes. Above the
-    /// node's maximum is refused.
+    /// sandbox takes the change at once. Above the node's maximum is refused.
     DiskIo {
         id: String,
         #[command(flatten)]
@@ -3220,13 +3218,9 @@ async fn main() -> anyhow::Result<()> {
             let when = match api::ResourceChange::try_from(updated.change).unwrap_or_default() {
                 api::ResourceChange::Unchanged => "unchanged",
                 api::ResourceChange::Live => "live",
-                api::ResourceChange::Pending => "pending",
                 _ => "when it next runs",
             };
             println!("{} disk {} ({when})", sandbox.id, disk_io_text(&disk_io));
-            if !updated.reason.is_empty() {
-                println!("{}", updated.reason);
-            }
         }
         Command::Config(ConfigCommand::Lifetime {
             id,

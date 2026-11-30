@@ -114,6 +114,23 @@ pub fn limits(disk_io: Option<&common::DiskIoPolicy>) -> DiskIo {
     }
 }
 
+/// Takes a cold boot's disk limits off `spec`, so the guest boots and grows
+/// its root filesystem at full speed. The caller hands them to [`apply`] once
+/// the guest's agent answers its handshake, or stops the VM.
+pub fn defer(spec: &mut burrow_vmm::MachineSpec) -> DiskIo {
+    std::mem::take(&mut spec.devices.disk_io)
+}
+
+/// Puts the limits [`defer`] took on every drive of the running VM.
+pub async fn apply(vm: &mut burrow_vmm::Vm, deferred: &DiskIo) -> Result<(), Status> {
+    if deferred.is_unlimited() {
+        return Ok(());
+    }
+    vm.set_disk_io(deferred)
+        .await
+        .map_err(|err| Status::internal(format!("applying the sandbox's disk limits: {err}")))
+}
+
 fn policy(disk_io: DiskIo) -> common::DiskIoPolicy {
     common::DiskIoPolicy {
         bytes_per_sec: Some(disk_io.bytes.per_sec),
@@ -194,6 +211,30 @@ mod tests {
                 .update(&asked(Some(MB), None), DiskIo::default(), Hypervisor::Vz)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_cold_boot_starts_unlimited_and_keeps_the_limits_for_later() {
+        let mut spec = burrow_vmm::MachineSpec::new(
+            "sbx",
+            "/nonexistent",
+            burrow_vmm::Backend::Firecracker(burrow_vmm::FirecrackerConfig {
+                bin: "/nonexistent/firecracker".into(),
+                jail: None,
+                io_engine: Default::default(),
+                is_huge_page_fill_enabled: false,
+                is_pci_enabled: false,
+            }),
+        );
+        let limits = limits(
+            node()
+                .resolve(None, Hypervisor::Firecracker)
+                .unwrap()
+                .as_ref(),
+        );
+        spec.devices.disk_io = limits;
+        assert_eq!(defer(&mut spec), limits);
+        assert!(spec.devices.disk_io.is_unlimited());
     }
 
     #[test]
