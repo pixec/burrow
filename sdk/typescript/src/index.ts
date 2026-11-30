@@ -147,4 +147,6 @@ export type {
   UsageSum,
   VolumeMount,
   WindowsActivation,
+  SandboxStats,
+  DriveStats,
 } from "./types.js";

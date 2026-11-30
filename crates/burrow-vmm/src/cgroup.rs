@@ -317,6 +317,17 @@ impl Cgroup {
             .load(std::sync::atomic::Ordering::Relaxed);
         Some(usage_usec(&self.path)? + snapshots)
     }
+
+    /// Memory charged to the VMM, in bytes: the guest memory it has touched,
+    /// its own, and the page cache its I/O filled. `None` where the memory
+    /// controller is not delegated.
+    pub fn memory_current(&self) -> Option<u64> {
+        std::fs::read_to_string(self.path.join("memory.current"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
 }
 
 /// Removes the cgroup with its handle, which every way a VM ends drops. A VMM

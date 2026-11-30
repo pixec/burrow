@@ -48,6 +48,14 @@ pub(crate) trait Machine {
         self.process()?.cpu_usage_usec()
     }
 
+    fn resident_bytes(&self) -> Option<u64> {
+        self.process()?.cgroup()?.memory_current()
+    }
+
+    async fn drive_io(&self) -> Option<Vec<crate::DriveIo>> {
+        None
+    }
+
     fn phases(&self) -> Phases {
         Phases::default()
     }

@@ -159,6 +159,16 @@ impl Restoring {
 
 pub use burrow_common::hypervisor::{GuestOs, Hypervisor};
 
+/// One drive's I/O as its VMM counted it, since the VM started.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriveIo {
+    pub id: String,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub reads: u64,
+    pub writes: u64,
+}
+
 const MEMORY_POLL: Duration = Duration::from_millis(50);
 /// How long a guest may make no progress plugging or unplugging before it is
 /// taken to have stopped where it is.
@@ -403,6 +413,18 @@ impl Vm {
     /// since this VM started; `None` for a backend that does not count it.
     pub async fn throttled(&self) -> Option<Throttled> {
         dispatch!(self, vm => vm.throttled().await)
+    }
+
+    /// Host memory this VM holds, in bytes: its cgroup's `memory.current`,
+    /// or a vz machine's resident size. `None` where it cannot be read.
+    pub fn resident_bytes(&self) -> Option<u64> {
+        dispatch!(self, vm => vm.resident_bytes())
+    }
+
+    /// Each drive's bytes and requests since this VM started; `None` for a
+    /// backend that does not count them.
+    pub async fn drive_io(&self) -> Option<Vec<DriveIo>> {
+        dispatch!(self, vm => vm.drive_io().await)
     }
 
     /// Gives the running guest's NIC new token buckets. A vz guest's buckets

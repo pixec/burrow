@@ -23,6 +23,7 @@ use crate::rootdisk::IMAGE as TEMPLATE_ROOTFS;
 use burrow_proto::api::v1::{LimitsOutcome, ResourceChange, ResourceOutcome};
 
 mod recreate;
+pub mod stats;
 pub use recreate::Replacement;
 
 /// Conventional filenames inside a template directory.
@@ -2195,6 +2196,17 @@ impl RunningSandbox {
         self.spec.lock().unwrap().cpu.vcpus
     }
 
+    /// Host memory the running VM holds; 0 without one, or while a suspend
+    /// or restore holds it.
+    fn resident_bytes(&self) -> u64 {
+        match self.vm.try_lock() {
+            Ok(slot) if self.is_running() => {
+                slot.as_ref().and_then(Vm::resident_bytes).unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
     /// Host CPU this node is charged for the sandbox, in thousandths of a
     /// CPU: its cap where it has one, otherwise its vCPUs.
     pub fn cpu_charge_millis(&self) -> u64 {
@@ -3822,6 +3834,8 @@ pub struct SandboxManager {
     journal: crate::journal::Journal,
     /// Every sandbox's totals as of the last reaper tick, for the exporter.
     metrics: crate::metrics::SandboxMetrics,
+    /// Live readings, shared by every caller watching one sandbox.
+    stats: Arc<stats::Hub>,
     volumes: Arc<crate::volume::VolumeStore>,
     /// Woken when this node has something the orchestrator should hear about
     /// before the next scheduled heartbeat.
@@ -4150,6 +4164,7 @@ impl SandboxManager {
             disk_admissions: Default::default(),
             cpu_admitted: Default::default(),
             cpu_admission: Default::default(),
+            stats: Default::default(),
             creating: Arc::new(Mutex::new(HashMap::new())),
             recreating: Default::default(),
             ipam: Default::default(),
@@ -8812,6 +8827,9 @@ impl SandboxManager {
                             true => sandbox.mem_mib().into(),
                             false => 0,
                         },
+                        mem_resident_mib: sandbox.resident_bytes() >> 20,
+                        vcpus: sandbox.vcpus(),
+                        cpu_percent: 0.0,
                         sandbox_id: record.id,
                         template: record.template,
                         tags: record.tags,

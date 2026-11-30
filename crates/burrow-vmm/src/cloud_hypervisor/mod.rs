@@ -662,6 +662,11 @@ impl Machine for ChVm {
         Ok((actual.saturating_sub(self.boot_mem) / (1024 * 1024)) as u32)
     }
 
+    async fn drive_io(&self) -> Option<Vec<crate::DriveIo>> {
+        let counters: Value = self.api.get_json("/api/v1/vm.counters").await.ok()?;
+        Some(drives_of(&counters))
+    }
+
     fn process(&self) -> Option<&VmmProcess> {
         Some(&self.process)
     }
@@ -905,6 +910,26 @@ fn taps(vm_config: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The drives in `vm.counters`: every device that counts read requests.
+fn drives_of(counters: &Value) -> Vec<crate::DriveIo> {
+    counters
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, device)| device.get("read_ops").is_some())
+        .map(|(id, device)| {
+            let count = |name: &str| device[name].as_u64().unwrap_or(0);
+            crate::DriveIo {
+                id: id.clone(),
+                read_bytes: count("read_bytes"),
+                write_bytes: count("write_bytes"),
+                reads: count("read_ops"),
+                writes: count("write_ops"),
+            }
+        })
+        .collect()
+}
+
 /// Polls `vm.info` until the VM reports its state loaded, the VMM exits, or
 /// `timeout` passes. A restore that stalls would otherwise hold the resume,
 /// adopt, fork or warm create that asked for it forever; the caller kills the
@@ -998,6 +1023,25 @@ mod tests {
         } } } });
         assert_eq!(vsock_connections(&state), [(FIRST_HOST_PORT, 1024)]);
         assert!(vsock_connections(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn the_drives_are_the_counters_with_read_requests() {
+        let counters = json!({
+            "rootfs": { "read_bytes": 4096, "read_ops": 1, "write_bytes": 512, "write_ops": 2 },
+            "net0": { "rx_bytes": 10, "tx_bytes": 20 },
+            "_vsock0": {},
+        });
+        assert_eq!(
+            drives_of(&counters),
+            [crate::DriveIo {
+                id: "rootfs".into(),
+                read_bytes: 4096,
+                write_bytes: 512,
+                reads: 1,
+                writes: 2,
+            }]
+        );
     }
 
     fn vm_state(clock: Value) -> Value {

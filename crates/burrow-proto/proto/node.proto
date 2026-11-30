@@ -169,6 +169,9 @@ service NodeService {
   // Routes a public address to a sandbox here, or takes it away.
   rpc AttachPublicIp(NodeAttachIpRequest) returns (burrow.common.v1.Sandbox);
   rpc DetachPublicIp(NodeDetachIpRequest) returns (burrow.common.v1.Sandbox);
+
+  rpc GetSandboxStats(NodeSandboxRef) returns (burrow.api.v1.SandboxStats);
+  rpc WatchSandboxStats(burrow.api.v1.WatchSandboxStatsRequest) returns (stream burrow.api.v1.SandboxStats);
 }
 
 message AuditPage {

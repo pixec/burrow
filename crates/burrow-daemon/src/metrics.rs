@@ -6,13 +6,14 @@
 //! so a chart and the ledger cannot disagree about what was counted, only
 //! about when it was read. The names carry their units, so a Prometheus
 //! export reads `burrow_sandbox_cpu_usec_total` rather than growing a suffix.
+//! Every figure is the host's: nothing the guest reports is exported.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use opentelemetry::KeyValue;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reading {
     pub sandbox_id: String,
     pub template: String,
@@ -23,8 +24,15 @@ pub struct Reading {
     pub egress_throttled: u64,
     pub ingress_throttled: u64,
     pub disk_throttled: u64,
-    /// Memory the running VM holds; 0 while it is suspended or stopped.
+    /// Memory the running VM was given, its limit; 0 while it is suspended
+    /// or stopped.
     pub mem_mib: u64,
+    /// Host memory the VMM holds, as its cgroup or process reads.
+    pub mem_resident_mib: u64,
+    pub vcpus: u32,
+    /// Over the time since the last publish; filled in by
+    /// [`SandboxMetrics::publish`].
+    pub cpu_percent: f64,
 }
 
 impl Reading {
@@ -99,11 +107,28 @@ impl Collector {
 #[derive(Clone, Default)]
 pub struct SandboxMetrics {
     readings: Arc<Mutex<Vec<Reading>>>,
+    /// Each sandbox's CPU total at the last publish, and when.
+    cpu_marks: Arc<Mutex<HashMap<String, (u64, std::time::Instant)>>>,
     pub collector: Arc<Collector>,
 }
 
 impl SandboxMetrics {
-    pub fn publish(&self, readings: Vec<Reading>) {
+    pub fn publish(&self, mut readings: Vec<Reading>) {
+        let now = std::time::Instant::now();
+        let mut marks = self.cpu_marks.lock().unwrap();
+        for reading in &mut readings {
+            if let Some((usec, at)) = marks.get(&reading.sandbox_id) {
+                reading.cpu_percent = crate::sandbox::stats::cpu_percent(
+                    reading.cpu_usage_usec.saturating_sub(*usec),
+                    now.saturating_duration_since(*at),
+                    reading.vcpus,
+                );
+            }
+        }
+        *marks = readings
+            .iter()
+            .map(|reading| (reading.sandbox_id.clone(), (reading.cpu_usage_usec, now)))
+            .collect();
         *self.readings.lock().unwrap() = readings;
     }
 
@@ -157,9 +182,30 @@ impl SandboxMetrics {
             .build();
         meter
             .u64_observable_gauge("burrow.sandbox.mem_mib")
-            .with_description("Memory the sandbox's running VM holds")
+            .with_description("Memory the sandbox's running VM was given: its limit")
             .with_callback(observe(|r| r.mem_mib))
             .build();
+        meter
+            .u64_observable_gauge("burrow.sandbox.mem_resident_mib")
+            .with_description("Host memory the sandbox's running VM holds")
+            .with_callback(observe(|r| r.mem_resident_mib))
+            .build();
+        {
+            let readings = Arc::clone(&self.readings);
+            let node_id = Arc::clone(&node_id);
+            meter
+                .f64_observable_gauge("burrow.sandbox.cpu_percent")
+                .with_description(
+                    "Host CPU the sandbox's VM used since the last reading, as a percentage of its vCPUs",
+                )
+                .with_callback(move |observer| {
+                    let node_id = node_id.lock().unwrap().clone();
+                    for reading in readings.lock().unwrap().iter() {
+                        observer.observe(reading.cpu_percent, &reading.attributes(&node_id));
+                    }
+                })
+                .build();
+        }
 
         let node = |pick: fn(&Collector) -> u64| {
             let collector = Arc::clone(&self.collector);
@@ -228,6 +274,23 @@ mod tests {
         let error = collector.error().unwrap();
         assert_eq!(error.len(), 511);
         assert!(error.ends_with('é'));
+    }
+
+    #[test]
+    fn cpu_percent_is_over_the_time_between_publishes() {
+        let metrics = SandboxMetrics::default();
+        let reading = |cpu_usage_usec| Reading {
+            sandbox_id: "sbx_1".into(),
+            vcpus: 2,
+            cpu_usage_usec,
+            ..Default::default()
+        };
+        metrics.publish(vec![reading(0)]);
+        assert_eq!(metrics.readings.lock().unwrap()[0].cpu_percent, 0.0);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        metrics.publish(vec![reading(100_000)]);
+        let percent = metrics.readings.lock().unwrap()[0].cpu_percent;
+        assert!(percent > 0.0 && percent <= 100.0, "{percent}");
     }
 
     #[test]

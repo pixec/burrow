@@ -1565,6 +1565,52 @@ export interface UsageReport {
   nextAfterId: number;
 }
 
+/** One drive's I/O since the VM started, as its VMM counts it. */
+export interface DriveStats {
+  /** `rootfs` for the root disk; `burrow-volume` and its position for a volume. */
+  id: string;
+  readBytes: number;
+  writeBytes: number;
+  reads: number;
+  writes: number;
+  readBytesPerSec: number;
+  writeBytesPerSec: number;
+  readsPerSec: number;
+  writesPerSec: number;
+}
+
+/**
+ * A sandbox's usage as its node measures it from the host side. Nothing in it
+ * comes from inside the guest. The rates and `cpuPercent` cover `intervalMs`
+ * up to `sampledAt`; a sandbox that is not running reads 0 for each.
+ */
+export interface SandboxStats {
+  sandboxId: string;
+  state: SandboxState;
+  sampledAt: Date | null;
+  intervalMs: number;
+  /** Of the sandbox's vCPUs: 100 is every vCPU busy throughout. */
+  cpuPercent: number;
+  cpuUsageUsec: number;
+  vcpus: number;
+  /** Thousandths of a host CPU; 0 is none. */
+  cpuMaxMillis: number;
+  cpuReserveMillis: number;
+  /** The memory the VM was given: its limit. */
+  memLimitBytes: number;
+  /**
+   * Host memory the node spends on the VM. A guest freeing memory does not
+   * lower it. 0 where it cannot be read.
+   */
+  memResidentBytes: number;
+  rxBytes: number;
+  txBytes: number;
+  rxBytesPerSec: number;
+  txBytesPerSec: number;
+  /** Empty on a macOS node, whose hypervisor does not count drive I/O. */
+  drives: DriveStats[];
+}
+
 /** A display's resolution in pixels, from 640x480 to 3840x2160. */
 export interface DisplayResolution {
   width: number;

@@ -430,6 +430,10 @@ impl crate::machine::Machine for VzVm {
         self.process.as_ref()?.cpu_usage_usec()
     }
 
+    fn resident_bytes(&self) -> Option<u64> {
+        self.process.as_ref()?.resident_bytes()
+    }
+
     async fn pause(&self) -> Result<()> {
         self.machine
             .call(|vm, done| unsafe { vm.pauseWithCompletionHandler(&done) })

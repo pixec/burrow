@@ -172,6 +172,12 @@ service Burrow {
   // The usage ledger: intervals a sandbox spent in one state at one shape,
   // or their sums by group. Outlives the sandboxes it describes.
   rpc QueryUsage(QueryUsageRequest) returns (QueryUsageResponse);
+
+  // A sandbox's live usage, as its node measures it from the host side.
+  rpc GetSandboxStats(SandboxRef) returns (SandboxStats);
+  // A reading every interval until the caller ends the stream or the sandbox
+  // is deleted.
+  rpc WatchSandboxStats(WatchSandboxStatsRequest) returns (stream SandboxStats);
 }
 
 // Exec, files and the display for one sandbox, served by the node that holds
@@ -1798,4 +1804,67 @@ enum FileType {
   FILE_TYPE_SOCKET = 5;
   FILE_TYPE_CHAR = 6;
   FILE_TYPE_BLOCK = 7;
+}
+
+// A sandbox's usage as its node measures it from the host side, against what
+// the sandbox was given. Nothing in it comes from inside the guest, so a
+// guest cannot change what it reports.
+message SandboxStats {
+  string sandbox_id = 1;
+  burrow.common.v1.SandboxState state = 2;
+  int64 sampled_at_unix_ms = 3;
+  // The span the rates and `cpu_percent` cover, ending at the reading. 0 for
+  // a sandbox whose VM is not running, whose rates read 0.
+  uint32 interval_ms = 4;
+
+  // Host CPU the VM used over the interval, as a percentage of its vCPUs:
+  // 100 is every vCPU busy throughout. The VMM's own threads count, so a
+  // guest keeping every vCPU busy can read a little over 100.
+  double cpu_percent = 5;
+  // Host CPU time the sandbox has used, as on its record.
+  uint64 cpu_usage_usec = 6;
+  uint32 vcpus = 7;
+  // The sandbox's CPU cap and reservation, in thousandths of a host CPU; 0
+  // is none.
+  uint64 cpu_max_millis = 8;
+  uint64 cpu_reserve_millis = 9;
+
+  // Memory the VM was given, at boot and hot-plugged since: its limit.
+  uint64 mem_limit_bytes = 10;
+  // Host memory the node spends on the VM: the guest memory it has touched,
+  // the VMM's own, and page cache its disk I/O filled. A guest freeing
+  // memory does not lower it. 0 where it cannot be read.
+  uint64 mem_resident_bytes = 11;
+
+  // Bytes received and sent, as on the sandbox's record, and their rates
+  // over the interval.
+  uint64 rx_bytes = 12;
+  uint64 tx_bytes = 13;
+  double rx_bytes_per_sec = 14;
+  double tx_bytes_per_sec = 15;
+
+  // Each drive's I/O since the VM started, as its VMM counts it. Empty on a
+  // macOS node, whose hypervisor does not count it.
+  repeated DriveStats drives = 16;
+}
+
+message DriveStats {
+  // "rootfs" for the root disk; a volume's is "burrow-volume" and its
+  // position among the sandbox's volumes.
+  string id = 1;
+  uint64 read_bytes = 2;
+  uint64 write_bytes = 3;
+  uint64 reads = 4;
+  uint64 writes = 5;
+  double read_bytes_per_sec = 6;
+  double write_bytes_per_sec = 7;
+  double reads_per_sec = 8;
+  double writes_per_sec = 9;
+}
+
+message WatchSandboxStatsRequest {
+  string sandbox_id = 1;
+  // Between readings: 0 and anything under 1 second is 1 second, and
+  // anything over an hour is an hour.
+  uint32 interval_ms = 2;
 }

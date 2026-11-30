@@ -793,6 +793,11 @@ impl Machine for MicroVm {
         Some(self.metrics.read())
     }
 
+    async fn drive_io(&self) -> Option<Vec<crate::DriveIo>> {
+        self.api.flush_metrics().await.ok()?;
+        Some(self.metrics.drives())
+    }
+
     async fn set_bandwidth(
         &mut self,
         bandwidth: &burrow_common::bandwidth::Bandwidth,

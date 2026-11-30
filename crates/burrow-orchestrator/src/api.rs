@@ -3975,6 +3975,32 @@ impl Burrow for ApiService {
         Ok(Response::new(resp))
     }
 
+    /// Relayed to the node, as the console is: the figures exist only there.
+    async fn get_sandbox_stats(
+        &self,
+        req: Request<api::SandboxRef>,
+    ) -> Result<Response<api::SandboxStats>, Status> {
+        let sandbox_id = self.resolve(&req.into_inner().sandbox_id).await;
+        let mut client = self.node_for(&sandbox_id).await?;
+        let stats = client
+            .get_sandbox_stats(nodepb::NodeSandboxRef { sandbox_id })
+            .await?;
+        Ok(Response::new(stats.into_inner()))
+    }
+
+    type WatchSandboxStatsStream = BoxStream<api::SandboxStats>;
+
+    async fn watch_sandbox_stats(
+        &self,
+        req: Request<api::WatchSandboxStatsRequest>,
+    ) -> Result<Response<Self::WatchSandboxStatsStream>, Status> {
+        let mut req = req.into_inner();
+        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        let mut client = self.node_for(&req.sandbox_id).await?;
+        let stream = client.watch_sandbox_stats(req).await?.into_inner();
+        Ok(Response::new(Box::pin(stream)))
+    }
+
     /// Replays the fleet log after a position, then follows it. Subscribed
     /// before the replay so nothing between the two is missed, and live
     /// events at or below the last replayed position are dropped so nothing

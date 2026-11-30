@@ -75,6 +75,12 @@ impl Process {
             timebase(),
         ))
     }
+
+    /// The process's resident size in bytes, the machine's memory included.
+    pub fn resident_bytes(&self) -> Option<u64> {
+        let usage = rusage(self.pid).filter(|u| u.ri_proc_start_abstime == self.started)?;
+        Some(usage.ri_resident_size)
+    }
 }
 
 /// Every running machine service this process is responsible for.

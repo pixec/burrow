@@ -1366,6 +1366,28 @@ impl NodeService for NodeApi {
         Ok(Response::new(redact_secrets(sandbox)))
     }
 
+    async fn get_sandbox_stats(
+        &self,
+        req: Request<nodepb::NodeSandboxRef>,
+    ) -> Result<Response<api::SandboxStats>, Status> {
+        let id = req.into_inner().sandbox_id;
+        Ok(Response::new(self.sandboxes.sandbox_stats(&id).await?))
+    }
+
+    type WatchSandboxStatsStream = BoxStream<api::SandboxStats>;
+
+    /// Ends once the sandbox is gone from this node, with its not-found.
+    async fn watch_sandbox_stats(
+        &self,
+        req: Request<api::WatchSandboxStatsRequest>,
+    ) -> Result<Response<Self::WatchSandboxStatsStream>, Status> {
+        let req = req.into_inner();
+        self.sandboxes.get(&req.sandbox_id).await?;
+        let watch = self.sandboxes.watch_stats(&req.sandbox_id)?;
+        let every = crate::sandbox::stats::interval(req.interval_ms);
+        Ok(Response::new(Box::pin(watch.stream(every))))
+    }
+
     /// Replaces a sandbox's tags.
     ///
     /// Validated exactly as a create's are: the same map reaches the same

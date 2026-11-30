@@ -850,3 +850,53 @@ class UsageReport:
     sums: List[UsageSum] = field(default_factory=list)
     # Pass as `after_id` for the next page; 0 when there is none.
     next_after_id: int = 0
+
+
+@dataclass
+class DriveStats:
+    """One drive's I/O since the VM started, as its VMM counts it."""
+
+    # "rootfs" for the root disk; "burrow-volume" and its position for a
+    # volume.
+    id: str
+    read_bytes: int
+    write_bytes: int
+    reads: int
+    writes: int
+    read_bytes_per_sec: float
+    write_bytes_per_sec: float
+    reads_per_sec: float
+    writes_per_sec: float
+
+
+@dataclass
+class SandboxStats:
+    """A sandbox's usage as its node measures it from the host side.
+
+    Nothing in it comes from inside the guest. The rates and `cpu_percent`
+    cover `interval_ms` up to `sampled_at`; a sandbox that is not running
+    reads 0 for each.
+    """
+
+    sandbox_id: str
+    state: str
+    sampled_at: Optional[datetime]
+    interval_ms: int
+    # Of the sandbox's vCPUs: 100 is every vCPU busy throughout.
+    cpu_percent: float
+    cpu_usage_usec: int
+    vcpus: int
+    # Thousandths of a host CPU; 0 is none.
+    cpu_max_millis: int
+    cpu_reserve_millis: int
+    # The memory the VM was given: its limit.
+    mem_limit_bytes: int
+    # Host memory the node spends on the VM. A guest freeing memory does not
+    # lower it. 0 where it cannot be read.
+    mem_resident_bytes: int
+    rx_bytes: int
+    tx_bytes: int
+    rx_bytes_per_sec: float
+    tx_bytes_per_sec: float
+    # Empty on a macOS node, whose hypervisor does not count drive I/O.
+    drives: List[DriveStats] = field(default_factory=list)

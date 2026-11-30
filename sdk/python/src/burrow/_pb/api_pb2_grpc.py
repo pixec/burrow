@@ -407,6 +407,16 @@ class BurrowStub:
                 request_serializer=api__pb2.QueryUsageRequest.SerializeToString,
                 response_deserializer=api__pb2.QueryUsageResponse.FromString,
                 _registered_method=True)
+        self.GetSandboxStats = channel.unary_unary(
+                '/burrow.api.v1.Burrow/GetSandboxStats',
+                request_serializer=api__pb2.SandboxRef.SerializeToString,
+                response_deserializer=api__pb2.SandboxStats.FromString,
+                _registered_method=True)
+        self.WatchSandboxStats = channel.unary_stream(
+                '/burrow.api.v1.Burrow/WatchSandboxStats',
+                request_serializer=api__pb2.WatchSandboxStatsRequest.SerializeToString,
+                response_deserializer=api__pb2.SandboxStats.FromString,
+                _registered_method=True)
 
 
 class BurrowServicer:
@@ -935,6 +945,21 @@ class BurrowServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetSandboxStats(self, request, context):
+        """A sandbox's live usage, as its node measures it from the host side.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def WatchSandboxStats(self, request, context):
+        """A reading every interval until the caller ends the stream or the sandbox
+        is deleted.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_BurrowServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -1307,6 +1332,16 @@ def add_BurrowServicer_to_server(servicer, server):
                     servicer.QueryUsage,
                     request_deserializer=api__pb2.QueryUsageRequest.FromString,
                     response_serializer=api__pb2.QueryUsageResponse.SerializeToString,
+            ),
+            'GetSandboxStats': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetSandboxStats,
+                    request_deserializer=api__pb2.SandboxRef.FromString,
+                    response_serializer=api__pb2.SandboxStats.SerializeToString,
+            ),
+            'WatchSandboxStats': grpc.unary_stream_rpc_method_handler(
+                    servicer.WatchSandboxStats,
+                    request_deserializer=api__pb2.WatchSandboxStatsRequest.FromString,
+                    response_serializer=api__pb2.SandboxStats.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -3309,6 +3344,60 @@ class Burrow:
             '/burrow.api.v1.Burrow/QueryUsage',
             api__pb2.QueryUsageRequest.SerializeToString,
             api__pb2.QueryUsageResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetSandboxStats(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/GetSandboxStats',
+            api__pb2.SandboxRef.SerializeToString,
+            api__pb2.SandboxStats.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def WatchSandboxStats(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/WatchSandboxStats',
+            api__pb2.WatchSandboxStatsRequest.SerializeToString,
+            api__pb2.SandboxStats.FromString,
             options,
             channel_credentials,
             insecure,

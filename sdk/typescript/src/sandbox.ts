@@ -120,6 +120,7 @@ import type {
   UpdateLifetimeOptions,
   Usage,
   WindowsActivation,
+  SandboxStats,
 } from "./types.js";
 import { dateOf, dateOrNull, enumOf, toKernelInfo } from "./wire.js";
 
@@ -254,6 +255,37 @@ function toSession(raw: any): Session {
       String(raw.endedBy ?? "SESSION_END_UNSPECIFIED") === "SESSION_END_UNSPECIFIED"
         ? null
         : endedBy,
+  };
+}
+
+function toStats(raw: any): SandboxStats {
+  return {
+    sandboxId: raw.sandboxId ?? "",
+    state: Sandbox.stateOf(raw.state),
+    sampledAt: dateOrNull(raw.sampledAtUnixMs),
+    intervalMs: Number(raw.intervalMs ?? 0),
+    cpuPercent: Number(raw.cpuPercent ?? 0),
+    cpuUsageUsec: Number(raw.cpuUsageUsec ?? 0),
+    vcpus: Number(raw.vcpus ?? 0),
+    cpuMaxMillis: Number(raw.cpuMaxMillis ?? 0),
+    cpuReserveMillis: Number(raw.cpuReserveMillis ?? 0),
+    memLimitBytes: Number(raw.memLimitBytes ?? 0),
+    memResidentBytes: Number(raw.memResidentBytes ?? 0),
+    rxBytes: Number(raw.rxBytes ?? 0),
+    txBytes: Number(raw.txBytes ?? 0),
+    rxBytesPerSec: Number(raw.rxBytesPerSec ?? 0),
+    txBytesPerSec: Number(raw.txBytesPerSec ?? 0),
+    drives: (raw.drives ?? []).map((drive: any) => ({
+      id: drive.id ?? "",
+      readBytes: Number(drive.readBytes ?? 0),
+      writeBytes: Number(drive.writeBytes ?? 0),
+      reads: Number(drive.reads ?? 0),
+      writes: Number(drive.writes ?? 0),
+      readBytesPerSec: Number(drive.readBytesPerSec ?? 0),
+      writeBytesPerSec: Number(drive.writeBytesPerSec ?? 0),
+      readsPerSec: Number(drive.readsPerSec ?? 0),
+      writesPerSec: Number(drive.writesPerSec ?? 0),
+    })),
   };
 }
 
@@ -1961,6 +1993,49 @@ export class Sandbox {
       options,
     );
     return { text: res.text ?? "", isTruncated: res.isTruncated ?? false };
+  }
+
+  /**
+   * The sandbox's usage now, as its node measures it from the host side: CPU
+   * against its vCPUs, host resident memory against the VM's memory, and
+   * network and drive rates. The rates cover the second before the reading.
+   * With no watch of the sandbox running, the node takes two readings a
+   * second apart, so the call can take that second.
+   */
+  async stats(options: CallOptions = {}): Promise<SandboxStats> {
+    return toStats(await this.call<any>("GetSandboxStats", { sandboxId: this.id }, options));
+  }
+
+  /**
+   * A reading every `intervalMs`, at least and by default 1000, until
+   * `signal` aborts or the sandbox is deleted.
+   *
+   * ```ts
+   * const ac = new AbortController();
+   * for await (const reading of sandbox.watchStats({ intervalMs: 1000, signal: ac.signal })) {
+   *   console.log(reading.cpuPercent, reading.memResidentBytes);
+   * }
+   * ```
+   */
+  async *watchStats(
+    options: { intervalMs?: number; signal?: AbortSignal } = {},
+  ): AsyncGenerator<SandboxStats> {
+    this.assertLive();
+    const { signal } = options;
+    if (signal?.aborted) throw abortError(signal);
+    try {
+      for await (const raw of this.transport.serverStream<any, any>(
+        "WatchSandboxStats",
+        { sandboxId: this.id, intervalMs: options.intervalMs ?? 0 },
+        Infinity,
+        signal,
+      )) {
+        yield toStats(raw);
+      }
+    } catch (err) {
+      if (signal?.aborted) throw abortError(signal);
+      throw err;
+    }
   }
 
   /**

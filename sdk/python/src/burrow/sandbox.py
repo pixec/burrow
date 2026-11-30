@@ -54,8 +54,10 @@ from .types import (
     RemoteDesktopCredential,
     ResourceOutcome,
     ResourcesUpdate,
+    DriveStats,
     SandboxInfo,
     SandboxPolicy,
+    SandboxStats,
     Session,
     Share,
     Usage,
@@ -165,6 +167,40 @@ def _to_session(raw: common_pb2.Session) -> Session:
     )
 
 
+def _to_stats(raw: api_pb2.SandboxStats) -> SandboxStats:
+    return SandboxStats(
+        sandbox_id=raw.sandbox_id,
+        state=_state_of(raw.state),
+        sampled_at=at_or_none(raw.sampled_at_unix_ms),
+        interval_ms=raw.interval_ms,
+        cpu_percent=raw.cpu_percent,
+        cpu_usage_usec=raw.cpu_usage_usec,
+        vcpus=raw.vcpus,
+        cpu_max_millis=raw.cpu_max_millis,
+        cpu_reserve_millis=raw.cpu_reserve_millis,
+        mem_limit_bytes=raw.mem_limit_bytes,
+        mem_resident_bytes=raw.mem_resident_bytes,
+        rx_bytes=raw.rx_bytes,
+        tx_bytes=raw.tx_bytes,
+        rx_bytes_per_sec=raw.rx_bytes_per_sec,
+        tx_bytes_per_sec=raw.tx_bytes_per_sec,
+        drives=[
+            DriveStats(
+                id=d.id,
+                read_bytes=d.read_bytes,
+                write_bytes=d.write_bytes,
+                reads=d.reads,
+                writes=d.writes,
+                read_bytes_per_sec=d.read_bytes_per_sec,
+                write_bytes_per_sec=d.write_bytes_per_sec,
+                reads_per_sec=d.reads_per_sec,
+                writes_per_sec=d.writes_per_sec,
+            )
+            for d in raw.drives
+        ],
+    )
+
+
 def _to_command_info(raw: api_pb2.CommandInfo) -> CommandInfo:
     return CommandInfo(
         cmd_id=raw.command_id,
@@ -243,6 +279,30 @@ class Watcher:
         self._call.cancel()
 
     def __enter__(self) -> "Watcher":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop()
+
+
+class StatsWatcher:
+    """A running stats watch. Iterate it for readings, `stop()` to end it."""
+
+    def __init__(self, call: Any):
+        self._call = call
+
+    def __iter__(self) -> Iterator[SandboxStats]:
+        try:
+            for raw in self._call:
+                yield _to_stats(raw)
+        except grpc.RpcError as err:
+            if not self._call.cancelled():
+                raise BurrowError.from_grpc(err) from None
+
+    def stop(self) -> None:
+        self._call.cancel()
+
+    def __enter__(self) -> "StatsWatcher":
         return self
 
     def __exit__(self, *exc: Any) -> None:
@@ -1453,6 +1513,40 @@ class Sandbox(ShutilMixin, SubprocessMixin):
             api_pb2.GetConsoleRequest(sandbox_id=self.id, tail_bytes=tail_bytes),
         )
         return res.text, res.is_truncated
+
+    def stats(self) -> SandboxStats:
+        """The sandbox's usage now, as its node measures it from the host
+        side: CPU against its vCPUs, host resident memory against the VM's
+        memory, and network and drive rates.
+
+        The rates cover the second before the reading. With no watch of the
+        sandbox running, the node takes two readings a second apart, so the
+        call can take that second.
+        """
+        self._assert_live()
+        return _to_stats(
+            self._transport.unary("GetSandboxStats", api_pb2.SandboxRef(sandbox_id=self.id))
+        )
+
+    def watch_stats(self, interval: float = 1.0) -> StatsWatcher:
+        """A reading every `interval` seconds, at least 1, until `stop()` or
+        the sandbox is deleted.
+
+        ```python
+        with sandbox.watch_stats(interval=1) as readings:
+            for reading in readings:
+                print(reading.cpu_percent, reading.mem_resident_bytes)
+        ```
+        """
+        self._assert_live()
+        call = self._transport.open_server_stream(
+            "WatchSandboxStats",
+            api_pb2.WatchSandboxStatsRequest(
+                sandbox_id=self.id, interval_ms=int(interval * 1000)
+            ),
+            None,
+        )
+        return StatsWatcher(call)
 
     def current_session(self) -> Optional[Session]:
         """The VM the sandbox is running now, or `None` when it has none.
