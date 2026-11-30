@@ -2511,7 +2511,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 println!("{} ({})", sandbox.id, sandbox.name);
             }
-            print_remote_desktop(&sandbox);
+            print_remote_desktop(&sandbox, true);
             // The sandbox is already there, so a port that could not be
             // published is a partial result, not a failed create: say which
             // one, keep the sandbox, and exit nonzero.
@@ -4210,13 +4210,17 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
 }
 
 /// The Remote Desktop logon a create made, which no later call shows again.
-fn print_remote_desktop(sandbox: &common::Sandbox) {
+/// The password goes to stdout unless that carries a command's output.
+fn print_remote_desktop(sandbox: &common::Sandbox, is_stdout_free: bool) {
     if let Some(rdp) = &sandbox.remote_desktop {
         eprintln!(
             "remote desktop on guest port {} as {}, password shown once:",
             rdp.port, rdp.username
         );
-        eprintln!("{}", rdp.password);
+        match is_stdout_free {
+            true => println!("{}", rdp.password),
+            false => eprintln!("{}", rdp.password),
+        }
     }
 }
 
@@ -4356,7 +4360,7 @@ async fn run_in_sandbox(
                         .into_inner();
                     // stderr, so piping the command's output stays clean.
                     eprintln!("sandbox {}", sandbox.id);
-                    print_remote_desktop(&sandbox);
+                    print_remote_desktop(&sandbox, false);
                     sandbox.id
                 }
                 Err(status) => return Err(status.into()),
@@ -4369,7 +4373,7 @@ async fn run_in_sandbox(
                 .into_inner();
             // stderr, so piping the command's output stays clean.
             eprintln!("sandbox {}", sandbox.id);
-            print_remote_desktop(&sandbox);
+            print_remote_desktop(&sandbox, false);
             sandbox.id
         }
     };
