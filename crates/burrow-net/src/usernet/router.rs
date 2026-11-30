@@ -286,9 +286,13 @@ impl Router {
         }
         let hop = self.hop(key.dst.0);
         let verdict = match &hop {
-            Some(Hop::Link(to)) => {
-                policy::decide_peer(Some(sent), Some(&to.policy.borrow().rules), key.src.0)
-            }
+            Some(Hop::Link(to)) => policy::decide_peer(
+                Some(sent),
+                Some(&to.policy.borrow().rules),
+                key.src.0,
+                key.transport(),
+                key.port(),
+            ),
             Some(Hop::Mesh(_)) => sent,
             None => Verdict::Deny("no node holds this address"),
         };
@@ -323,7 +327,13 @@ impl Router {
         if !parsed.is_opening {
             return;
         }
-        let verdict = policy::decide_peer(None, Some(&to.policy.borrow().rules), key.src.0);
+        let verdict = policy::decide_peer(
+            None,
+            Some(&to.policy.borrow().rules),
+            key.src.0,
+            key.transport(),
+            key.port(),
+        );
         match verdict {
             Verdict::Direct if self.open(&parsed, packet.len()) => {
                 deliver(&Hop::Link(to), packet, parsed.tcp, true);
@@ -389,9 +399,16 @@ impl Router {
         let sent = sender
             .as_ref()
             .map(|from| from.decide(IpAddr::V4(key.dst.0), key.transport(), key.port()));
+        let (transport, port) = (key.transport(), key.port());
         match &receiver {
-            Some(to) => policy::decide_peer(sent, Some(&to.policy.borrow().rules), key.src.0),
-            None => policy::decide_peer(sent, None, key.src.0),
+            Some(to) => policy::decide_peer(
+                sent,
+                Some(&to.policy.borrow().rules),
+                key.src.0,
+                transport,
+                port,
+            ),
+            None => policy::decide_peer(sent, None, key.src.0, transport, port),
         }
     }
 

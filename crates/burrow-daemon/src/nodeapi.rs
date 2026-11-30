@@ -2518,6 +2518,9 @@ fn validate_policy(policy: &common::Policy) -> Result<(), Status> {
     if let Some(network) = &policy.network {
         validate_network_policy(network)?;
     }
+    for membership in &policy.networks {
+        validate_membership(membership)?;
+    }
     // Same ceilings as warm builds: firecracker is handed these verbatim.
     if let Some(resources) = &policy.resources {
         vcpus(resources.vcpus)?;
@@ -2539,6 +2542,30 @@ fn validate_policy(policy: &common::Policy) -> Result<(), Status> {
     }
     if let Some(fs) = &policy.fs {
         validate_fs_policy(fs)?;
+    }
+    Ok(())
+}
+
+/// A private-network membership's ports, which every node holding one of its
+/// peers renders. One the ruleset could not hold would admit nothing there.
+fn validate_membership(membership: &common::NetworkMembership) -> Result<(), Status> {
+    let max = burrow_net::policy::MAX_MEMBER_INGRESS_PORTS;
+    if membership.ingress_ports.len() > max {
+        return Err(Status::invalid_argument(format!(
+            "at most {max} ingress_ports on network {:?} ({} given)",
+            membership.network,
+            membership.ingress_ports.len()
+        )));
+    }
+    if let Some(port) = membership
+        .ingress_ports
+        .iter()
+        .find(|port| !(1..=65535).contains(*port))
+    {
+        return Err(Status::invalid_argument(format!(
+            "ingress_ports entry {port} on network {:?} out of range (1..=65535)",
+            membership.network
+        )));
     }
     Ok(())
 }
@@ -3491,6 +3518,19 @@ mod policy_tests {
                 validate_network_policy(&policy(&[], &[bad])).is_err(),
                 "port {bad} should be refused"
             );
+        }
+    }
+
+    #[test]
+    fn a_membership_port_outside_u16_is_refused() {
+        let membership = |ports: Vec<u32>| common::NetworkMembership {
+            network: "team".into(),
+            ingress_ports: ports,
+            ..Default::default()
+        };
+        assert!(validate_membership(&membership(vec![1, 8080, 65535])).is_ok());
+        for bad in [vec![0], vec![8080, 65536], vec![80; 65]] {
+            assert!(validate_membership(&membership(bad)).is_err());
         }
     }
 

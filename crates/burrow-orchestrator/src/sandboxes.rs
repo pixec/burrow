@@ -1168,6 +1168,9 @@ impl SandboxRegistry {
                                 sandbox_id: sandbox.id.clone(),
                                 alias: alias_of(membership, &sandbox.id),
                                 guest_ip: sandbox.guest_ip.clone(),
+                                ingress_ports: membership.ingress_ports.clone(),
+                                is_egress_allowed: membership.is_egress_allowed,
+                                is_ingress_allowed: membership.is_ingress_allowed,
                             })
                     })
                     .collect();

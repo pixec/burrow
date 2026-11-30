@@ -19,7 +19,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::error::{NetError, Result};
 #[cfg(test)]
 use crate::policy::parse_cidr;
-use crate::policy::{Cidr, Denials, IngressProtocol, IngressRule, METADATA_CIDR, PortDenial};
+use crate::policy::{
+    Cidr, Denials, IngressProtocol, IngressRule, METADATA_CIDR, Peering, PortDenial, Reach,
+};
 /// Prefix shared by every burrow tap, used for interface wildcard matches.
 pub const TAP_PREFIX: &str = "bt";
 
@@ -100,10 +102,10 @@ pub struct SandboxRules {
     pub is_ipv6_denied: bool,
     /// Ports the CIDR allowance is limited to. Empty means every port.
     pub allow_ports: Vec<u32>,
-    /// Guest addresses of peers sharing a private network with this sandbox,
-    /// local and remote alike. Remote ones arrive over the mesh rather than a
-    /// tap, but the policy is the same.
-    pub peers: Vec<Ipv4Addr>,
+    /// Sandboxes sharing a private network with this one, local and remote
+    /// alike, and what their memberships admit each way. Remote ones arrive
+    /// over the mesh rather than a tap, but the policy is the same.
+    pub peers: Vec<Peering>,
     pub ports: Vec<PortMap>,
     /// Open mode's selective TLS inspection, `None` for every other sandbox.
     ///
@@ -1384,7 +1386,28 @@ fn render_port_denials(
     }
 }
 
-/// A sandbox's accepts, and the open-mode pool drop that scopes them.
+/// The accepts for new flows from `from` to `to` that `reach` admits.
+fn peer_accepts(out: &mut String, from: Ipv4Addr, to: Ipv4Addr, reach: &Reach) {
+    let rule = format!("add rule inet {FILTER_TABLE} {ALLOW_CHAIN} ip saddr {from} ip daddr {to}");
+    match reach {
+        Reach::Closed => {}
+        Reach::Open => {
+            let _ = writeln!(out, "{rule} accept");
+        }
+        Reach::Ports(ports) => {
+            let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
+            for protocol in ["tcp", "udp"] {
+                let _ = writeln!(
+                    out,
+                    "{rule} {protocol} dport {{ {} }} accept",
+                    ports.join(", ")
+                );
+            }
+        }
+    }
+}
+
+/// A sandbox's accepts, and the pool drop that scopes them.
 ///
 /// Rendered after the established accept, unlike [`render_sandbox_denials`]:
 /// nothing here needs to outrank a conntrack entry, since an entry only exists
@@ -1406,17 +1429,28 @@ fn render_sandbox_allowances(out: &mut String, sandbox: &SandboxRules, log: Drop
     // Both directions, because a node only renders rules for the sandboxes it
     // hosts. When a peer lives on another node the first packet of an inbound
     // connection arrives over the mesh with no conntrack entry yet, and an
-    // outbound-only rule would drop it.
+    // outbound-only rule would drop it. Each node knows both memberships, so
+    // a pair on one node renders the same accepts from either side.
     for peer in &sandbox.peers {
-        let _ = writeln!(
-            out,
-            "add rule inet {FILTER_TABLE} {ALLOW_CHAIN} ip saddr {guest} ip daddr {peer} accept"
-        );
-        let _ = writeln!(
-            out,
-            "add rule inet {FILTER_TABLE} {ALLOW_CHAIN} ip saddr {peer} ip daddr {guest} accept"
-        );
+        let address = peer.address;
+        peer_accepts(out, guest, address, &peer.outbound);
+        peer_accepts(out, address, guest, &peer.inbound);
     }
+
+    // Membership is the only way to another sandbox, so the pool is denied
+    // after the peer accepts and before anything that could grant it: open
+    // mode and an allowance alike. The gateway is in the pool too, but that
+    // traffic is delivered locally and policed by `tohost` on the input
+    // hook, which this forward-path rule never sees.
+    let sources = src4(sandbox);
+    refuse(
+        out,
+        log,
+        "add",
+        ALLOW_CHAIN,
+        &format!("ip saddr {sources} ip daddr {}", sandbox.pool.cidr()),
+        Refusal::Neighbour,
+    );
 
     match sandbox.mode {
         Mode::None | Mode::Unspecified => {}
@@ -1426,28 +1460,6 @@ fn render_sandbox_allowances(out: &mut String, sandbox: &SandboxRules, log: Drop
         // than leaving the node. So there is nothing to allow here.
         Mode::Allowlist => {}
         Mode::Open => {
-            // Open means the internet, not the fleet. Every sandbox address on
-            // every node comes out of one pool, so denying the pool is what
-            // stops an open sandbox reaching its neighbours here and, over the
-            // mesh, on other nodes.
-            //
-            // Ordered after the peer accepts and before the blanket accept, or
-            // private networks stop working: nftables takes the first
-            // terminating verdict, so a peer is already accepted by the time
-            // this is reached and everything else in the pool is not.
-            //
-            // The gateway is in the pool too, but that traffic is delivered
-            // locally and policed by `tohost` on the input hook, which this
-            // forward-path rule never sees.
-            let sources = src4(sandbox);
-            refuse(
-                out,
-                log,
-                "add",
-                ALLOW_CHAIN,
-                &format!("ip saddr {sources} ip daddr {}", sandbox.pool.cidr()),
-                Refusal::Neighbour,
-            );
             let _ = writeln!(
                 out,
                 "add rule inet {FILTER_TABLE} {ALLOW_CHAIN} ip saddr {sources} accept"
@@ -1653,7 +1665,7 @@ fn nat_rules(out: &mut String, sandbox: &SandboxRules) {
                 sandbox
                     .peers
                     .iter()
-                    .map(|peer| peer.to_string())
+                    .map(|peer| peer.address.to_string())
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -1808,6 +1820,37 @@ pub async fn flush_conntrack(guest_ip: Ipv4Addr, guest_ip6: Ipv6Addr) {
                 );
                 return;
             }
+        }
+    }
+}
+
+/// Deletes the conntrack entries of flows between two sandbox addresses,
+/// opened by either.
+pub async fn flush_conntrack_between(a: Ipv4Addr, b: Ipv4Addr) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let (a, b) = (a.to_string(), b.to_string());
+    for (source, destination) in [(&a, &b), (&b, &a)] {
+        let run = tokio::process::Command::new("conntrack")
+            .args([
+                "-D",
+                "-f",
+                "ipv4",
+                "--orig-src",
+                source,
+                "--orig-dst",
+                destination,
+            ])
+            .output()
+            .await;
+        if let Err(err) = run {
+            tracing::warn!(
+                %err,
+                "could not flush conntrack entries; flows between peers that a \
+                 membership no longer admits may outlive it until they idle out"
+            );
+            return;
         }
     }
 }
@@ -2181,7 +2224,7 @@ mod tests {
     fn a_remote_peer_is_reachable_in_both_directions() {
         let mut s = sandbox(Mode::None);
         // An address outside this node's own slice: it lives on another node.
-        s.peers = vec![Ipv4Addr::new(10, 99, 4, 6)];
+        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 4, 6)]);
         let ruleset = render(&[s]);
 
         assert!(ruleset.contains("ip saddr 10.99.0.6 ip daddr 10.99.4.6 accept"));
@@ -2329,7 +2372,7 @@ mod tests {
     #[test]
     fn the_metadata_denial_outranks_a_declared_peer() {
         let mut s = sandbox(Mode::None);
-        s.peers = vec!["169.254.169.254".parse().unwrap()];
+        s.peers = crate::policy::open_peers(&["169.254.169.254".parse().unwrap()]);
         let ruleset = render(&[s]);
 
         let deny = "sandbox ip saddr 10.99.0.6 ip daddr 169.254.0.0/16 drop";
@@ -2350,7 +2393,8 @@ mod tests {
     #[test]
     fn a_private_network_peer_outranks_the_pool_denial() {
         let mut s = sandbox(Mode::Open);
-        s.peers = vec![Ipv4Addr::new(10, 99, 0, 10), Ipv4Addr::new(10, 99, 4, 6)];
+        s.peers =
+            crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10), Ipv4Addr::new(10, 99, 4, 6)]);
         let ruleset = render(&[s]);
 
         let deny = "allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16 drop";
@@ -2380,13 +2424,19 @@ mod tests {
         assert!(open.contains("allow ip saddr 10.99.0.6 accept"));
         assert!(open.contains("ip daddr != 10.99.0.0/16 masquerade"));
 
-        // Allowlist is unchanged in every respect, proxy included.
-        let allowlist = render(&[sandbox(Mode::Allowlist)]);
+        // Every mode denies the pool, and the proxy stays reachable.
+        let mut allowlist = sandbox(Mode::Allowlist);
+        allowlist.allow_cidrs = vec!["10.0.0.0/8".into()];
+        let allowlist = render(&[allowlist]);
         assert!(allowlist.contains(&format!(
             "tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 tcp dport {PROXY_PORT} accept"
         )));
-        assert!(!allowlist.contains("ip daddr 10.99.0.0/16 drop"));
-        assert!(!render(&[sandbox(Mode::None)]).contains("ip daddr 10.99.0.0/16 drop"));
+        let pool = "allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16 drop";
+        assert!(
+            allowlist.find(pool) < allowlist.find("ip daddr 10.0.0.0/8 accept"),
+            "an allowance spanning the pool reaches no sandbox:\n{allowlist}"
+        );
+        assert!(render(&[sandbox(Mode::None)]).contains(pool));
     }
 
     /// Every pool-wide rule names the pool the fleet was given, not the
@@ -2416,7 +2466,7 @@ mod tests {
         let orchestrator = IpAddr::V4(Ipv4Addr::new(172, 18, 0, 4));
         for mode in [Mode::None, Mode::Allowlist, Mode::Open] {
             let mut s = sandbox(mode);
-            s.peers = vec![Ipv4Addr::new(10, 99, 0, 10)];
+            s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
             let ruleset = render_with(&[s], &[orchestrator], DropLog::Off);
 
             let deny = "sandbox ip daddr 172.18.0.4 drop";
@@ -2616,9 +2666,54 @@ mod tests {
     #[test]
     fn peers_are_allowed_independently_of_egress_mode() {
         let mut s = sandbox(Mode::None);
-        s.peers = vec![Ipv4Addr::new(10, 99, 0, 10)];
+        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
         let ruleset = render(&[s]);
         assert!(ruleset.contains("ip saddr 10.99.0.6 ip daddr 10.99.0.10 accept"));
+    }
+
+    /// Each direction renders what the memberships admit: every flow, the
+    /// accepted ports over both transports, or no accept at all.
+    #[test]
+    fn peer_accepts_follow_what_the_memberships_admit() {
+        let mut s = sandbox(Mode::Allowlist);
+        s.peers = vec![
+            Peering {
+                address: Ipv4Addr::new(10, 99, 0, 10),
+                outbound: Reach::Ports(vec![80, 8080]),
+                inbound: Reach::Closed,
+            },
+            Peering {
+                address: Ipv4Addr::new(10, 99, 4, 6),
+                outbound: Reach::Closed,
+                inbound: Reach::Ports(vec![5432]),
+            },
+        ];
+        let ruleset = render(&[s]);
+        let peer_rules: Vec<&str> = ruleset
+            .lines()
+            .filter(|line| line.contains("allow ip saddr") && line.contains("ip daddr 10.99."))
+            .filter(|line| !line.contains("10.99.0.0/16"))
+            .collect();
+        assert_eq!(
+            peer_rules,
+            [
+                "add rule inet burrow allow ip saddr 10.99.0.6 ip daddr 10.99.0.10 tcp dport { 80, 8080 } accept",
+                "add rule inet burrow allow ip saddr 10.99.0.6 ip daddr 10.99.0.10 udp dport { 80, 8080 } accept",
+                "add rule inet burrow allow ip saddr 10.99.4.6 ip daddr 10.99.0.6 tcp dport { 5432 } accept",
+                "add rule inet burrow allow ip saddr 10.99.4.6 ip daddr 10.99.0.6 udp dport { 5432 } accept",
+            ]
+        );
+        // Both are exempt from the redirect, so the firewall refuses what
+        // they do not admit rather than the proxy.
+        assert!(
+            ruleset.contains(
+                "prerouting ip saddr 10.99.0.6 ip daddr { 10.99.0.10, 10.99.4.6 } accept"
+            )
+        );
+        let pool = ruleset
+            .find("allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16 drop")
+            .unwrap();
+        assert!(ruleset.find("dport { 5432 } accept").unwrap() < pool);
     }
 
     #[test]
@@ -2808,7 +2903,8 @@ mod tests {
     #[test]
     fn peer_traffic_is_exempt_from_the_egress_redirect() {
         let mut s = sandbox(Mode::Allowlist);
-        s.peers = vec![Ipv4Addr::new(10, 99, 0, 10), Ipv4Addr::new(10, 99, 4, 6)];
+        s.peers =
+            crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10), Ipv4Addr::new(10, 99, 4, 6)]);
         let rules = render(&[s]);
 
         let exempt = "prerouting ip saddr 10.99.0.6 ip daddr { 10.99.0.10, 10.99.4.6 } accept";
@@ -2871,7 +2967,7 @@ mod tests {
             let mut s = sandbox(mode);
             s.deny_cidrs = vec!["169.254.169.254/32".into(), "10.77.0.0/16".into()];
             s.allow_cidrs = vec!["10.77.0.0/16".into()];
-            s.peers = vec![Ipv4Addr::new(10, 99, 0, 10)];
+            s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
             let rules = render(&[s]);
 
             let deny = "sandbox ip saddr 10.99.0.6 ip daddr 10.77.0.0/16 drop";
@@ -3048,7 +3144,7 @@ mod tests {
             let mut s = sandbox(mode);
             s.deny_cidrs = vec!["10.77.0.0/16".into()];
             s.allow_cidrs = vec!["10.88.0.0/16".into()];
-            s.peers = vec![Ipv4Addr::new(10, 99, 0, 10)];
+            s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
             let rules = render_with(
                 &[s],
                 &[IpAddr::V4(Ipv4Addr::new(172, 18, 0, 4))],
@@ -3082,7 +3178,7 @@ mod tests {
         let mut s = sandbox(Mode::Open);
         s.deny_cidrs = vec!["nonsense\n".into()];
         s.allow_cidrs = vec!["10.77.0.0/16".into()];
-        s.peers = vec![Ipv4Addr::new(10, 99, 0, 10)];
+        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
         let rules = render(&[s]);
 
         let drop = rules
@@ -3420,7 +3516,7 @@ mod tests {
     #[test]
     fn a_sandbox_that_changes_others_is_not_added_alone() {
         let mut peered = sandbox(Mode::Open);
-        peered.peers = vec![Ipv4Addr::new(10, 99, 0, 10)];
+        peered.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
         assert!(render_added(&peered, DropLog::Off).is_none());
         assert!(render_added(&public(Mode::Open), DropLog::Off).is_none());
     }

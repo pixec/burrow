@@ -502,6 +502,181 @@ pub struct Deny<'a> {
     pub is_ipv6_denied: bool,
 }
 
+/// Most ports one private-network membership may accept peers on.
+pub const MAX_MEMBER_INGRESS_PORTS: usize = 64;
+
+/// The new flows private-network membership admits in one direction between
+/// two sandboxes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Reach {
+    #[default]
+    Closed,
+    /// TCP and UDP to these destination ports, sorted. Nothing else, ICMP
+    /// included.
+    Ports(Vec<u16>),
+    Open,
+}
+
+impl Reach {
+    pub(crate) fn admits(&self, transport: Transport, port: u16) -> bool {
+        match self {
+            Reach::Closed => false,
+            Reach::Ports(ports) => {
+                transport != Transport::Icmp && ports.binary_search(&port).is_ok()
+            }
+            Reach::Open => true,
+        }
+    }
+
+    fn widen(&mut self, other: Reach) {
+        *self = match (std::mem::take(self), other) {
+            (Reach::Open, _) | (_, Reach::Open) => Reach::Open,
+            (Reach::Closed, other) | (other, Reach::Closed) => other,
+            (Reach::Ports(mut ours), Reach::Ports(theirs)) => {
+                ours.extend(theirs);
+                ours.sort_unstable();
+                ours.dedup();
+                Reach::Ports(ours)
+            }
+        };
+    }
+
+    /// Whether this admits every flow `other` does.
+    pub fn covers(&self, other: &Reach) -> bool {
+        match (self, other) {
+            (Reach::Open, _) | (_, Reach::Closed) => true,
+            (Reach::Closed, _) | (Reach::Ports(_), Reach::Open) => false,
+            (Reach::Ports(ours), Reach::Ports(theirs)) => {
+                theirs.iter().all(|port| ours.binary_search(port).is_ok())
+            }
+        }
+    }
+}
+
+/// One sandbox's membership of one private network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub address: Ipv4Addr,
+    pub network: String,
+    /// Ports peers may open flows to; empty is every port.
+    pub ingress_ports: Vec<u32>,
+    pub is_egress_allowed: bool,
+    pub is_ingress_allowed: bool,
+}
+
+impl Member {
+    /// What peers on this network may open to this member. A port out of
+    /// range admits nothing rather than the ports that happened to parse.
+    fn ingress(&self) -> Reach {
+        if !self.is_ingress_allowed || self.ingress_ports.len() > MAX_MEMBER_INGRESS_PORTS {
+            return Reach::Closed;
+        }
+        if self.ingress_ports.is_empty() {
+            return Reach::Open;
+        }
+        let ports: Option<Vec<u16>> = self
+            .ingress_ports
+            .iter()
+            .map(|port| u16::try_from(*port).ok().filter(|p| *p != 0))
+            .collect();
+        match ports {
+            Some(mut ports) => {
+                ports.sort_unstable();
+                ports.dedup();
+                Reach::Ports(ports)
+            }
+            None => Reach::Closed,
+        }
+    }
+
+    /// What this member may open to `peer`, a member of the same network.
+    fn reach(&self, peer: &Member) -> Reach {
+        if self.is_egress_allowed {
+            peer.ingress()
+        } else {
+            Reach::Closed
+        }
+    }
+}
+
+/// A sandbox sharing a private network with another, and the flows each may
+/// open to the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peering {
+    pub address: Ipv4Addr,
+    /// New flows this sandbox may open to the peer.
+    pub outbound: Reach,
+    /// New flows the peer may open to this sandbox.
+    pub inbound: Reach,
+}
+
+/// The peerings of the sandbox at `address`, from every membership the node
+/// knows of, its own among them.
+///
+/// A flow from one member to another is admitted when some network both
+/// belong to admits it: the sender's membership allows egress and the
+/// receiver's allows ingress to the flow's port. Each network is a grant of
+/// its own, so a pair sharing several is admitted by any of them. Every
+/// address sharing a network appears, even with both directions closed.
+pub fn peerings(address: Ipv4Addr, members: &[Member]) -> Vec<Peering> {
+    let mut out: std::collections::BTreeMap<Ipv4Addr, Peering> = Default::default();
+    for own in members.iter().filter(|m| m.address == address) {
+        for peer in members
+            .iter()
+            .filter(|m| m.network == own.network && m.address != address)
+        {
+            let peering = out.entry(peer.address).or_insert_with(|| Peering {
+                address: peer.address,
+                outbound: Reach::Closed,
+                inbound: Reach::Closed,
+            });
+            peering.outbound.widen(own.reach(peer));
+            peering.inbound.widen(peer.reach(own));
+        }
+    }
+    out.into_values().collect()
+}
+
+/// Peerings open both ways to each of `addresses`.
+#[cfg(test)]
+pub(crate) fn open_peers(addresses: &[Ipv4Addr]) -> Vec<Peering> {
+    addresses
+        .iter()
+        .map(|&address| Peering {
+            address,
+            outbound: Reach::Open,
+            inbound: Reach::Open,
+        })
+        .collect()
+}
+
+/// The peers whose flows with a sandbox must be cut now that its peerings are
+/// `after`: those admitted less than in `before`, and those no longer peers.
+/// With `before` unknown, every peer not open both ways.
+pub fn narrowed(before: Option<&[Peering]>, after: &[Peering]) -> Vec<Ipv4Addr> {
+    let Some(before) = before else {
+        return after
+            .iter()
+            .filter(|p| p.outbound != Reach::Open || p.inbound != Reach::Open)
+            .map(|p| p.address)
+            .collect();
+    };
+    let mut out: Vec<Ipv4Addr> = before
+        .iter()
+        .filter(
+            |old| match after.iter().find(|p| p.address == old.address) {
+                Some(new) => {
+                    !new.outbound.covers(&old.outbound) || !new.inbound.covers(&old.inbound)
+                }
+                None => true,
+            },
+        )
+        .map(|old| old.address)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// One sandbox's L3 policy, validated once rather than per flow.
 #[derive(Debug, Clone)]
 pub struct Rules {
@@ -509,7 +684,7 @@ pub struct Rules {
     allowance: Option<(Vec<Cidr>, Vec<u16>)>,
     denials: Option<Denials>,
     is_ipv6_denied: bool,
-    peers: Vec<Ipv4Addr>,
+    peers: Vec<Peering>,
 }
 
 impl Rules {
@@ -521,7 +696,7 @@ impl Rules {
         allow_cidrs: &[String],
         allow_ports: &[u32],
         deny: Deny<'_>,
-        peers: &[Ipv4Addr],
+        peers: &[Peering],
     ) -> Self {
         Self {
             mode,
@@ -594,7 +769,11 @@ pub fn decide(
     transport: Transport,
     port: u16,
 ) -> Verdict {
-    let is_peer = matches!(destination, IpAddr::V4(v4) if rules.peers.contains(&v4));
+    let peer = match destination {
+        IpAddr::V4(v4) => rules.peers.iter().find(|p| p.address == v4),
+        IpAddr::V6(_) => None,
+    };
+    let is_peer = peer.is_some();
     // A sandbox denied IPv6 gets no v6 redirect: the proxy is egress too.
     let is_redirected_family = destination.is_ipv4() || !rules.is_ipv6_denied;
     // Denied ports on 80 and 443 are not exempt from the redirect. The proxy
@@ -647,13 +826,18 @@ pub fn decide(
         return Verdict::Deny(reason);
     }
     let destination = v4;
-    if is_peer {
-        return Verdict::Direct;
+    if let Some(peer) = peer {
+        return match peer.outbound.admits(transport, port) {
+            true => Verdict::Direct,
+            false => Verdict::Deny(PEER_REFUSAL),
+        };
+    }
+    // Membership is the only way to another sandbox: neither open mode nor an
+    // allowance reaches into the pool.
+    if node.pool.contains(IpAddr::V4(destination)) {
+        return Verdict::Deny("destination is another sandbox");
     }
     if rules.mode == Mode::Open {
-        if node.pool.contains(IpAddr::V4(destination)) {
-            return Verdict::Deny("destination is another sandbox");
-        }
         return Verdict::Direct;
     }
     if let Some((cidrs, ports)) = &rules.allowance
@@ -670,15 +854,17 @@ pub fn decide(
     })
 }
 
+const PEER_REFUSAL: &str = "private network membership does not admit this flow";
+
 /// Decides a new flow arriving for the sandbox with `rules` from `source`,
-/// another sandbox's address: the `ip saddr {peer} ip daddr {guest} accept`
-/// its sandbox chain renders, which is all a flow arriving over the mesh meets
-/// on Linux.
-pub fn decide_ingress(rules: &Rules, source: Ipv4Addr) -> Verdict {
-    if rules.peers.contains(&source) {
-        Verdict::Direct
-    } else {
-        Verdict::Deny("source shares no private network with this sandbox")
+/// another sandbox's address: the `ip saddr {peer} ip daddr {guest}` accepts
+/// its sandbox chain renders, which are all a flow arriving over the mesh
+/// meets on Linux.
+pub fn decide_ingress(rules: &Rules, source: Ipv4Addr, transport: Transport, port: u16) -> Verdict {
+    match rules.peers.iter().find(|p| p.address == source) {
+        Some(peer) if peer.inbound.admits(transport, port) => Verdict::Direct,
+        Some(_) => Verdict::Deny(PEER_REFUSAL),
+        None => Verdict::Deny("source shares no private network with this sandbox"),
     }
 }
 
@@ -691,14 +877,20 @@ pub fn decide_ingress(rules: &Rules, source: Ipv4Addr) -> Verdict {
 /// this node, and `None` when the flow leaves over the mesh for the
 /// receiver's node to admit. Anything but `Direct` from the sender stands, so
 /// allowlist web traffic to a non-member still goes to the proxy.
-pub fn decide_peer(sender: Option<Verdict>, receiver: Option<&Rules>, source: Ipv4Addr) -> Verdict {
+pub fn decide_peer(
+    sender: Option<Verdict>,
+    receiver: Option<&Rules>,
+    source: Ipv4Addr,
+    transport: Transport,
+    port: u16,
+) -> Verdict {
     if let Some(verdict) = sender
         && verdict != Verdict::Direct
     {
         return verdict;
     }
     match receiver {
-        Some(rules) => decide_ingress(rules, source),
+        Some(rules) => decide_ingress(rules, source, transport, port),
         None => Verdict::Direct,
     }
 }
@@ -925,11 +1117,11 @@ mod tests {
         allow_ports.allow_ports = vec![5432];
         let mut open = sandbox(Mode::Open);
         open.deny_cidrs = vec!["10.2.9.0/24".into()];
-        open.peers = vec![peer];
+        open.peers = open_peers(&[peer]);
         let mut broken = sandbox(Mode::Open);
         broken.deny_cidrs = vec!["not a cidr".into()];
         let mut allow_with_peer = sandbox(Mode::Allowlist);
-        allow_with_peer.peers = vec![peer];
+        allow_with_peer.peers = open_peers(&[peer]);
         // Port denials: everywhere, a range, one transport, and one scoped to
         // a range, in both modes that have egress to deny.
         let smtp = vec![
@@ -953,7 +1145,7 @@ mod tests {
         ];
         let mut open_ports = sandbox(Mode::Open);
         open_ports.deny_ports = smtp.clone();
-        open_ports.peers = vec![peer];
+        open_ports.peers = open_peers(&[peer]);
         let mut allow_ports_denied = sandbox(Mode::Allowlist);
         allow_ports_denied.allow_cidrs = vec!["10.2.0.0/16".into()];
         allow_ports_denied.deny_ports = smtp.clone();
@@ -967,6 +1159,21 @@ mod tests {
             first: 600,
             last: 599,
             ..Default::default()
+        }];
+        // Peers a membership narrows: one reachable on two ports, and one
+        // not at all from a sandbox whose allowance spans the pool.
+        let mut open_narrowed = sandbox(Mode::Open);
+        open_narrowed.peers = vec![Peering {
+            address: peer,
+            outbound: Reach::Ports(vec![22, 5432]),
+            inbound: Reach::Open,
+        }];
+        let mut allow_pool = sandbox(Mode::Allowlist);
+        allow_pool.allow_cidrs = vec!["10.99.0.0/16".into()];
+        allow_pool.peers = vec![Peering {
+            address: peer,
+            outbound: Reach::Closed,
+            inbound: Reach::Open,
         }];
 
         let destinations = [
@@ -1011,6 +1218,8 @@ mod tests {
             open_ports,
             allow_ports_denied,
             broken_ports,
+            open_narrowed,
+            allow_pool,
         ] {
             let ruleset = render_with(std::slice::from_ref(&sandbox), &[CONTROL], DropLog::Off);
             let rules = rules_of(&sandbox);
@@ -1030,7 +1239,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 11 * 9 * 11);
+        assert_eq!(checked, 13 * 9 * 11);
     }
 
     /// What the rendered ruleset does with the first packet of a new flow
@@ -1106,126 +1315,473 @@ mod tests {
         let local = (Ipv4Addr::new(10, 99, 0, 5), Ipv4Addr::new(10, 99, 0, 6));
         let neighbour = (Ipv4Addr::new(10, 99, 0, 9), Ipv4Addr::new(10, 99, 0, 10));
         let remote = Ipv4Addr::new(10, 99, 4, 6);
-        let member = |(host, guest): (Ipv4Addr, Ipv4Addr), mode, peer: Option<Ipv4Addr>| {
+        // The sender's egress, the receiver's ingress and the ports it
+        // accepts on; `None` shares no network.
+        let memberships: [Option<(bool, bool, &[u32])>; 6] = [
+            None,
+            Some((true, true, &[])),
+            Some((true, true, &[22, 8080])),
+            Some((true, true, &[5432])),
+            Some((false, true, &[])),
+            Some((true, false, &[])),
+        ];
+        let peers_of = |own: Ipv4Addr,
+                        sender: Ipv4Addr,
+                        receiver: Ipv4Addr,
+                        membership: Option<(bool, bool, &[u32])>| {
+            let Some((is_egress_allowed, is_ingress_allowed, ports)) = membership else {
+                return vec![];
+            };
+            peerings(
+                own,
+                &[
+                    Member {
+                        address: sender,
+                        network: "team".into(),
+                        ingress_ports: vec![],
+                        is_egress_allowed,
+                        is_ingress_allowed: true,
+                    },
+                    Member {
+                        address: receiver,
+                        network: "team".into(),
+                        ingress_ports: ports.to_vec(),
+                        is_egress_allowed: true,
+                        is_ingress_allowed,
+                    },
+                ],
+            )
+        };
+        let member = |(host, guest): (Ipv4Addr, Ipv4Addr), mode, peers: Vec<Peering>| {
             let mut s = sandbox(mode);
             s.sandbox_id = format!("sbx_{guest}");
             s.host_ip = host;
             s.guest_ip = guest;
-            s.peers = peer.into_iter().collect();
+            s.peers = peers;
             s
         };
         let probes = [
             (Transport::Tcp, 80),
             (Transport::Tcp, 443),
             (Transport::Tcp, 22),
+            (Transport::Udp, 22),
+            (Transport::Tcp, 8080),
             (Transport::Udp, 5432),
             (Transport::Icmp, 0),
         ];
         let mut checked = 0;
         for sender_mode in [Mode::None, Mode::Allowlist, Mode::Open] {
-            for receiver_mode in [Mode::None, Mode::Allowlist, Mode::Open] {
-                for is_member in [true, false] {
-                    // A denied range covering the peer, or denied ports
-                    // narrowed to nothing else: either is egress, and holds
-                    // between peers as it does towards the internet.
-                    for denial in [None, Some(false), Some(true)] {
-                        let is_denied = denial.is_some();
-                        let deny = |sandbox: &mut SandboxRules, cidr: &str| match denial {
-                            Some(false) => sandbox.deny_cidrs = vec![cidr.into()],
-                            Some(true) => {
-                                sandbox.deny_ports = vec![
-                                    PortDenial {
-                                        protocol: Some(Protocol::Tcp),
-                                        first: 22,
-                                        cidrs: vec![cidr.into()],
-                                        ..Default::default()
-                                    },
-                                    PortDenial {
-                                        protocol: None,
-                                        first: 5000,
-                                        last: 6000,
-                                        ..Default::default()
-                                    },
-                                ]
+            // An allowance over the whole pool reaches no sandbox that
+            // membership does not.
+            for is_pool_allowed in [false, true] {
+                for receiver_mode in [Mode::None, Mode::Allowlist, Mode::Open] {
+                    for membership in memberships {
+                        // A denied range covering the peer, or denied ports
+                        // narrowed to nothing else: either is egress, and
+                        // holds between peers as it does towards the internet.
+                        for denial in [None, Some(false), Some(true)] {
+                            let is_denied = denial.is_some();
+                            let deny = |sandbox: &mut SandboxRules, cidr: &str| {
+                                if is_pool_allowed {
+                                    sandbox.allow_cidrs = vec!["10.99.0.0/16".into()];
+                                }
+                                match denial {
+                                    Some(false) => sandbox.deny_cidrs = vec![cidr.into()],
+                                    Some(true) => {
+                                        sandbox.deny_ports = vec![
+                                            PortDenial {
+                                                protocol: Some(Protocol::Tcp),
+                                                first: 22,
+                                                cidrs: vec![cidr.into()],
+                                                ..Default::default()
+                                            },
+                                            PortDenial {
+                                                protocol: None,
+                                                first: 5000,
+                                                last: 6000,
+                                                ..Default::default()
+                                            },
+                                        ]
+                                    }
+                                    None => {}
+                                }
+                            };
+                            let case = format!(
+                                "{sender_mode:?} pool={is_pool_allowed} -> {receiver_mode:?} \
+                                 {membership:?} denied={is_denied}"
+                            );
+                            for (transport, port) in probes {
+                                // Both on this node.
+                                let mut sender = member(
+                                    local,
+                                    sender_mode,
+                                    peers_of(local.1, local.1, neighbour.1, membership),
+                                );
+                                deny(&mut sender, "10.99.0.8/29");
+                                let receiver = member(
+                                    neighbour,
+                                    receiver_mode,
+                                    peers_of(neighbour.1, local.1, neighbour.1, membership),
+                                );
+                                let ruleset = render_with(
+                                    &[sender.clone(), receiver.clone()],
+                                    &[],
+                                    DropLog::Off,
+                                );
+                                let decided = decide_peer(
+                                    Some(decide(
+                                        &rules_of(&sender),
+                                        local.0,
+                                        &NodeDenials::default(),
+                                        IpAddr::V4(neighbour.1),
+                                        transport,
+                                        port,
+                                    )),
+                                    Some(&rules_of(&receiver)),
+                                    local.1,
+                                    transport,
+                                    port,
+                                );
+                                let rendered = evaluate_between(
+                                    &ruleset,
+                                    local.1,
+                                    neighbour.1,
+                                    transport,
+                                    port,
+                                );
+                                assert!(
+                                    same_kind(decided, rendered),
+                                    "local {case} {transport:?}/{port}: {decided:?} vs {rendered:?}"
+                                );
+
+                                // Leaving for a peer on another node.
+                                let mut sender = member(
+                                    local,
+                                    sender_mode,
+                                    peers_of(local.1, local.1, remote, membership),
+                                );
+                                deny(&mut sender, "10.99.4.0/24");
+                                let ruleset =
+                                    render_with(std::slice::from_ref(&sender), &[], DropLog::Off);
+                                let decided = decide_peer(
+                                    Some(decide(
+                                        &rules_of(&sender),
+                                        local.0,
+                                        &NodeDenials::default(),
+                                        IpAddr::V4(remote),
+                                        transport,
+                                        port,
+                                    )),
+                                    None,
+                                    local.1,
+                                    transport,
+                                    port,
+                                );
+                                let rendered =
+                                    evaluate_between(&ruleset, local.1, remote, transport, port);
+                                assert!(
+                                    same_kind(decided, rendered),
+                                    "outbound {case} {transport:?}/{port}: {decided:?} vs {rendered:?}"
+                                );
+
+                                // Arriving over the mesh from a peer on another node.
+                                let mut receiver = member(
+                                    neighbour,
+                                    receiver_mode,
+                                    peers_of(neighbour.1, remote, neighbour.1, membership),
+                                );
+                                deny(&mut receiver, "10.99.4.0/24");
+                                let ruleset =
+                                    render_with(std::slice::from_ref(&receiver), &[], DropLog::Off);
+                                let decided = decide_peer(
+                                    None,
+                                    Some(&rules_of(&receiver)),
+                                    remote,
+                                    transport,
+                                    port,
+                                );
+                                let rendered = evaluate_between(
+                                    &ruleset,
+                                    remote,
+                                    neighbour.1,
+                                    transport,
+                                    port,
+                                );
+                                assert!(
+                                    same_kind(decided, rendered),
+                                    "inbound {case} {transport:?}/{port}: {decided:?} vs {rendered:?}"
+                                );
+                                checked += 3;
                             }
-                            None => {}
-                        };
-                        for (transport, port) in probes {
-                            // Both on this node.
-                            let mut sender =
-                                member(local, sender_mode, is_member.then_some(neighbour.1));
-                            deny(&mut sender, "10.99.0.8/29");
-                            let receiver =
-                                member(neighbour, receiver_mode, is_member.then_some(local.1));
-                            let ruleset =
-                                render_with(&[sender.clone(), receiver.clone()], &[], DropLog::Off);
-                            let decided = decide_peer(
-                                Some(decide(
-                                    &rules_of(&sender),
-                                    local.0,
-                                    &NodeDenials::default(),
-                                    IpAddr::V4(neighbour.1),
-                                    transport,
-                                    port,
-                                )),
-                                Some(&rules_of(&receiver)),
-                                local.1,
-                            );
-                            let rendered =
-                                evaluate_between(&ruleset, local.1, neighbour.1, transport, port);
-                            assert!(
-                                same_kind(decided, rendered),
-                                "local {sender_mode:?} -> {receiver_mode:?} member={is_member} \
-                                 denied={is_denied} {transport:?}/{port}: {decided:?} vs {rendered:?}"
-                            );
-
-                            // Leaving for a peer on another node.
-                            let mut sender =
-                                member(local, sender_mode, is_member.then_some(remote));
-                            deny(&mut sender, "10.99.4.0/24");
-                            let ruleset =
-                                render_with(std::slice::from_ref(&sender), &[], DropLog::Off);
-                            let decided = decide_peer(
-                                Some(decide(
-                                    &rules_of(&sender),
-                                    local.0,
-                                    &NodeDenials::default(),
-                                    IpAddr::V4(remote),
-                                    transport,
-                                    port,
-                                )),
-                                None,
-                                local.1,
-                            );
-                            let rendered =
-                                evaluate_between(&ruleset, local.1, remote, transport, port);
-                            assert!(
-                                same_kind(decided, rendered),
-                                "outbound {sender_mode:?} member={is_member} denied={is_denied} \
-                                 {transport:?}/{port}: {decided:?} vs {rendered:?}"
-                            );
-
-                            // Arriving over the mesh from a peer on another node.
-                            let mut receiver =
-                                member(neighbour, receiver_mode, is_member.then_some(remote));
-                            deny(&mut receiver, "10.99.4.0/24");
-                            let ruleset =
-                                render_with(std::slice::from_ref(&receiver), &[], DropLog::Off);
-                            let decided = decide_peer(None, Some(&rules_of(&receiver)), remote);
-                            let rendered =
-                                evaluate_between(&ruleset, remote, neighbour.1, transport, port);
-                            assert!(
-                                same_kind(decided, rendered),
-                                "inbound {receiver_mode:?} member={is_member} denied={is_denied} \
-                                 {transport:?}/{port}: {decided:?} vs {rendered:?}"
-                            );
-                            checked += 3;
                         }
                     }
                 }
             }
         }
-        assert_eq!(checked, 3 * 3 * 2 * 3 * 5 * 3);
+        assert_eq!(checked, 3 * 2 * 3 * 6 * 3 * 7 * 3);
+    }
+
+    const API: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 6);
+    const WORKER: Ipv4Addr = Ipv4Addr::new(10, 99, 4, 6);
+
+    fn joined(address: Ipv4Addr, network: &str) -> Member {
+        Member {
+            address,
+            network: network.into(),
+            ingress_ports: vec![],
+            is_egress_allowed: true,
+            is_ingress_allowed: true,
+        }
+    }
+
+    fn peering(own: Ipv4Addr, peer: Ipv4Addr, members: &[Member]) -> Peering {
+        peerings(own, members)
+            .into_iter()
+            .find(|p| p.address == peer)
+            .expect("the pair shares a network")
+    }
+
+    /// Both directions of every flow kind between the two, as each end's
+    /// node decides it: the sender's [`decide`], and the receiver's
+    /// [`decide_ingress`].
+    fn flows(members: &[Member], from: Ipv4Addr, to: Ipv4Addr) -> Vec<(Transport, u16, bool)> {
+        let sender = Rules::new(
+            "sbx_from",
+            Mode::None,
+            &[],
+            &[],
+            Deny::default(),
+            &peerings(from, members),
+        );
+        let receiver = Rules::new(
+            "sbx_to",
+            Mode::None,
+            &[],
+            &[],
+            Deny::default(),
+            &peerings(to, members),
+        );
+        let node = NodeDenials::default();
+        [
+            (Transport::Tcp, 8080),
+            (Transport::Udp, 8080),
+            (Transport::Tcp, 9090),
+            (Transport::Udp, 9999),
+            (Transport::Icmp, 0),
+        ]
+        .into_iter()
+        .map(|(transport, port)| {
+            let sent = decide(&sender, HOST, &node, IpAddr::V4(to), transport, port);
+            let received = decide_ingress(&receiver, from, transport, port);
+            assert_eq!(
+                sent == Verdict::Direct,
+                received == Verdict::Direct,
+                "both ends decide {from} -> {to} {transport:?}/{port} alike"
+            );
+            (transport, port, sent == Verdict::Direct)
+        })
+        .collect()
+    }
+
+    fn admitted(flows: &[(Transport, u16, bool)]) -> Vec<(Transport, u16)> {
+        flows
+            .iter()
+            .filter(|(_, _, is_admitted)| *is_admitted)
+            .map(|(transport, port, _)| (*transport, *port))
+            .collect()
+    }
+
+    #[test]
+    fn ingress_ports_narrow_what_peers_may_open_over_both_transports() {
+        let mut api = joined(API, "team");
+        api.ingress_ports = vec![8080];
+        let members = [api, joined(WORKER, "team")];
+        assert_eq!(
+            admitted(&flows(&members, WORKER, API)),
+            vec![(Transport::Tcp, 8080), (Transport::Udp, 8080)]
+        );
+        // The rule is the receiver's: the api still opens anything to the
+        // worker.
+        assert_eq!(admitted(&flows(&members, API, WORKER)).len(), 5);
+        assert_eq!(
+            decide_ingress(
+                &Rules::new(
+                    "sbx_api",
+                    Mode::Open,
+                    &[],
+                    &[],
+                    Deny::default(),
+                    &peerings(API, &members)
+                ),
+                WORKER,
+                Transport::Tcp,
+                9090
+            ),
+            Verdict::Deny(PEER_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn a_member_refusing_ingress_accepts_no_peer_initiated_flow() {
+        let mut worker = joined(WORKER, "team");
+        worker.is_ingress_allowed = false;
+        worker.ingress_ports = vec![8080];
+        let members = [joined(API, "team"), worker];
+        assert!(admitted(&flows(&members, API, WORKER)).is_empty());
+        assert_eq!(admitted(&flows(&members, WORKER, API)).len(), 5);
+        assert_eq!(
+            peering(WORKER, API, &members),
+            Peering {
+                address: API,
+                outbound: Reach::Open,
+                inbound: Reach::Closed,
+            }
+        );
+    }
+
+    #[test]
+    fn a_member_refusing_egress_opens_no_flow_to_peers() {
+        let mut worker = joined(WORKER, "team");
+        worker.is_egress_allowed = false;
+        let members = [joined(API, "team"), worker];
+        assert!(admitted(&flows(&members, WORKER, API)).is_empty());
+        assert_eq!(admitted(&flows(&members, API, WORKER)).len(), 5);
+    }
+
+    #[test]
+    fn each_shared_network_is_a_grant_of_its_own() {
+        // Two networks, each admitting one port: the pair gets both.
+        let mut api_a = joined(API, "a");
+        api_a.ingress_ports = vec![8080];
+        let mut api_b = joined(API, "b");
+        api_b.ingress_ports = vec![9090];
+        let members = [api_a, api_b, joined(WORKER, "a"), joined(WORKER, "b")];
+        assert_eq!(
+            peering(WORKER, API, &members).outbound,
+            Reach::Ports(vec![8080, 9090])
+        );
+
+        // One network lets the worker send but the api refuses ingress
+        // there; the other admits ingress but the worker may not send on
+        // it. Neither admits the flow, so the pair does not either.
+        let mut api_a = joined(API, "a");
+        api_a.is_ingress_allowed = false;
+        let mut worker_b = joined(WORKER, "b");
+        worker_b.is_egress_allowed = false;
+        let members = [api_a, joined(API, "b"), joined(WORKER, "a"), worker_b];
+        assert_eq!(peering(WORKER, API, &members).outbound, Reach::Closed);
+        assert_eq!(peering(API, WORKER, &members).inbound, Reach::Closed);
+        assert!(admitted(&flows(&members, WORKER, API)).is_empty());
+
+        // An open network outranks a narrowed one.
+        let mut api_a = joined(API, "a");
+        api_a.ingress_ports = vec![8080];
+        let members = [
+            api_a,
+            joined(API, "b"),
+            joined(WORKER, "a"),
+            joined(WORKER, "b"),
+        ];
+        assert_eq!(peering(WORKER, API, &members).outbound, Reach::Open);
+
+        // A network the pair does not share grants nothing.
+        let members = [joined(API, "a"), joined(WORKER, "b")];
+        assert!(peerings(WORKER, &members).is_empty());
+    }
+
+    #[test]
+    fn a_malformed_ingress_port_list_admits_nothing() {
+        for ports in [
+            vec![0],
+            vec![8080, 65536],
+            vec![1; MAX_MEMBER_INGRESS_PORTS + 1],
+        ] {
+            let mut api = joined(API, "team");
+            api.ingress_ports = ports.clone();
+            let members = [api, joined(WORKER, "team")];
+            assert_eq!(
+                peering(WORKER, API, &members).outbound,
+                Reach::Closed,
+                "{ports:?}"
+            );
+        }
+        let mut api = joined(API, "team");
+        api.ingress_ports = vec![9090, 8080, 8080];
+        let members = [api, joined(WORKER, "team")];
+        assert_eq!(
+            peering(WORKER, API, &members).outbound,
+            Reach::Ports(vec![8080, 9090])
+        );
+    }
+
+    #[test]
+    fn flows_are_cut_with_peers_admitted_less_than_before() {
+        let peer = |address: [u8; 4], outbound: Reach, inbound: Reach| Peering {
+            address: Ipv4Addr::from(address),
+            outbound,
+            inbound,
+        };
+        let before = [
+            peer([10, 99, 0, 10], Reach::Open, Reach::Open),
+            peer([10, 99, 0, 14], Reach::Open, Reach::Ports(vec![80])),
+            peer([10, 99, 0, 18], Reach::Open, Reach::Open),
+            peer([10, 99, 0, 22], Reach::Ports(vec![80]), Reach::Open),
+        ];
+        let after = [
+            peer([10, 99, 0, 10], Reach::Open, Reach::Ports(vec![8080])),
+            peer([10, 99, 0, 14], Reach::Open, Reach::Ports(vec![80, 443])),
+            peer([10, 99, 0, 22], Reach::Ports(vec![80]), Reach::Open),
+            peer([10, 99, 0, 26], Reach::Closed, Reach::Closed),
+        ];
+        // Narrowed, and gone; never widened, unchanged or new.
+        assert_eq!(
+            narrowed(Some(&before), &after),
+            vec![Ipv4Addr::new(10, 99, 0, 10), Ipv4Addr::new(10, 99, 0, 18)]
+        );
+        // Unknown before: every peer not open both ways.
+        assert_eq!(
+            narrowed(None, &after),
+            vec![
+                Ipv4Addr::new(10, 99, 0, 10),
+                Ipv4Addr::new(10, 99, 0, 14),
+                Ipv4Addr::new(10, 99, 0, 22),
+                Ipv4Addr::new(10, 99, 0, 26),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_narrower_reach_is_not_covered() {
+        let ports = |p: &[u16]| Reach::Ports(p.to_vec());
+        assert!(Reach::Open.covers(&ports(&[1])));
+        assert!(ports(&[1, 2]).covers(&ports(&[2])));
+        assert!(ports(&[1]).covers(&Reach::Closed));
+        assert!(!ports(&[1]).covers(&ports(&[1, 2])));
+        assert!(!ports(&[1, 2]).covers(&Reach::Open));
+        assert!(!Reach::Closed.covers(&ports(&[1])));
+    }
+
+    #[test]
+    fn an_allowance_over_the_pool_reaches_no_sandbox_membership_does_not() {
+        let rules = Rules::new(
+            "sbx",
+            Mode::Allowlist,
+            &["10.99.0.0/16".into()],
+            &[],
+            Deny::default(),
+            &[Peering {
+                address: WORKER,
+                outbound: Reach::Closed,
+                inbound: Reach::Open,
+            }],
+        );
+        let node = NodeDenials::default();
+        for to in [WORKER, Ipv4Addr::new(10, 99, 8, 6)] {
+            assert!(matches!(
+                decide(&rules, HOST, &node, IpAddr::V4(to), Transport::Tcp, 5432),
+                Verdict::Deny(_)
+            ));
+        }
     }
 
     #[test]
@@ -1327,7 +1883,7 @@ mod tests {
                 }],
                 ..Default::default()
             },
-            &[peer],
+            &open_peers(&[peer]),
         );
         let node = NodeDenials::default();
         let at = |to: IpAddr, transport, port| decide(&rules, HOST, &node, to, transport, port);

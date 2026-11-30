@@ -576,6 +576,11 @@ message NetworkMember {
   string sandbox_id = 1;
   string alias = 2;
   string guest_ip = 3;
+  // The membership's rules, as in common.NetworkMembership. A node decides a
+  // flow between one of its sandboxes and this member by both memberships.
+  repeated uint32 ingress_ports = 4;
+  bool is_egress_allowed = 5;
+  bool is_ingress_allowed = 6;
 }
 
 message NodeHealthRequest {}

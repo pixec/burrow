@@ -62,7 +62,8 @@
 //! one. A new flow is decided by [`crate::policy::decide_peer`], the sender's
 //! own [`crate::policy::decide`] (so in allowlist mode a peer is decided
 //! ahead of the 80/443 proxy redirect) and the receiver's
-//! [`crate::policy::decide_ingress`], and then tracked both ways as conntrack
+//! [`crate::policy::decide_ingress`], each checking the memberships' egress,
+//! ingress and ingress ports, and then tracked both ways as conntrack
 //! would. A policy change re-decides every tracked flow and resets the TCP
 //! ends of any it now denies. Nothing outside the sandbox pool is ever routed.
 //! `.internal` names are answered by the resolver from the same directory
@@ -146,7 +147,7 @@ use burrow_proxy::{AuditLog, DeniedAddresses, EgressEvent, Proxy, Resolutions, R
 use tokio::sync::watch;
 
 use crate::ipam::Lease;
-use crate::policy::{Deny, PortDenial, Rules};
+use crate::policy::{Deny, Peering, PortDenial, Rules};
 
 pub use conn::GuestConn;
 pub use router::{MESH_MSS, Router, Uplink};
@@ -202,7 +203,7 @@ impl Policy {
         allow_cidrs: &[String],
         allow_ports: &[u32],
         deny_ports: &[PortDenial],
-        peers: &[Ipv4Addr],
+        peers: &[Peering],
     ) -> Self {
         let rules = Rules::new(
             &proxy.sandbox_id,

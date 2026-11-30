@@ -387,11 +387,20 @@ message HttpRule {
 }
 
 // Membership in a named private inter-sandbox network.
+//
+// A flow (a TCP connection, a UDP exchange or an ICMP echo) from one member to
+// another is admitted when some network both belong to admits it: the
+// sender's membership allows egress and the receiver's allows ingress on the
+// flow's destination port. Replies to an admitted flow always pass.
 message NetworkMembership {
   string network = 1;
-  // Ports this member accepts from peers; empty = all.
+  // Destination ports on which peers may open flows to this member, TCP and
+  // UDP alike; ICMP echo from a peer is then refused. Empty is every port.
+  // At most 64, each 1 to 65535.
   repeated uint32 ingress_ports = 2;
+  // Whether this member may open flows to peers on this network.
   bool is_egress_allowed = 3;
+  // Whether peers on this network may open flows to this member.
   bool is_ingress_allowed = 4;
   // Name this sandbox answers to on the network, as
   // "<alias>.<network>.internal". Empty means the sandbox id.

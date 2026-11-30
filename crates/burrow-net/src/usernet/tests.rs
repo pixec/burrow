@@ -19,7 +19,7 @@ use tokio::net::UnixDatagram;
 use tokio::sync::watch;
 
 use super::*;
-use crate::policy::{Transport, Verdict};
+use crate::policy::{Member, Transport, Verdict};
 
 const MAC: [u8; 6] = [0x02, 0x00, 0x0a, 0x63, 0x00, 0x06];
 const GUEST: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 6);
@@ -1110,7 +1110,7 @@ fn member(id: &str, mode: NetworkMode, peers: &[Ipv4Addr]) -> Policy {
         &[],
         &[],
         &[],
-        peers,
+        &crate::policy::open_peers(peers),
     )
 }
 
@@ -1286,7 +1286,7 @@ async fn a_denied_port_holds_towards_a_peer() {
             first: 8080,
             ..Default::default()
         }],
-        &[b.guest_ip],
+        &crate::policy::open_peers(&[b.guest_ip]),
     );
     let mut alpha = Guest::attach_to(&node, Arc::clone(&audit), a, denied);
     let beta = Guest::attach_to(
@@ -1402,6 +1402,247 @@ async fn icmp_and_udp_reach_a_peer() {
         .expect("the echo request");
     let ip = Ipv4Packet::new_checked(&request[..]).unwrap();
     assert_eq!(ip.src_addr(), a);
+}
+
+/// `api` and `worker` on network "team", each membership as given, and the
+/// policies each node builds from both.
+fn team(api: (Ipv4Addr, Member), worker: (Ipv4Addr, Member)) -> (Policy, Policy) {
+    let members = [api.1, worker.1];
+    let of = |id: &str, address| {
+        Policy::new(
+            SandboxPolicy {
+                sandbox_id: id.into(),
+                mode: NetworkMode::Open,
+                ..Default::default()
+            },
+            &[],
+            &[],
+            &[],
+            &crate::policy::peerings(address, &members),
+        )
+    };
+    (of("sbx_api", api.0), of("sbx_worker", worker.0))
+}
+
+fn joined(address: Ipv4Addr) -> (Ipv4Addr, Member) {
+    (
+        address,
+        Member {
+            address,
+            network: "team".into(),
+            ingress_ports: vec![],
+            is_egress_allowed: true,
+            is_ingress_allowed: true,
+        },
+    )
+}
+
+const PEER_REFUSAL: &str = "private network membership does not admit this flow";
+
+#[tokio::test]
+async fn a_members_ingress_ports_hold_against_its_peers() {
+    let (node, audit) = test_node().await;
+    let (a, w) = (net_at(6), net_at(10));
+    let mut api = joined(a.guest_ip);
+    api.1.ingress_ports = vec![8080];
+    let (api_policy, worker_policy) = team(api, joined(w.guest_ip));
+    let mut api = Guest::attach_to(&node, Arc::clone(&audit), a, api_policy);
+    let mut worker = Guest::attach_to(&node, audit, w, worker_policy);
+    let (a, w) = (a.guest_ip, w.guest_ip);
+
+    // The accepted port, both transports, and the replies.
+    worker
+        .send_tcp(w, SocketAddr::from((a, 8080)), Segment::syn(40200, 1))
+        .await;
+    let syn = api.recv_tcp(WAIT).await.expect("the syn on 8080");
+    assert!(syn.syn && syn.port == 8080);
+    let synack = Segment {
+        port: 8080,
+        control: TcpControl::Syn,
+        seq: 70,
+        ack: Some(2),
+        payload: &[],
+    };
+    api.send_tcp(a, SocketAddr::from((w, 40200)), synack).await;
+    assert!(worker.recv_tcp(WAIT).await.expect("the reply").syn);
+    worker.send_udp((w, 6000), (a, 8080), b"in").await;
+    assert_eq!(api.recv_udp(WAIT).await.expect("udp on 8080").2, b"in");
+    api.send_udp((a, 8080), (w, 6000), b"out").await;
+    assert_eq!(worker.recv_udp(WAIT).await.expect("its reply").2, b"out");
+
+    // Any other port, either transport, and an echo request, are refused.
+    worker
+        .send_tcp(w, SocketAddr::from((a, 9090)), Segment::syn(40201, 1))
+        .await;
+    assert!(worker.recv_tcp(WAIT).await.expect("a reset").rst);
+    worker
+        .audited(|e| e.reason == PEER_REFUSAL && e.port == 9090 && !e.is_allowed)
+        .await;
+    worker.send_udp((w, 6001), (a, 9999), b"no").await;
+    assert!(api.recv(QUIET).await.is_none(), "nothing else is delivered");
+
+    // The rule binds peers opening flows to the api, not the api itself.
+    api.send_tcp(a, SocketAddr::from((w, 9090)), Segment::syn(40202, 1))
+        .await;
+    assert!(worker.recv_tcp(WAIT).await.expect("the api's syn").syn);
+    assert_eq!(node.router.tracked(), 3);
+}
+
+#[tokio::test]
+async fn a_member_refusing_ingress_or_egress_is_held_to_it() {
+    let (node, audit) = test_node().await;
+    let (a, w) = (net_at(6), net_at(10));
+    let mut worker = joined(w.guest_ip);
+    worker.1.is_ingress_allowed = false;
+    let (api_policy, worker_policy) = team(joined(a.guest_ip), worker);
+    let mut api = Guest::attach_to(&node, Arc::clone(&audit), a, api_policy);
+    let mut worker = Guest::attach_to(&node, Arc::clone(&audit), w, worker_policy);
+    let (ai, wi) = (a.guest_ip, w.guest_ip);
+
+    api.send_tcp(ai, SocketAddr::from((wi, 8080)), Segment::syn(40210, 1))
+        .await;
+    assert!(api.recv_tcp(WAIT).await.expect("a reset").rst);
+    api.send_udp((ai, 6000), (wi, 8080), b"no").await;
+    assert!(worker.recv(QUIET).await.is_none());
+    // It still opens flows itself.
+    worker
+        .send_tcp(wi, SocketAddr::from((ai, 8080)), Segment::syn(40211, 1))
+        .await;
+    assert!(api.recv_tcp(WAIT).await.expect("the worker's syn").syn);
+
+    // A worker refusing egress instead opens nothing, and still accepts.
+    let mut refusing = joined(wi);
+    refusing.1.is_egress_allowed = false;
+    let (api_policy, worker_policy) = team(joined(ai), refusing);
+    api.policy.send_replace(api_policy);
+    worker.policy.send_replace(worker_policy);
+    worker
+        .send_tcp(wi, SocketAddr::from((ai, 8081)), Segment::syn(40212, 1))
+        .await;
+    let reset = worker.recv_tcp(WAIT).await.expect("a reset");
+    assert!(reset.rst, "{reset:?}");
+    assert!(api.recv(QUIET).await.is_none());
+    api.send_tcp(ai, SocketAddr::from((wi, 8081)), Segment::syn(40213, 1))
+        .await;
+    assert!(worker.recv_tcp(WAIT).await.expect("the api's syn").syn);
+}
+
+#[tokio::test]
+async fn a_narrowed_membership_cuts_a_flow_it_now_denies() {
+    let (node, audit) = test_node().await;
+    let (a, w) = (net_at(6), net_at(10));
+    let (api_policy, worker_policy) = team(joined(a.guest_ip), joined(w.guest_ip));
+    let mut api = Guest::attach_to(&node, Arc::clone(&audit), a, api_policy);
+    let mut worker = Guest::attach_to(&node, Arc::clone(&audit), w, worker_policy);
+    let (a, w) = (a.guest_ip, w.guest_ip);
+    let to_api = SocketAddr::from((a, 9090));
+    worker.send_tcp(w, to_api, Segment::syn(40220, 1000)).await;
+    api.recv_tcp(WAIT).await.expect("the syn");
+    let synack = Segment {
+        port: 9090,
+        control: TcpControl::Syn,
+        seq: 5000,
+        ack: Some(1001),
+        payload: &[],
+    };
+    api.send_tcp(a, SocketAddr::from((w, 40220)), synack).await;
+    worker.recv_tcp(WAIT).await.expect("the syn-ack");
+    let mut tcp = Tcp {
+        port: 40220,
+        dst: to_api,
+        seq: 1001,
+        ack: 5001,
+    };
+    worker.write(&mut tcp, b"x").await;
+    api.recv_tcp(WAIT).await.expect("data");
+
+    let mut narrowed = joined(a);
+    narrowed.1.ingress_ports = vec![8080];
+    let (api_policy, worker_policy) = team(narrowed, joined(w));
+    worker.policy.send_replace(worker_policy);
+    api.policy.send_replace(api_policy);
+    assert!(worker.recv_tcp(WAIT).await.expect("a reset").rst);
+    assert!(api.recv_tcp(WAIT).await.expect("a reset").rst);
+    assert_eq!(node.router.tracked(), 0);
+}
+
+#[tokio::test]
+async fn the_mesh_holds_both_ends_to_their_memberships() {
+    let remote_peer = Ipv4Addr::new(10, 99, 4, 6);
+    let (node, audit) = test_node().await;
+    let mesh = Arc::new(FakeMesh::default());
+    let uplink: Arc<dyn Uplink> = mesh.clone();
+    node.router.set_uplink(Arc::downgrade(&uplink));
+    let a = net_at(6);
+    let mut api = joined(a.guest_ip);
+    api.1.ingress_ports = vec![8080];
+    let mut worker = joined(remote_peer);
+    worker.1.ingress_ports = vec![5432];
+    let (api_policy, _) = team(api, worker);
+    let mut api = Guest::attach_to(&node, audit, a, api_policy);
+
+    // Out: only to the remote member's accepted port.
+    api.send_tcp(
+        a.guest_ip,
+        SocketAddr::from((remote_peer, 22)),
+        Segment::syn(40230, 1),
+    )
+    .await;
+    assert!(api.recv_tcp(WAIT).await.expect("a reset").rst);
+    assert!(mesh.sent.lock().unwrap().is_empty());
+    api.send_tcp(
+        a.guest_ip,
+        SocketAddr::from((remote_peer, 5432)),
+        Segment::syn(40231, 1),
+    )
+    .await;
+    tokio::time::timeout(WAIT, async {
+        while mesh.sent.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the syn on the mesh");
+
+    // In: only to the api's own accepted port.
+    let syn_to = |port: u16| {
+        let repr = TcpRepr {
+            src_port: 41000,
+            dst_port: port,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(1),
+            ack_number: None,
+            window_len: 65535,
+            window_scale: None,
+            max_seg_size: Some(1460),
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip = Ipv4Repr {
+            src_addr: remote_peer,
+            dst_addr: a.guest_ip,
+            next_header: IpProtocol::Tcp,
+            payload_len: repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut packet = vec![0u8; 20 + repr.buffer_len()];
+        let mut header = Ipv4Packet::new_unchecked(&mut packet[..]);
+        ip.emit(&mut header, &ChecksumCapabilities::default());
+        repr.emit(
+            &mut TcpPacket::new_unchecked(header.payload_mut()),
+            &remote_peer.into(),
+            &a.guest_ip.into(),
+            &ChecksumCapabilities::default(),
+        );
+        packet
+    };
+    node.router.from_mesh(&syn_to(9090));
+    assert!(api.recv(QUIET).await.is_none());
+    node.router.from_mesh(&syn_to(8080));
+    let syn = api.recv_tcp(WAIT).await.expect("the syn on 8080");
+    assert!(syn.syn && syn.port == 8080);
 }
 
 /// Stands in for the WireGuard mesh: the node at 10.99.4.0/22.

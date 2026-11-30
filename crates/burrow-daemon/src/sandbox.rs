@@ -3877,6 +3877,9 @@ pub struct SandboxManager {
     /// The control plane the last full render denied, which is what an
     /// incremental add relies on being in force; `None` before one lands.
     applied_denied: Arc<std::sync::Mutex<Option<Vec<std::net::IpAddr>>>>,
+    /// Each sandbox's peerings as the ruleset last applied them, by guest
+    /// address, so flows a membership no longer admits can be cut.
+    applied_peerings: Arc<tokio::sync::Mutex<Option<PeeringsByGuest>>>,
     /// Which sandbox each tap is, for the drops the firewall logs.
     drop_owners: Arc<crate::droplog::Owners>,
     /// What each template has been asked for, and what has been warmed.
@@ -4131,6 +4134,7 @@ impl SandboxManager {
             firewall: Arc::new(tokio::sync::Mutex::new(())),
             ruled_ahead: Default::default(),
             applied_denied: Default::default(),
+            applied_peerings: Default::default(),
             drop_owners: Default::default(),
             snapshots: Arc::new(crate::snapshot::SnapshotStore::new(
                 &config.data_dir,
@@ -5829,22 +5833,43 @@ impl SandboxManager {
             .collect();
         let ports = self.ports.lock().await;
 
-        // Private-network membership: sandboxes that share a named network may
-        // address each other. Membership is symmetric, so each side gets a
-        // rule permitting the other.
-        // Keyed by owned names: the record they come from is a snapshot taken
-        // under a lock, not something to borrow from.
-        let mut members: HashMap<String, Vec<std::net::Ipv4Addr>> = HashMap::new();
+        let remote = self.remote_members.lock().await;
+
+        // Private-network membership, local and remote alike, with each
+        // membership's rules: a flow between two members is decided by both,
+        // whichever node holds either end.
+        let mut members: Vec<burrow_net::policy::Member> = Vec::new();
         for sandbox in &all {
-            for network in networks_of(&sandbox.record()) {
-                members
-                    .entry(network.to_string())
-                    .or_default()
-                    .push(sandbox.lease.guest_ip);
+            let record = sandbox.record();
+            for membership in record
+                .policy
+                .iter()
+                .flat_map(|p| p.networks.iter())
+                .filter(|m| !m.network.is_empty())
+            {
+                members.push(burrow_net::policy::Member {
+                    address: sandbox.lease.guest_ip,
+                    network: membership.network.clone(),
+                    ingress_ports: membership.ingress_ports.clone(),
+                    is_egress_allowed: membership.is_egress_allowed,
+                    is_ingress_allowed: membership.is_ingress_allowed,
+                });
             }
         }
-
-        let remote = self.remote_members.lock().await;
+        for (network, remote_members) in remote.iter() {
+            for member in remote_members {
+                let Ok(address) = member.guest_ip.parse() else {
+                    continue;
+                };
+                members.push(burrow_net::policy::Member {
+                    address,
+                    network: network.clone(),
+                    ingress_ports: member.ingress_ports.clone(),
+                    is_egress_allowed: member.is_egress_allowed,
+                    is_ingress_allowed: member.is_ingress_allowed,
+                });
+            }
+        }
 
         // The directory is built from the same membership as the rules below.
         // Deriving names separately is how a name ends up resolving to
@@ -5899,20 +5924,7 @@ impl SandboxManager {
             .map(|sandbox| {
                 let own_ip = sandbox.lease.guest_ip;
                 let record = sandbox.record();
-                let mut peers: Vec<std::net::Ipv4Addr> = networks_of(&record)
-                    .flat_map(|network| {
-                        // Local members and members on other nodes are the
-                        // same policy; only the path differs.
-                        let mut ips = members.get(network).cloned().unwrap_or_default();
-                        ips.extend(remote.get(network).into_iter().flatten().filter_map(
-                            |member| member.guest_ip.parse::<std::net::Ipv4Addr>().ok(),
-                        ));
-                        ips
-                    })
-                    .filter(|ip| *ip != own_ip)
-                    .collect();
-                peers.sort();
-                peers.dedup();
+                let peers = burrow_net::policy::peerings(own_ip, &members);
 
                 firewall::SandboxRules {
                     sandbox_id: sandbox.id().to_string(),
@@ -6158,8 +6170,40 @@ impl SandboxManager {
             })?;
             *self.applied_denied.lock().unwrap() = Some(denied);
         }
+        self.cut_narrowed_peers(&rules).await;
         self.sync_public_routes(&rules, &publics).await;
         Ok(())
+    }
+
+    /// Cuts the tracked flows between each sandbox and the peers its
+    /// memberships now admit less of, as an update to its own policy flushes
+    /// its conntrack entries. Before the first render this run, what was in
+    /// force is unknown, so every peer that is not open both ways is cut. A
+    /// flow still admitted is tracked again from its next packet in the
+    /// direction it was opened.
+    async fn cut_narrowed_peers(&self, rules: &[firewall::SandboxRules]) {
+        let mut applied = self.applied_peerings.lock().await;
+        let mut pairs = Vec::new();
+        for sandbox in rules {
+            let before = applied.as_ref().map(|by_guest| {
+                by_guest
+                    .get(&sandbox.guest_ip)
+                    .map_or(&[][..], Vec::as_slice)
+            });
+            for peer in burrow_net::policy::narrowed(before, &sandbox.peers) {
+                pairs.push((sandbox.guest_ip, peer));
+            }
+        }
+        *applied = Some(
+            rules
+                .iter()
+                .map(|sandbox| (sandbox.guest_ip, sandbox.peers.clone()))
+                .collect(),
+        );
+        drop(applied);
+        for (guest, peer) in pairs {
+            firewall::flush_conntrack_between(guest, peer).await;
+        }
     }
 
     /// Re-renders once a sandbox with public addresses starts or stops, so
@@ -14212,15 +14256,7 @@ fn apply_access_policy(
     }
 }
 
-/// Names of the private networks a sandbox belongs to.
-fn networks_of(record: &common::Sandbox) -> impl Iterator<Item = &str> {
-    record
-        .policy
-        .iter()
-        .flat_map(|p| p.networks.iter())
-        .map(|n| n.network.as_str())
-        .filter(|name| !name.is_empty())
-}
+type PeeringsByGuest = HashMap<std::net::Ipv4Addr, Vec<burrow_net::policy::Peering>>;
 
 /// A sandbox's declared egress mode. An unset policy means no egress: a
 /// sandbox that never stated what it needs gets nothing, rather than
