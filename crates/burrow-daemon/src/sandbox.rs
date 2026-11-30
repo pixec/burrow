@@ -9721,9 +9721,16 @@ impl SandboxManager {
             }
             let boot_spec = spec.clone();
             record_working_set(&mut spec, self.config.object_store.is_some());
+            // A disk grown under the restored guest has the guest grow its
+            // filesystem, which a low request rate would stretch past the
+            // agent timeout, so the drives start unlimited as on a cold boot.
+            let snapshot = warm.as_ref().expect("a warm create has its snapshot");
+            let deferred = match snapshot.shape.disk_mib < wanted.disk_mib {
+                true => crate::diskio::defer(&mut spec),
+                false => Default::default(),
+            };
             phases.mark("link");
 
-            let snapshot = warm.as_ref().expect("a warm create has its snapshot");
             let owner = self.config.jail_owner(hypervisor, lease.block);
             let disk = async {
                 let mut timed = burrow_vmm::Phases::start();
@@ -9810,7 +9817,7 @@ impl SandboxManager {
             launched
                 .load(true)
                 .await
-                .map(|vm| (vm, boot_spec, Default::default()))
+                .map(|vm| (vm, boot_spec, deferred))
                 .map_err(|err| {
                     self.discard_unrestorable_warm(snapshot, &template, &workdir, hypervisor, &err);
                     Status::internal(format!("warm restore failed: {err}"))
@@ -9927,12 +9934,15 @@ impl SandboxManager {
             }
             Err(err) => return Err(guard.fail(err).await),
         };
+        // A warm create waits for its guest only when limits go on once the
+        // guest has grown its filesystem.
+        let is_awaited = !from_warm || !deferred_disk_io.is_unlimited();
         phases.mark("vmm");
         phases.append(&guard.vm().phases());
         // Dialled as soon as there is a guest to dial, so the wait for it to
         // wake runs alongside the rest of the create and its registration
         // rather than after them.
-        if from_warm {
+        if !is_awaited {
             guard.dialing = Some(tokio::spawn(guestconn::connect_when_ready(
                 guard.vm().guest(),
                 self.config.agent_timeout(guest_os),
@@ -10002,9 +10012,11 @@ impl SandboxManager {
         // A cold boot still waits. It has already paid a kernel boot, so the
         // round trip is noise beside it, and its trust store is installed by
         // this handshake rather than baked into a snapshot, which makes waiting
-        // the only way to know an inspected sandbox can verify the proxy.
+        // the only way to know an inspected sandbox can verify the proxy. So
+        // does a warm create whose disk grew and whose drives are unlimited
+        // until the guest has grown its filesystem.
         let vmm_ready = std::time::Instant::now();
-        let (handshake, agent_up, vsock_up, handshake_ms, guest_timing, features) = if from_warm {
+        let (handshake, agent_up, vsock_up, handshake_ms, guest_timing, features) = if !is_awaited {
             (
                 Arc::new(tokio::sync::watch::channel(Handshake::Pending).0),
                 std::time::Duration::ZERO,
@@ -10037,7 +10049,8 @@ impl SandboxManager {
                 }
             };
             let agent_up = vmm_ready.elapsed();
-            if capabilities.is_drive_hotplug_supported
+            if !from_warm
+                && capabilities.is_drive_hotplug_supported
                 && !is_macos
                 && let Err(err) = attach_volumes(guard.vm(), &policy.volumes, guest_os).await
             {
@@ -10051,7 +10064,7 @@ impl SandboxManager {
             // A failed handshake gets the same teardown as a failed connect. It
             // did not, and a template that reliably fails to handshake would
             // exhaust the node's taps and address blocks one create at a time.
-            let (guest_timing, features) = match guestconn::handshake_upgrading(
+            let (mut agent, response) = match guestconn::handshake_upgrading(
                 agent,
                 guard.vm().guest(),
                 request.clone(),
@@ -10060,13 +10073,37 @@ impl SandboxManager {
             )
             .await
             {
-                Ok((_, response)) => (response.timing.unwrap_or_default(), response.features),
+                Ok(answered) => answered,
                 Err(err) => {
                     let failure = NoAgent::Handshake(err.message().to_string());
                     let reason = no_agent_reason(guard.vm_mut(), failure).await;
                     return Err(guard.fail(Status::internal(reason)).await);
                 }
             };
+            if let Some(size_bytes) = grow_to {
+                let grown = tokio::time::timeout(
+                    self.config.agent_timeout(guest_os),
+                    agent.root_disk(burrow_proto::guest::v1::RootDiskRequest {
+                        op: burrow_proto::guest::v1::root_disk_request::Op::Grow as i32,
+                        size_bytes,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+                let failed = match grown {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(status)) => Some(status.message().to_string()),
+                    Err(_) => Some("timed out".to_string()),
+                };
+                if let Some(reason) = failed {
+                    return Err(guard
+                        .fail(Status::internal(format!(
+                            "growing the guest's filesystem: {reason}"
+                        )))
+                        .await);
+                }
+            }
+            let (guest_timing, features) = (response.timing.unwrap_or_default(), response.features);
             if let Err(err) = crate::diskio::apply(guard.vm_mut(), &deferred_disk_io).await {
                 return Err(guard.fail(err).await);
             }
@@ -10180,7 +10217,7 @@ impl SandboxManager {
         });
         // Started only once the sandbox exists, so the task can hand the
         // channel it handshook on to whoever needs the guest next.
-        if from_warm {
+        if !is_awaited {
             spawn_handshake(
                 self,
                 &sandbox,
