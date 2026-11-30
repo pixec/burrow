@@ -179,8 +179,8 @@ pub struct ServeArgs {
     #[arg(long, env = "BURROW_GUEST_CONSOLE_VERBOSE")]
     pub guest_console_verbose: bool,
     /// Seconds a sandbox's agent gets to become reachable, at least. Each guest
-    /// OS has its own timeout (30 s for Linux, 120 s for Windows); this only
-    /// raises it, never lowers it.
+    /// OS has its own timeout (30 s for Linux, 120 s for Windows, 240 s for
+    /// macOS); this only raises it, never lowers it.
     #[arg(long, default_value_t = 0)]
     pub agent_timeout: u64,
     /// Default size a command's output log rotates at, as Docker's

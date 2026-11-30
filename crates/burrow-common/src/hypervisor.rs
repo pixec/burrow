@@ -152,11 +152,13 @@ impl GuestOs {
     /// VMM starts. Windows Server 2022 under Cloud Hypervisor answered 11 s
     /// in at 4 vCPUs and 25-30 s at 2 vCPUs with its image in the page cache,
     /// and later than 30 s without it, so it gets four times the worst seen.
-    /// macOS keeps the default: nothing here has measured it.
+    /// macOS 27 under Virtualization.framework answered 8-17 s in on an idle
+    /// Mac and up to 117 s on one swapping heavily, so it gets twice that.
     pub fn agent_timeout(self) -> std::time::Duration {
         match self {
             Self::Windows => std::time::Duration::from_secs(120),
-            Self::Linux | Self::MacOs => std::time::Duration::from_secs(30),
+            Self::MacOs => std::time::Duration::from_secs(240),
+            Self::Linux => std::time::Duration::from_secs(30),
         }
     }
 
