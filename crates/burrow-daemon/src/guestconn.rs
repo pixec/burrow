@@ -710,9 +710,15 @@ mod tests {
         let quick = Duration::from_millis(2);
         assert_eq!(clock_step(0, quick, false), None);
         assert_eq!(clock_step(SEC / 2, quick, false), None);
-        assert_eq!(clock_step(-3 * SEC, quick, false), Some(3 * SEC + 1_000_000));
+        assert_eq!(
+            clock_step(-3 * SEC, quick, false),
+            Some(3 * SEC + 1_000_000)
+        );
         assert_eq!(clock_step(5 * SEC, quick, true), None);
-        assert_eq!(clock_step(-900 * SEC, quick, true), Some(900 * SEC + 1_000_000));
+        assert_eq!(
+            clock_step(-900 * SEC, quick, true),
+            Some(900 * SEC + 1_000_000)
+        );
     }
 
     /// A request held up on its way reads as the guest running ahead by as
@@ -720,7 +726,10 @@ mod tests {
     #[test]
     fn a_slow_request_is_not_drift() {
         assert_eq!(clock_step(10 * SEC, Duration::from_secs(11), false), None);
-        assert_eq!(clock_step(2 * SEC, Duration::from_millis(2500), false), None);
+        assert_eq!(
+            clock_step(2 * SEC, Duration::from_millis(2500), false),
+            None
+        );
         assert_eq!(
             clock_step(-5 * SEC, Duration::from_secs(2), false),
             Some(6 * SEC)

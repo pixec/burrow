@@ -2393,9 +2393,11 @@ impl RunningSandbox {
             .sync_clock(guestconn::clock_request(0))
             .await?
             .into_inner();
-        let Some(step) =
-            guestconn::clock_step(measured.offset_nanos, sent.elapsed(), measured.is_disciplined)
-        else {
+        let Some(step) = guestconn::clock_step(
+            measured.offset_nanos,
+            sent.elapsed(),
+            measured.is_disciplined,
+        ) else {
             return Ok(());
         };
         agent.sync_clock(guestconn::clock_request(step)).await?;
