@@ -326,55 +326,36 @@ fn within(address: IpAddr, network: IpAddr, prefix: u8) -> bool {
 /// This host's addresses outside burrow's own taps and mesh, each with the
 /// prefix of the network it is connected to, which the pool must not overlap.
 pub fn host_networks() -> Vec<(IpAddr, u8)> {
-    let mut networks = Vec::new();
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs fills `head` with a list freed below, and every
-    // entry is read only while that list is alive.
-    unsafe {
-        if libc::getifaddrs(&mut head) != 0 {
-            return networks;
-        }
-        let mut at = head;
-        while let Some(entry) = at.as_ref() {
-            let name = std::ffi::CStr::from_ptr(entry.ifa_name).to_string_lossy();
-            let is_ours = name.starts_with(crate::firewall::TAP_PREFIX)
-                || name == crate::mesh::MESH_INTERFACE;
-            if let Some(addr) = entry.ifa_addr.as_ref().filter(|_| !is_ours) {
-                let has_mask = !entry.ifa_netmask.is_null();
-                match i32::from(addr.sa_family) {
-                    libc::AF_INET => {
-                        let v4 = &*entry.ifa_addr.cast::<libc::sockaddr_in>();
-                        let prefix = match has_mask {
-                            true => {
-                                let mask = &*entry.ifa_netmask.cast::<libc::sockaddr_in>();
-                                u32::from_be(mask.sin_addr.s_addr).count_ones() as u8
-                            }
-                            false => 32,
-                        };
-                        networks.push((
-                            IpAddr::V4(Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr))),
-                            prefix,
-                        ));
-                    }
-                    libc::AF_INET6 => {
-                        let v6 = &*entry.ifa_addr.cast::<libc::sockaddr_in6>();
-                        let prefix = match has_mask {
-                            true => {
-                                let mask = &*entry.ifa_netmask.cast::<libc::sockaddr_in6>();
-                                u128::from_be_bytes(mask.sin6_addr.s6_addr).count_ones() as u8
-                            }
-                            false => 128,
-                        };
-                        networks.push((IpAddr::V6(v6.sin6_addr.s6_addr.into()), prefix));
-                    }
-                    _ => {}
-                }
+    let Ok(interfaces) = nix::ifaddrs::getifaddrs() else {
+        return Vec::new();
+    };
+    interfaces
+        .filter(|entry| {
+            !entry
+                .interface_name
+                .starts_with(crate::firewall::TAP_PREFIX)
+                && entry.interface_name != crate::mesh::MESH_INTERFACE
+        })
+        .filter_map(|entry| {
+            let addr = entry.address?;
+            let mask = entry.netmask;
+            if let Some(v4) = addr.as_sockaddr_in() {
+                let prefix = mask
+                    .as_ref()
+                    .and_then(|mask| mask.as_sockaddr_in())
+                    .map_or(32, |mask| mask.ip().to_bits().count_ones() as u8);
+                Some((IpAddr::V4(v4.ip()), prefix))
+            } else if let Some(v6) = addr.as_sockaddr_in6() {
+                let prefix = mask
+                    .as_ref()
+                    .and_then(|mask| mask.as_sockaddr_in6())
+                    .map_or(128, |mask| mask.ip().to_bits().count_ones() as u8);
+                Some((IpAddr::V6(v6.ip()), prefix))
+            } else {
+                None
             }
-            at = entry.ifa_next;
-        }
-        libc::freeifaddrs(head);
-    }
-    networks
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -391,33 +391,15 @@ impl Flow<'_> {
 /// under it (DHCP, VPNs, a new interface), and a stale list is an address a
 /// sandbox could reach the node on.
 pub(crate) fn node_addresses() -> Vec<IpAddr> {
-    let mut addresses = Vec::new();
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs fills `head` with a list freed below, and every
-    // entry is read only while that list is alive.
-    unsafe {
-        if libc::getifaddrs(&mut head) != 0 {
-            return addresses;
-        }
-        let mut at = head;
-        while let Some(entry) = at.as_ref() {
-            if let Some(addr) = entry.ifa_addr.as_ref() {
-                match i32::from(addr.sa_family) {
-                    libc::AF_INET => {
-                        let v4 = &*entry.ifa_addr.cast::<libc::sockaddr_in>();
-                        addresses
-                            .push(IpAddr::V4(Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr))));
-                    }
-                    libc::AF_INET6 => {
-                        let v6 = &*entry.ifa_addr.cast::<libc::sockaddr_in6>();
-                        addresses.push(IpAddr::V6(v6.sin6_addr.s6_addr.into()));
-                    }
-                    _ => {}
-                }
-            }
-            at = entry.ifa_next;
-        }
-        libc::freeifaddrs(head);
-    }
-    addresses
+    let Ok(interfaces) = nix::ifaddrs::getifaddrs() else {
+        return Vec::new();
+    };
+    interfaces
+        .filter_map(|entry| {
+            let addr = entry.address?;
+            addr.as_sockaddr_in()
+                .map(|v4| IpAddr::V4(v4.ip()))
+                .or_else(|| addr.as_sockaddr_in6().map(|v6| IpAddr::V6(v6.ip())))
+        })
+        .collect()
 }
