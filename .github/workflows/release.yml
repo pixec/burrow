@@ -148,6 +148,103 @@ jobs:
           name: release-${{ matrix.arch }}
           path: release/
 
+  # What a node installed without the image needs from it, from the node
+  # image's own stages and cache (the `assets` target), so the files are the
+  # ones the image ships: the patched Cloud Hypervisor, Firecracker and
+  # jailer, each kernel with its source and configuration, and Cloud
+  # Hypervisor's firmware. They join the architecture's binaries, its
+  # checksums and, on a tag, the release and its attestation. OpenH264 is
+  # not among them: the image fetches Cisco's binary from Cisco, and a node
+  # installed without it does the same.
+  assets:
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            docker_arch: amd64
+            runner: ubuntu-latest
+          - arch: aarch64
+            docker_arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            crate=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+            echo "version=${crate}-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/node.Dockerfile
+          target: assets
+          platforms: linux/${{ matrix.docker_arch }}
+          outputs: type=local,dest=assets
+          cache-from: |
+            type=gha,scope=hypervisor-firecracker-${{ matrix.docker_arch }}
+            type=gha,scope=hypervisor-cloud-hypervisor-${{ matrix.docker_arch }}
+            type=gha,scope=hypervisor-kernel-${{ matrix.docker_arch }}
+            type=gha,scope=node-${{ matrix.docker_arch }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ matrix.arch }}
+          path: release
+
+      # The kernels are GPL-2.0. Each ships with where its exact source is
+      # and, for burrow-linux, the resolved configuration it was built from.
+      - name: Stage
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -eu
+          arg() { sed -n "s/^ARG $1=//p" deploy/node.Dockerfile | head -1; }
+          for bin in cloud-hypervisor firecracker jailer; do
+            cp "assets/$bin" "release/$bin-$ARCH-$VERSION"
+          done
+          for kernel in assets/kernels/*; do
+            cp "$kernel" "release/$(basename "$kernel")-$ARCH-$VERSION"
+          done
+          for fw in assets/firmware/*.fd; do
+            name=$(basename "$fw" .fd)
+            cp "$fw" "release/$name-$ARCH-$VERSION.fd"
+          done
+          cp "assets/kernel-configs/$ARCH.config" "release/burrow-linux-$ARCH-$VERSION.config"
+          src=$(arg KERNEL_SRC)
+          printf '%s\n' \
+            "burrow-linux-$ARCH-$VERSION is Linux, GPL-2.0, built unmodified from" \
+            "https://github.com/cloud-hypervisor/linux/archive/refs/tags/$src.tar.gz" \
+            "sha256 $(arg KERNEL_SRC_SHA256)" \
+            "with burrow-linux-$ARCH-$VERSION.config by deploy/kernel/build.sh at ${GITHUB_SHA}." \
+            > "release/burrow-linux-$ARCH-$VERSION.source"
+          fc=$(arg FC_KERNEL)
+          printf '%s\n' \
+            "firecracker-ci-$ARCH-$VERSION is Linux, GPL-2.0: Firecracker's CI guest kernel" \
+            "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${fc%%/*}/$ARCH/${fc#*/}, unmodified." \
+            "Its configuration is embedded (/proc/config.gz) and published beside it with a .config suffix." \
+            "Firecracker documents its source in resources/guest_configs of" \
+            "https://github.com/firecracker-microvm/firecracker." \
+            > "release/firecracker-ci-$ARCH-$VERSION.source"
+          cd release && sha256sum -- * | grep -v ' SHA256SUMS-' > "SHA256SUMS-$ARCH-$VERSION"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.arch }}
+          path: release/
+          overwrite: true
+
   # Each architecture is built on a runner of its own kind, so nothing runs
   # under emulation, and pushed by digest alone. The layer cache is the one
   # CI's hypervisors job writes from main (hypervisor-<stage>-<arch>), which
@@ -296,7 +393,7 @@ jobs:
           done
 
   release:
-    needs: build
+    needs: assets
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:

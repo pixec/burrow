@@ -213,6 +213,16 @@ RUN set -eu; \
 
 COPY --from=kernel /build/burrow-linux /usr/local/share/burrow/kernels/
 
+# What a node installed without this image needs from it, byte for byte: the
+# patched VMMs, every kernel the image registers with the configuration
+# burrow-linux was built from, and the firmware. The release workflow
+# publishes these (`--target assets --output type=local`).
+FROM scratch AS assets
+COPY --from=base /usr/local/bin/cloud-hypervisor /usr/local/bin/firecracker /usr/local/bin/jailer /
+COPY --from=base /usr/local/share/burrow/kernels/ /kernels/
+COPY --from=base /usr/local/share/cloud-hypervisor/ /firmware/
+COPY --from=kernel /build/kernel/configs/ /kernel-configs/
+
 # Development harness: burrowd, burrow-guest and the rootfs builder are bind-mounted
 # from the host build, so a rebuild is zigbuild + restart with no image work.
 FROM base AS dev
