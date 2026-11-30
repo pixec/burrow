@@ -13,7 +13,6 @@
 #
 #   docker buildx build --target release -f deploy/node.Dockerfile -t burrow-node .
 
-ARG CH_KERNEL=ch-release-v7.2.8-20261009
 
 # Cloud Hypervisor is built from its vendored release source with Burrow's
 # display device patched in (deploy/cloud-hypervisor). The source tarball is
@@ -63,39 +62,25 @@ RUN set -eu; \
     sh /build/firecracker/build.sh /build/src.tar.gz /build/burrow-display /build/firecracker-bin; \
     rm -rf /build/src.tar.gz /usr/local/cargo/registry /usr/local/cargo/git
 
-# Cloud Hypervisor's kernels, built from the release's source with its
-# ch_defconfig: `ch-linux` as configured there, and `ch-linux-display` with
-# the virtio-gpu driver built in (deploy/kernel/display.config) for templates
-# with a display. The second build reuses the first one's tree, so only what
-# the display options touch is compiled again.
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS ch-kernel
-ARG CH_KERNEL
-ARG CH_KERNEL_SRC_SHA256=4ff4bab32e96518732866e269e121ace46bd6abd789a5ce0d84d2c7f237928ab
+# The Burrow guest kernel, built from Cloud Hypervisor's Linux release source
+# with the configuration committed in deploy/kernel/configs: Cloud
+# Hypervisor's ch_defconfig with netfilter, container support and the display
+# drivers built in, modules off. It boots under both hypervisors. Bump
+# KERNEL_SRC and KERNEL_SRC_SHA256 together, then run deploy/kernel/refresh.sh.
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS kernel
+ARG KERNEL_SRC=ch-release-v7.2.8-20261009
+ARG KERNEL_SRC_SHA256=4ff4bab32e96518732866e269e121ace46bd6abd789a5ce0d84d2c7f237928ab
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bc bison ca-certificates curl flex gcc libc6-dev libelf-dev libssl-dev make && \
     rm -rf /var/lib/apt/lists/*
-COPY deploy/kernel/display.config /build/display.config
+COPY deploy/kernel/build.sh deploy/kernel/*.config /build/kernel/
+COPY deploy/kernel/configs /build/kernel/configs
 RUN set -eu; \
     curl -fsSL -o /build/src.tar.gz \
-        "https://github.com/cloud-hypervisor/linux/archive/refs/tags/${CH_KERNEL}.tar.gz"; \
-    echo "${CH_KERNEL_SRC_SHA256}  /build/src.tar.gz" | sha256sum -c -; \
-    mkdir /build/linux; \
-    tar -xzf /build/src.tar.gz -C /build/linux --strip-components=1; \
-    rm -f /build/src.tar.gz; \
-    cd /build/linux; \
-    case "$(uname -m)" in \
-        x86_64) image=vmlinux ;; \
-        aarch64) image=arch/arm64/boot/Image ;; \
-    esac; \
-    make ch_defconfig; \
-    make -j"$(nproc)" "$(basename "$image")"; \
-    cp "$image" /build/ch-linux; \
-    scripts/kconfig/merge_config.sh -m .config /build/display.config; \
-    make olddefconfig; \
-    make -j"$(nproc)" "$(basename "$image")"; \
-    cp "$image" /build/ch-linux-display; \
-    cd /build; \
-    rm -rf /build/linux
+        "https://github.com/cloud-hypervisor/linux/archive/refs/tags/${KERNEL_SRC}.tar.gz"; \
+    echo "${KERNEL_SRC_SHA256}  /build/src.tar.gz" | sha256sum -c -; \
+    sh /build/kernel/build.sh /build/src.tar.gz /build/burrow-linux; \
+    rm -f /build/src.tar.gz
 
 # Pinned by digest, not by tag: `bookworm-slim` is republished, so the same
 # build a month later would otherwise produce a different image. This is the
@@ -117,14 +102,13 @@ ARG CH_EDK2=ch-97eeb7b09
 ARG CH_EDK2_SHA256_X86_64=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
 ARG CH_EDK2_SHA256_AARCH64=13cf4eddc44f3fac4e223b54bcf958de99539297fee8b61cca2605ab5b5009fb
 
-# Guest kernels, one per hypervisor's default. An OCI image carries no kernel,
-# so a template takes one of these when it is built (`burrow pull --kernel`):
-# the Firecracker CI kernel for Firecracker, and Cloud Hypervisor's own
-# configuration (KVM, virtio-mem, vsock, virtio-blk, ext4 and PVH built in,
-# modules off), built in the ch-kernel stage, for Cloud Hypervisor. burrowd
-# finds them by these names under /usr/local/share/burrow/kernels.
-# Firecracker CI publishes no checksums, so these are of the files as
-# fetched. Bump them with FC_KERNEL.
+# Guest kernels. An OCI image carries no kernel, so a template takes one of
+# these when it is built (`burrow pull --kernel`): burrow-linux, built in the
+# kernel stage, by default under both hypervisors, and the Firecracker CI
+# kernel, which templates built before burrow-linux name. burrowd finds them
+# by these names under /usr/local/share/burrow/kernels. Firecracker CI
+# publishes no checksums, so these are of the files as fetched. Bump them
+# with FC_KERNEL.
 ARG FC_KERNEL=v1.15/vmlinux-6.1.155
 ARG FC_KERNEL_SHA256_X86_64=e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
 ARG FC_KERNEL_SHA256_AARCH64=e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591
@@ -227,7 +211,7 @@ RUN set -eu; \
         "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${FC_KERNEL%%/*}/${arch}/${FC_KERNEL#*/}"; \
     echo "${fc_want}  $dir/firecracker-ci" | sha256sum -c -
 
-COPY --from=ch-kernel /build/ch-linux /build/ch-linux-display /usr/local/share/burrow/kernels/
+COPY --from=kernel /build/burrow-linux /usr/local/share/burrow/kernels/
 
 # Development harness: burrowd, burrow-guest and the rootfs builder are bind-mounted
 # from the host build, so a rebuild is zigbuild + restart with no image work.

@@ -508,7 +508,7 @@ pub struct ServeArgs {
     pub guest_binary_windows: Option<PathBuf>,
     /// A guest kernel templates can be built with, as
     /// `NAME[@HYPERVISOR+HYPERVISOR]=PATH`, e.g.
-    /// `ch-linux@cloud-hypervisor=/srv/kernels/vmlinux`. Repeatable.
+    /// `custom@cloud-hypervisor=/srv/kernels/vmlinux`. Repeatable.
     ///
     /// An OCI image carries a userland and no kernel, so the node supplies
     /// one, and a template records the one it was built with. Without a
@@ -516,13 +516,12 @@ pub struct ServeArgs {
     /// under. What it has built in is read from the image, and a `.config`
     /// beside it is used when the image embeds none. Added to the kernels the
     /// node image ships under /usr/local/share/burrow/kernels,
-    /// `firecracker-ci` and `ch-linux`, and replaces one of the same name.
+    /// `burrow-linux` and `firecracker-ci`, and replaces one of the same name.
     #[arg(long = "kernel", value_parser = crate::kernels::parse_kernel_arg)]
     pub kernels: Vec<crate::kernels::KernelArg>,
     /// The kernel a template gets when its build names none, as
-    /// `HYPERVISOR=NAME`. Repeatable. Defaults: firecracker-ci for
-    /// firecracker, ch-linux for cloud-hypervisor, else a hypervisor's only
-    /// kernel.
+    /// `HYPERVISOR=NAME`. Repeatable. Defaults to burrow-linux, else a
+    /// hypervisor's only kernel.
     #[arg(long = "default-kernel", value_parser = crate::kernels::parse_default_kernel)]
     pub default_kernels: Vec<(burrow_vmm::Hypervisor, String)>,
     /// File of `<node-id> <wireguard-public-key>` lines that this node treats

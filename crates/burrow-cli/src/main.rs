@@ -4931,7 +4931,7 @@ fn kernel_table(nodes: &[api::Node]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<24} {:<16} {:<10} {:<12} {:<30} {:<48} {:<8} DIGEST",
+        "{:<24} {:<16} {:<14} {:<8} {:<30} {:<48} {:<8} DIGEST",
         "NODE", "KERNEL", "VERSION", "ARCH", "HYPERVISORS", "CAPABILITIES", "FROM"
     );
     for node in nodes {
@@ -4959,7 +4959,7 @@ fn kernel_table(nodes: &[api::Node]) -> String {
                 .collect();
             let _ = writeln!(
                 out,
-                "{:<24} {:<16} {:<10} {:<12} {:<30} {:<48} {:<8} {}",
+                "{:<24} {:<16} {:<14} {:<8} {:<30} {:<48} {:<8} {}",
                 truncate(&info.id, 24),
                 kernel.name,
                 kernel.version,

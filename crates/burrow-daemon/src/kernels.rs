@@ -411,22 +411,15 @@ pub fn parse_default_kernel(value: &str) -> Result<(Hypervisor, String), String>
 }
 
 /// Where the node image puts the kernels it ships, and the names they go by.
-/// The first for a hypervisor is its default.
-pub const SHIPPED: [(&str, Hypervisor, &str); 3] = [
+/// The first that boots under a hypervisor is its default.
+pub const SHIPPED: [(&str, &str); 2] = [
+    (
+        "burrow-linux",
+        "/usr/local/share/burrow/kernels/burrow-linux",
+    ),
     (
         "firecracker-ci",
-        Hypervisor::Firecracker,
         "/usr/local/share/burrow/kernels/firecracker-ci",
-    ),
-    (
-        "ch-linux",
-        Hypervisor::CloudHypervisor,
-        "/usr/local/share/burrow/kernels/ch-linux",
-    ),
-    (
-        "ch-linux-display",
-        Hypervisor::CloudHypervisor,
-        "/usr/local/share/burrow/kernels/ch-linux-display",
     ),
 ];
 
@@ -459,10 +452,10 @@ impl Kernels {
     ) -> anyhow::Result<Self> {
         let shipped: Vec<KernelArg> = SHIPPED
             .iter()
-            .filter(|(name, _, path)| {
+            .filter(|(name, path)| {
                 !args.iter().any(|arg| arg.name == *name) && Path::new(path).exists()
             })
-            .map(|(name, _, path)| KernelArg {
+            .map(|(name, path)| KernelArg {
                 name: name.to_string(),
                 hypervisors: Vec::new(),
                 path: path.into(),
@@ -562,15 +555,12 @@ impl Kernels {
         Ok(kernels)
     }
 
-    /// With no `--default-kernel`: the shipped kernel for the hypervisor, else
-    /// the only one it has.
+    /// With no `--default-kernel`: the first shipped kernel that boots under
+    /// the hypervisor, else the only one it has.
     fn fallback_default(&self, hypervisor: Hypervisor) -> Option<String> {
-        let shipped = SHIPPED
+        if let Some((name, _)) = SHIPPED
             .iter()
-            .find(|(_, h, _)| *h == hypervisor)
-            .map(|(name, _, _)| *name);
-        if let Some(name) = shipped
-            && self.for_hypervisor(hypervisor, name).is_some()
+            .find(|(name, _)| self.for_hypervisor(hypervisor, name).is_some())
         {
             return Some(name.to_string());
         }
@@ -871,28 +861,30 @@ mod tests {
 
     #[test]
     fn a_template_gets_the_kernel_it_names_or_its_hypervisors_default() {
+        let both = [Hypervisor::Firecracker, Hypervisor::CloudHypervisor];
         let mut kernels = Kernels {
             list: vec![
-                kernel(
-                    "firecracker-ci",
-                    &[Hypervisor::Firecracker, Hypervisor::CloudHypervisor],
-                ),
-                kernel("ch-linux", &[Hypervisor::CloudHypervisor]),
+                kernel("firecracker-ci", &both),
+                kernel("burrow-linux", &both),
+                kernel("custom", &[Hypervisor::CloudHypervisor]),
             ],
             defaults: HashMap::new(),
         };
-        for h in [Hypervisor::Firecracker, Hypervisor::CloudHypervisor] {
+        for h in both {
             let name = kernels.fallback_default(h).unwrap();
             kernels.defaults.insert(h, name);
         }
         let pick = |h, name| kernels.choose(h, name, false).map(|k| k.name.clone());
-        assert_eq!(pick(Hypervisor::Firecracker, "").unwrap(), "firecracker-ci");
-        assert_eq!(pick(Hypervisor::CloudHypervisor, "").unwrap(), "ch-linux");
+        assert_eq!(pick(Hypervisor::Firecracker, "").unwrap(), "burrow-linux");
+        assert_eq!(
+            pick(Hypervisor::CloudHypervisor, "").unwrap(),
+            "burrow-linux"
+        );
         assert_eq!(
             pick(Hypervisor::CloudHypervisor, "firecracker-ci").unwrap(),
             "firecracker-ci"
         );
-        let err = pick(Hypervisor::Firecracker, "ch-linux").unwrap_err();
+        let err = pick(Hypervisor::Firecracker, "custom").unwrap_err();
         assert!(
             err.message().contains("does not boot under firecracker"),
             "{}",
@@ -907,6 +899,29 @@ mod tests {
         assert!(kernels.choose(Hypervisor::Vz, "", false).is_err());
     }
 
+    /// Without burrow-linux, a hypervisor defaults to the next shipped kernel
+    /// it boots, else to the only one it has.
+    #[test]
+    fn a_node_without_the_default_kernel_falls_back() {
+        let kernels = Kernels {
+            list: vec![
+                kernel("firecracker-ci", &[Hypervisor::Firecracker]),
+                kernel("custom", &[Hypervisor::CloudHypervisor]),
+            ],
+            defaults: HashMap::new(),
+        };
+        assert_eq!(
+            kernels.fallback_default(Hypervisor::Firecracker).unwrap(),
+            "firecracker-ci"
+        );
+        assert_eq!(
+            kernels
+                .fallback_default(Hypervisor::CloudHypervisor)
+                .unwrap(),
+            "custom"
+        );
+    }
+
     /// A template with a display gets a kernel with virtio-gpu and
     /// virtio-input, the hypervisor's default only when it has them.
     #[test]
@@ -915,9 +930,9 @@ mod tests {
         let mut kernels = Kernels {
             list: vec![
                 kernel("firecracker-ci", &[Hypervisor::Firecracker]),
-                kernel("ch-linux", &[Hypervisor::CloudHypervisor]),
+                kernel("custom", &[Hypervisor::CloudHypervisor]),
                 kernel_of(
-                    "ch-linux-display",
+                    "burrow-linux",
                     &[Hypervisor::Firecracker, Hypervisor::CloudHypervisor],
                     &display,
                 ),
@@ -926,7 +941,7 @@ mod tests {
         };
         kernels
             .defaults
-            .insert(Hypervisor::CloudHypervisor, "ch-linux".into());
+            .insert(Hypervisor::CloudHypervisor, "custom".into());
         kernels
             .defaults
             .insert(Hypervisor::Firecracker, "firecracker-ci".into());
@@ -935,10 +950,10 @@ mod tests {
                 .choose(Hypervisor::CloudHypervisor, name, has_display)
                 .map(|k| k.name.clone())
         };
-        assert_eq!(pick("", false).unwrap(), "ch-linux");
-        assert_eq!(pick("", true).unwrap(), "ch-linux-display");
-        assert_eq!(pick("ch-linux-display", false).unwrap(), "ch-linux-display");
-        let err = pick("ch-linux", true).unwrap_err();
+        assert_eq!(pick("", false).unwrap(), "custom");
+        assert_eq!(pick("", true).unwrap(), "burrow-linux");
+        assert_eq!(pick("burrow-linux", false).unwrap(), "burrow-linux");
+        let err = pick("custom", true).unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert!(err.message().contains("virtio-gpu"), "{}", err.message());
         let firecracker = |has_display| {
@@ -948,7 +963,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(firecracker(false), "firecracker-ci");
-        assert_eq!(firecracker(true), "ch-linux-display");
+        assert_eq!(firecracker(true), "burrow-linux");
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -1024,7 +1039,25 @@ mod tests {
             is_ext4_built_in: true,
             is_display_built_in: false,
         };
+        let burrow = Capabilities {
+            is_display_built_in: true,
+            ..caps(true, true)
+        };
         for (file, arch, version, source, expected) in [
+            (
+                "burrow-linux-x86_64",
+                "x86_64",
+                "7.2.8-burrow",
+                Source::Ikconfig,
+                burrow,
+            ),
+            (
+                "burrow-linux-aarch64",
+                "aarch64",
+                "7.2.8-burrow",
+                Source::Ikconfig,
+                burrow,
+            ),
             (
                 "ch-vmlinux-x86_64",
                 "x86_64",

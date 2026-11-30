@@ -63,10 +63,10 @@ jobs:
       - name: Audit
         run: cargo audit
 
-  # Whether anything the patched hypervisors are built from changed: their
-  # patch series and build scripts, the node image that pins their sources,
-  # the display crate the patches compile against, or this workflow. Every
-  # push to main builds them regardless.
+  # Whether anything the patched hypervisors or the guest kernel are built
+  # from changed: their patch series, configuration and build scripts, the
+  # node image that pins their sources, the display crate the patches compile
+  # against, or this workflow. Every push to main builds them regardless.
   hypervisor-changes:
     runs-on: ubuntu-latest
     outputs:
@@ -82,7 +82,7 @@ jobs:
         run: |
           if [ "$GITHUB_REF" = refs/heads/main ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null ||
             ! git diff --quiet "$BASE" HEAD -- deploy/firecracker deploy/cloud-hypervisor \
-              deploy/node.Dockerfile crates/burrow-display .github/workflows/ci.yml; then
+              deploy/kernel deploy/node.Dockerfile crates/burrow-display .github/workflows/ci.yml; then
             echo changed=true >> "$GITHUB_OUTPUT"
           else
             echo changed=false >> "$GITHUB_OUTPUT"
@@ -91,8 +91,10 @@ jobs:
   # Each VMM as the node image builds it: its pinned source downloaded and
   # checksummed, Burrow's patch series applied in order and a release binary
   # built (deploy/<vmm>/build.sh). The build fails unless the binary reports
-  # the version the series names. The layer cache makes a run whose inputs
-  # did not change a cache hit.
+  # the version the series names. The guest kernel likewise, which fails
+  # unless its committed configuration resolves unchanged
+  # (deploy/kernel/build.sh). The layer cache makes a run whose inputs did not
+  # change a cache hit.
   hypervisors:
     needs: hypervisor-changes
     if: needs.hypervisor-changes.outputs.changed == 'true'
@@ -100,7 +102,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        vmm: [firecracker, cloud-hypervisor]
+        stage: [firecracker, cloud-hypervisor, kernel]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -111,10 +113,10 @@ jobs:
         with:
           context: .
           file: deploy/node.Dockerfile
-          target: ${{ matrix.vmm }}
+          target: ${{ matrix.stage }}
           push: false
-          cache-from: type=gha,scope=hypervisor-${{ matrix.vmm }}
-          cache-to: type=gha,mode=max,scope=hypervisor-${{ matrix.vmm }}
+          cache-from: type=gha,scope=hypervisor-${{ matrix.stage }}
+          cache-to: type=gha,mode=max,scope=hypervisor-${{ matrix.stage }}
 
   # The Python SDK additionally commits code generated from its proto copies,
   # so there are two ways to drift: the copies, checked above, and the

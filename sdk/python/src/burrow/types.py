@@ -296,7 +296,7 @@ class KernelCapabilities:
 class KernelInfo:
     """A guest kernel, named on a node and identified by content."""
 
-    # The node's name for it, e.g. "ch-linux".
+    # The node's name for it, e.g. "burrow-linux".
     name: str
     # SHA-256 of the image, in hex.
     digest: str

@@ -127,10 +127,11 @@ never a silent upgrade of the control plane or a fleet-wide hypervisor bump.
 
 Templates are built from OCI images, which carry a userland and no kernel, so
 the node supplies one. The node image ships two, pinned by version and
-checksum: the Firecracker CI kernel (`firecracker-ci`), which Firecracker
-templates boot by default, and Cloud Hypervisor's own build (`ch-linux`), which
-Cloud Hypervisor templates boot by default and which has KVM and virtio-mem
-built in for `--nested-virt` and live memory changes. `burrow nodes kernels`
+checksum: Burrow's own build (`burrow-linux`), which templates under both
+hypervisors boot by default and which has KVM, virtio-mem, nf_tables, the
+iptables tables Docker uses and the display drivers built in, and the
+Firecracker CI kernel (`firecracker-ci`), which earlier templates name.
+`burrow nodes kernels`
 lists what each node has and what each kernel has built in. To offer a kernel
 of your own, mount it and pass `--kernel NAME=PATH` (see `20-node.yaml`); a
 template takes it with `burrow pull --kernel NAME`.

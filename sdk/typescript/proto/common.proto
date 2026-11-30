@@ -948,7 +948,7 @@ message NodeInfo {
 
 // A guest kernel, named on a node and identified by content.
 message Kernel {
-  // The node's name for it, e.g. "ch-linux". A template records the name it
+  // The node's name for it, e.g. "burrow-linux". A template records the name it
   // was built with; the digest is what it runs.
   string name = 1;
   // SHA-256 of the image, in hex.
