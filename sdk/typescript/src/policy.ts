@@ -9,6 +9,7 @@ import type {
   BandwidthLimit,
   BandwidthOptions,
   BandwidthPolicy,
+  DiskIoPolicy,
   ExecOptions,
   ExecPolicy,
   FsOptions,
@@ -623,6 +624,31 @@ export function fromBandwidthPolicy(raw: any): BandwidthPolicy {
   return { egress: fromBandwidthLimit(raw?.egress), ingress: fromBandwidthLimit(raw?.ingress) };
 }
 
+const DISK_IO_KEYS = ["bytesPerSec", "burstBytes", "opsPerSec", "burstOps"] as const;
+
+/** Builds the wire `DiskIoPolicy`, or nothing when no field is set. */
+export function toDiskIoPolicy(options: DiskIoPolicy | undefined): any {
+  if (options === undefined) return undefined;
+  const wire: Record<string, number> = {};
+  for (const key of DISK_IO_KEYS) {
+    const amount = options[key];
+    if (amount === undefined) continue;
+    if (!Number.isInteger(amount) || amount < 0) {
+      throw new BurrowError(`diskIo.${key}: ${amount} is not a count`, "invalid_argument");
+    }
+    wire[key] = amount;
+  }
+  return Object.keys(wire).length > 0 ? wire : undefined;
+}
+
+export function fromDiskIoPolicy(raw: any): DiskIoPolicy {
+  const policy: DiskIoPolicy = {};
+  for (const key of DISK_IO_KEYS) {
+    if (raw?.[key] != null) policy[key] = Number(raw[key]);
+  }
+  return policy;
+}
+
 export function fromPolicy(raw: any): SandboxPolicy {
   return {
     resources: fromResourcePolicy(raw?.resources),
@@ -634,5 +660,6 @@ export function fromPolicy(raw: any): SandboxPolicy {
     networks: fromNetworks(raw?.networks),
     volumes: fromVolumeMounts(raw?.volumes),
     bandwidth: fromBandwidthPolicy(raw?.bandwidth),
+    diskIo: fromDiskIoPolicy(raw?.diskIo),
   };
 }

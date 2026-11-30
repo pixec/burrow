@@ -18,6 +18,7 @@ from ._policy import (
     from_policy,
     network_policy,
     to_bandwidth_limit,
+    to_disk_io,
     to_exec_policy,
     to_fs_policy,
     to_network_policy,
@@ -34,6 +35,7 @@ from .snapshot import Snapshot
 from .terminal import Terminal
 from .types import (
     BandwidthUpdate,
+    DiskIoUpdate,
     CommandInfo,
     DeletedGroup,
     DeletedUser,
@@ -113,6 +115,7 @@ def _to_sandbox_info(raw: common_pb2.Sandbox) -> SandboxInfo:
             tx_bytes=raw.tx_bytes,
             egress_throttled=raw.egress_throttled,
             ingress_throttled=raw.ingress_throttled,
+            disk_throttled=raw.disk_throttled,
         ),
         durable=raw.is_durable,
         hypervisor=raw.hypervisor,
@@ -1162,6 +1165,50 @@ class Sandbox(ShutilMixin, SubprocessMixin):
             reason=raw.reason,
         )
 
+    def update_disk_io(
+        self,
+        *,
+        bytes_per_sec: Optional[int] = None,
+        burst_bytes: Optional[int] = None,
+        ops_per_sec: Optional[int] = None,
+        burst_ops: Optional[int] = None,
+    ) -> DiskIoUpdate:
+        """Changes the disk I/O limits each of the sandbox's drives takes. A
+        field left out is left as it is, except that a rate without a burst
+        takes the default burst for that rate.
+
+        A running Firecracker sandbox takes the change at once ("live"); a
+        running Cloud Hypervisor sandbox when its VM next starts or resumes
+        ("pending", with the reason). A value above the node's maximum raises
+        `invalid_argument`, as does any limit on a macOS sandbox.
+
+        ```python
+        sandbox.update_disk_io(bytes_per_sec=100_000_000, ops_per_sec=2000)
+        ```
+        """
+        wire = to_disk_io(
+            {
+                "bytes_per_sec": bytes_per_sec,
+                "burst_bytes": burst_bytes,
+                "ops_per_sec": ops_per_sec,
+                "burst_ops": burst_ops,
+            }
+        )
+        if wire is None:
+            raise BurrowError(
+                "name bytes_per_sec, burst_bytes, ops_per_sec or burst_ops", "invalid_argument"
+            )
+        self._assert_live()
+        raw = self._transport.unary(
+            "UpdateDiskIo", api_pb2.UpdateDiskIoRequest(sandbox_id=self.id, disk_io=wire)
+        )
+        if raw.HasField("sandbox"):
+            self._info = _to_sandbox_info(raw.sandbox)
+        return DiskIoUpdate(
+            change=label(api_pb2.ResourceChange, raw.change, "RESOURCE_CHANGE_"),
+            reason=raw.reason,
+        )
+
     def update_resources(
         self,
         *,
@@ -1433,6 +1480,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         memory_mib: Optional[int] = None,
         disk_mib: Optional[int] = None,
         bandwidth: Any = None,
+        disk_io: Any = None,
     ) -> "Sandbox":
         """Creates a sandbox from this one's current state.
 
@@ -1459,7 +1507,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         request = api_pb2.ForkSandboxRequest(
             sandbox_id=self.id, name=name, node_labels=node_labels or {}
         )
-        sections = (network_policy, networks, exec_policy, fs, volumes, bandwidth)
+        sections = (network_policy, networks, exec_policy, fs, volumes, bandwidth, disk_io)
         shape = (vcpus, memory_mib, disk_mib)
         is_reshaped = any(field is not None for field in shape)
         if is_reshaped or any(section is not None for section in sections):
@@ -1471,6 +1519,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
                 fs=fs,
                 volumes=volumes,
                 bandwidth=bandwidth,
+                disk_io=disk_io,
             )
             # Each inherited section stays off the wire, so overriding one does
             # not strip the others off the child.

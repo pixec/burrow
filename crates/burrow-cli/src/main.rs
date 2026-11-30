@@ -366,6 +366,10 @@ enum Command {
         /// source's.
         #[command(flatten)]
         bandwidth: BandwidthFlags,
+        /// Disk I/O for the child. A rate and burst pair without a flag
+        /// inherits the source's.
+        #[command(flatten)]
+        disk_io: DiskIoFlags,
     },
     /// Move a sandbox to another node through the object store. A running
     /// sandbox is suspended, carried over and resumed; it keeps its id, name
@@ -862,6 +866,17 @@ enum ConfigCommand {
         #[command(flatten)]
         bandwidth: BandwidthFlags,
     },
+    /// Change a sandbox's disk I/O limits, which each of its drives takes on
+    /// its own. A flag you leave out is left as it is, except that a rate
+    /// without a burst takes the default burst for that rate. A running
+    /// Firecracker sandbox takes the change at once; a running Cloud
+    /// Hypervisor sandbox when its VM next starts or resumes. Above the
+    /// node's maximum is refused.
+    DiskIo {
+        id: String,
+        #[command(flatten)]
+        disk_io: DiskIoFlags,
+    },
     /// Grow or shrink a sandbox's root disk: `config resources --disk-mib`.
     Disk {
         id: String,
@@ -1021,6 +1036,61 @@ fn bandwidth_text(limit: Option<&common::BandwidthLimit>) -> String {
     }
 }
 
+/// A sandbox's disk I/O, shared by `create`, `run`, `fork` and `config
+/// disk-io`. Each of the sandbox's drives, its root disk and every block
+/// volume, takes these limits on its own; reads and writes draw on the same
+/// ones.
+#[derive(ClapArgs, Default)]
+struct DiskIoFlags {
+    /// Bytes each drive may read and write per second: bytes, or a number
+    /// with k, m or g for thousands, millions or billions (`200m`). 0 is
+    /// unlimited. Unset takes the node's default.
+    #[arg(long = "disk-rate", value_parser = parse_bytes)]
+    disk_rate: Option<u64>,
+    /// Bytes a drive may move at once after a quiet spell, refilled at the
+    /// rate; at least a fifth of a second at it and 1310720. Unset with a rate
+    /// is half a second at it.
+    #[arg(long = "disk-burst", value_parser = parse_bytes)]
+    disk_burst: Option<u64>,
+    /// Requests each drive may serve per second, reads, writes and flushes
+    /// alike. 0 is unlimited. Unset takes the node's default.
+    #[arg(long = "disk-iops")]
+    disk_iops: Option<u64>,
+    /// Requests a drive may serve at once after a quiet spell; at least a
+    /// fifth of a second at the rate. Unset with a rate is half a second at it.
+    #[arg(long = "disk-iops-burst")]
+    disk_iops_burst: Option<u64>,
+}
+
+impl DiskIoFlags {
+    fn policy(&self) -> Option<common::DiskIoPolicy> {
+        let policy = common::DiskIoPolicy {
+            bytes_per_sec: self.disk_rate,
+            burst_bytes: self.disk_burst,
+            ops_per_sec: self.disk_iops,
+            burst_ops: self.disk_iops_burst,
+        };
+        (policy != common::DiskIoPolicy::default()).then_some(policy)
+    }
+}
+
+/// A sandbox's disk I/O limits as `inspect` and `config disk-io` print them.
+fn disk_io_text(disk_io: &common::DiskIoPolicy) -> String {
+    let bytes = match disk_io.bytes_per_sec {
+        None | Some(0) => "unlimited bytes".into(),
+        Some(rate) => format!(
+            "{}/s (burst {})",
+            bytes(rate),
+            bytes(disk_io.burst_bytes.unwrap_or(0))
+        ),
+    };
+    let ops = match disk_io.ops_per_sec {
+        None | Some(0) => "unlimited ops".into(),
+        Some(rate) => format!("{rate} ops/s (burst {})", disk_io.burst_ops.unwrap_or(0)),
+    };
+    format!("{bytes} and {ops} per drive")
+}
+
 /// Everything `create` needs, shared with `run` so a sandbox made either way
 /// is configured by the same flags.
 #[derive(ClapArgs)]
@@ -1092,6 +1162,8 @@ struct CreateFlags {
     limits: HostLimitFlags,
     #[command(flatten)]
     bandwidth: BandwidthFlags,
+    #[command(flatten)]
+    disk_io: DiskIoFlags,
     /// Destroy the sandbox this many seconds after it is created.
     /// 0 (default) lets it live until something deletes it.
     #[arg(long, default_value_t = 0)]
@@ -2513,6 +2585,7 @@ async fn main() -> anyhow::Result<()> {
             mem_mib,
             disk_mib,
             bandwidth,
+            disk_io,
         } => {
             // Only an override the caller actually asked for: an unset flag
             // group means "inherit", not "no egress" and not "no access".
@@ -2522,11 +2595,16 @@ async fn main() -> anyhow::Result<()> {
                 .transpose()?;
             let is_reshaped = vcpus.is_some() || mem_mib.is_some() || disk_mib.is_some();
             let bandwidth = bandwidth.policy();
-            let is_overridden =
-                egress.is_some() || access.is_stated() || is_reshaped || bandwidth.is_some();
+            let disk_io = disk_io.policy();
+            let is_overridden = egress.is_some()
+                || access.is_stated()
+                || is_reshaped
+                || bandwidth.is_some()
+                || disk_io.is_some();
             let policy = is_overridden.then(|| common::Policy {
                 network: egress,
                 bandwidth,
+                disk_io,
                 exec: access.exec_policy(),
                 fs: access.fs_policy(),
                 resources: is_reshaped.then(|| common::ResourcePolicy {
@@ -3116,6 +3194,36 @@ async fn main() -> anyhow::Result<()> {
                 bandwidth_text(bandwidth.egress.as_ref()),
                 bandwidth_text(bandwidth.ingress.as_ref()),
             );
+            if !updated.reason.is_empty() {
+                println!("{}", updated.reason);
+            }
+        }
+        Command::Config(ConfigCommand::DiskIo { id, disk_io }) => {
+            let Some(policy) = disk_io.policy() else {
+                anyhow::bail!(
+                    "name at least one of --disk-rate, --disk-burst, --disk-iops and --disk-iops-burst"
+                );
+            };
+            let updated = client
+                .update_disk_io(api::UpdateDiskIoRequest {
+                    sandbox_id: id,
+                    disk_io: Some(policy),
+                })
+                .await?
+                .into_inner();
+            let sandbox = updated.sandbox.unwrap_or_default();
+            let disk_io = sandbox
+                .policy
+                .unwrap_or_default()
+                .disk_io
+                .unwrap_or_default();
+            let when = match api::ResourceChange::try_from(updated.change).unwrap_or_default() {
+                api::ResourceChange::Unchanged => "unchanged",
+                api::ResourceChange::Live => "live",
+                api::ResourceChange::Pending => "pending",
+                _ => "when it next runs",
+            };
+            println!("{} disk {} ({when})", sandbox.id, disk_io_text(&disk_io));
             if !updated.reason.is_empty() {
                 println!("{}", updated.reason);
             }
@@ -4012,6 +4120,7 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
         is_nested_virt_enabled,
         limits,
         bandwidth,
+        disk_io,
         max_lifetime_secs,
         idle_suspend_secs,
         suspended_ttl_secs,
@@ -4091,6 +4200,7 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
                 .collect(),
             is_console_verbose: verbose_console,
             bandwidth: bandwidth.policy(),
+            disk_io: disk_io.policy(),
         }),
         tags,
         node_labels: parse_pairs("--node-label", &node_labels)?,
@@ -5643,6 +5753,13 @@ fn print_config(sandbox: &common::Sandbox) {
             };
             field(name, &text);
         }
+    }
+    if let Some(disk_io) = &policy.disk_io {
+        let text = match sandbox.disk_throttled {
+            0 => disk_io_text(disk_io),
+            n => format!("{}, held back {n} times", disk_io_text(disk_io)),
+        };
+        field("disk-io", &text);
     }
     if let Some(lifetime) = &policy.lifetime {
         if lifetime.max_lifetime_secs > 0 {
@@ -7944,6 +8061,7 @@ mod tests {
                 is_nested_virt_enabled: false,
                 limits: Default::default(),
                 bandwidth: Default::default(),
+                disk_io: Default::default(),
                 snapshot_expiration_secs: 0,
                 keep_last_snapshots: 0,
                 is_evicted_snapshots_kept: false,

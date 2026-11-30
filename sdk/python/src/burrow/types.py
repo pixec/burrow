@@ -19,6 +19,9 @@ class Usage:
     # stay 0.
     egress_throttled: int = 0
     ingress_throttled: int = 0
+    # Times the disk limit held back the sandbox's drives' requests.
+    # Firecracker counts them; under Cloud Hypervisor it stays 0.
+    disk_throttled: int = 0
 
 
 @dataclass
@@ -42,6 +45,38 @@ class BandwidthPolicy:
 
     egress: BandwidthLimit = field(default_factory=BandwidthLimit)
     ingress: BandwidthLimit = field(default_factory=BandwidthLimit)
+
+
+@dataclass
+class DiskIoPolicy:
+    """How fast each of the sandbox's drives serves reads and writes: its root
+    disk and every block volume takes these limits on its own, reads and
+    writes drawing on the same ones. `None` takes the node's default on a
+    create and leaves the current value on an update. A value above the node's
+    maximum is refused."""
+
+    # Sustained bytes per second on each drive; 0 is unlimited.
+    bytes_per_sec: Optional[int] = None
+    # Bytes a drive serves at once after a quiet spell, refilled at the rate;
+    # at least a fifth of a second at it and 1310720. Left out with a rate
+    # given, half a second at it.
+    burst_bytes: Optional[int] = None
+    # Sustained requests per second on each drive; 0 is unlimited.
+    ops_per_sec: Optional[int] = None
+    # Requests a drive serves at once after a quiet spell; at least a fifth
+    # of a second at the rate. Left out with a rate given, half a second at it.
+    burst_ops: Optional[int] = None
+
+
+@dataclass
+class DiskIoUpdate:
+    """What `Sandbox.update_disk_io` did: "live" on a running Firecracker
+    sandbox, "next_boot" on one that is not running, "pending" on a running
+    Cloud Hypervisor sandbox, which takes the limits when its VM next starts
+    or resumes, or "unchanged"."""
+
+    change: str
+    reason: str = ""
 
 
 @dataclass
@@ -245,6 +280,7 @@ class SandboxPolicy:
     networks: List[NetworkMembership] = field(default_factory=list)
     volumes: List[VolumeMount] = field(default_factory=list)
     bandwidth: BandwidthPolicy = field(default_factory=BandwidthPolicy)
+    disk_io: DiskIoPolicy = field(default_factory=DiskIoPolicy)
 
 
 @dataclass

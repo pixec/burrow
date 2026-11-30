@@ -1287,6 +1287,30 @@ impl NodeService for NodeApi {
         }))
     }
 
+    async fn update_disk_io(
+        &self,
+        req: Request<api::UpdateDiskIoRequest>,
+    ) -> Result<Response<api::UpdateDiskIoResponse>, Status> {
+        let req = req.into_inner();
+        let Some(disk_io) = req
+            .disk_io
+            .filter(|policy| !crate::diskio::is_empty(policy))
+        else {
+            return Err(Status::invalid_argument(
+                "name bytes_per_sec, burst_bytes, ops_per_sec or burst_ops",
+            ));
+        };
+        let (sandbox, change, reason) = self
+            .sandboxes
+            .update_disk_io(&req.sandbox_id, disk_io)
+            .await?;
+        Ok(Response::new(api::UpdateDiskIoResponse {
+            sandbox: Some(redact_secrets(sandbox)),
+            change: change as i32,
+            reason,
+        }))
+    }
+
     /// Builds a sandbox from another's state.
     ///
     /// A policy override is held to exactly the checks a create is: the child

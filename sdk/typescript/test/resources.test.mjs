@@ -218,3 +218,29 @@ test("a bandwidth update naming nothing or a bad rate is refused before the call
   await assert.rejects(sandbox.updateBandwidth({ ingress: { rate: 1 } }), BurrowError);
   assert.equal(calls.length, 0);
 });
+
+test("a disk I/O update sends only what it names", async () => {
+  const { sandbox, calls } = sandboxAnswering({
+    sandbox: {
+      id: "sbx_test",
+      state: "SANDBOX_STATE_RUNNING",
+      policy: { diskIo: { bytesPerSec: 100000000, burstBytes: 50000000 } },
+    },
+    change: "RESOURCE_CHANGE_LIVE",
+  });
+  const updated = await sandbox.updateDiskIo({ bytesPerSec: 100_000_000 });
+  assert.equal(calls[0].method, "UpdateDiskIo");
+  assert.deepEqual(calls[0].request.diskIo, { bytesPerSec: 100_000_000 });
+  assert.deepEqual(updated, { change: "live", reason: "" });
+  assert.deepEqual(sandbox.info.policy.diskIo, {
+    bytesPerSec: 100_000_000,
+    burstBytes: 50_000_000,
+  });
+});
+
+test("a disk I/O update naming nothing or a bad rate is refused before the call", async () => {
+  const { sandbox, calls } = sandboxAnswering({});
+  await assert.rejects(sandbox.updateDiskIo({}), BurrowError);
+  await assert.rejects(sandbox.updateDiskIo({ opsPerSec: -1 }), BurrowError);
+  assert.equal(calls.length, 0);
+});

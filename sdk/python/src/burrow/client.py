@@ -67,6 +67,7 @@ class Sandboxes:
         fs: Any = None,
         volumes: Any = None,
         bandwidth: Any = None,
+        disk_io: Any = None,
         kit: Optional[Dict[str, Any]] = None,
         env: Optional[Dict[str, str]] = None,
         auto_resume: bool = True,
@@ -81,9 +82,9 @@ class Sandboxes:
 
         Policy sections take their dataclass (`ResourcePolicy`,
         `LifetimePolicy`, `SnapshotPolicy`, `NetworkPolicy`, `ExecPolicy`,
-        `FsPolicy`, `BandwidthPolicy`) or a dict of the same fields;
-        `network_policy` also takes a bare mode. A `bandwidth` field left out
-        takes the node's default. `public_ips` are allocated addresses attached once it is
+        `FsPolicy`, `BandwidthPolicy`, `DiskIoPolicy`) or a dict of the same
+        fields; `network_policy` also takes a bare mode. A `bandwidth` or
+        `disk_io` field left out takes the node's default. `public_ips` are allocated addresses attached once it is
         up; a static one places the sandbox on the node it reaches. `env` is
         merged under every command this handle runs and lives on the handle
         alone. `verbose_console` boots with a verbose kernel console, read
@@ -130,6 +131,7 @@ class Sandboxes:
                 fs=fs,
                 volumes=volumes,
                 bandwidth=bandwidth,
+                disk_io=disk_io,
             ),
             kit=_to_kit_spec(kit),
             public_ips=public_ips or [],

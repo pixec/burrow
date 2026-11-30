@@ -33,6 +33,7 @@ pub(crate) struct Sandbox<'a> {
     pub is_tpm: bool,
     pub display: Option<crate::oci::Display>,
     pub bandwidth: burrow_common::bandwidth::Bandwidth,
+    pub disk_io: burrow_common::diskio::DiskIo,
 }
 
 pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> MachineSpec {
@@ -46,6 +47,7 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
     let resources = sandbox.resources;
     let mut spec = base(config, guest);
     spec.devices.display = sandbox.display.map(crate::oci::Display::spec);
+    spec.devices.disk_io = sandbox.disk_io;
     if let Some(net) = spec.devices.net.as_mut() {
         net.bandwidth = sandbox.bandwidth;
     }

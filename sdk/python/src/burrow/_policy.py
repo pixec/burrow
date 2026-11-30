@@ -21,6 +21,7 @@ from .errors import BurrowError
 from .types import (
     BandwidthLimit,
     BandwidthPolicy,
+    DiskIoPolicy,
     ExecPolicy,
     FsPolicy,
     IngressRule,
@@ -568,6 +569,39 @@ def from_bandwidth(raw: common_pb2.BandwidthPolicy) -> BandwidthPolicy:
     )
 
 
+DISK_IO_FIELDS = ("bytes_per_sec", "burst_bytes", "ops_per_sec", "burst_ops")
+
+
+def disk_io_policy(given: Any) -> DiskIoPolicy:
+    policy = as_section(DiskIoPolicy, "disk_io", given)
+    for name in DISK_IO_FIELDS:
+        amount = getattr(policy, name)
+        if amount is not None and (
+            isinstance(amount, bool) or not isinstance(amount, int) or amount < 0
+        ):
+            raise BurrowError(f"disk_io.{name}: {amount!r} is not a count", "invalid_argument")
+    return policy
+
+
+def to_disk_io(given: Any) -> Optional[common_pb2.DiskIoPolicy]:
+    """Builds the wire `DiskIoPolicy`, or nothing when no field is set, which
+    the node reads as its defaults."""
+    if given is None:
+        return None
+    policy = disk_io_policy(given)
+    if all(getattr(policy, name) is None for name in DISK_IO_FIELDS):
+        return None
+    return common_pb2.DiskIoPolicy(
+        **{name: getattr(policy, name) for name in DISK_IO_FIELDS}
+    )
+
+
+def from_disk_io(raw: common_pb2.DiskIoPolicy) -> DiskIoPolicy:
+    return DiskIoPolicy(
+        **{name: getattr(raw, name) if raw.HasField(name) else None for name in DISK_IO_FIELDS}
+    )
+
+
 def to_policy(
     *,
     resources: Any = None,
@@ -580,6 +614,7 @@ def to_policy(
     fs: Any = None,
     volumes: Any = None,
     bandwidth: Any = None,
+    disk_io: Any = None,
 ) -> common_pb2.Policy:
     """Builds a whole `Policy`. Sections that are `None` are sent empty, which
     the node reads as its default; exec and fs are left off entirely, since
@@ -601,6 +636,9 @@ def to_policy(
     bandwidth_wire = to_bandwidth(bandwidth)
     if bandwidth_wire is not None:
         policy.bandwidth.CopyFrom(bandwidth_wire)
+    disk_io_wire = to_disk_io(disk_io)
+    if disk_io_wire is not None:
+        policy.disk_io.CopyFrom(disk_io_wire)
     return policy
 
 
@@ -620,4 +658,5 @@ def from_policy(raw: common_pb2.Policy) -> SandboxPolicy:
         networks=from_networks(raw.networks),
         volumes=from_volume_mounts(raw.volumes),
         bandwidth=from_bandwidth(raw.bandwidth),
+        disk_io=from_disk_io(raw.disk_io),
     )

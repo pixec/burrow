@@ -7,6 +7,7 @@ pub mod cmdlog;
 pub mod cpu;
 pub mod datakey;
 pub mod disk;
+pub mod diskio;
 pub mod edge;
 pub mod features;
 pub mod glob;

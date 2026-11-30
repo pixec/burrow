@@ -179,6 +179,10 @@ pub struct Devices {
     /// A display with a keyboard and a tablet, where
     /// [`Capabilities::is_display_supported`].
     pub display: Option<DisplaySpec>,
+    /// Token buckets on every drive, each drive taking its own pair. A
+    /// restore applies them over whatever the snapshot was taken with, and a
+    /// drive attached later takes them too.
+    pub disk_io: burrow_common::diskio::DiskIo,
 }
 
 /// What a VM with a display may hold in host memory beyond one without: the
@@ -276,6 +280,7 @@ impl MachineSpec {
                 console: ConsoleSpec::Captured,
                 tpm: None,
                 display: None,
+                disk_io: Default::default(),
             },
             restore: RestoreSpec::default(),
             limits: Limits::default(),

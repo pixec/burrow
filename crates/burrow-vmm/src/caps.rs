@@ -47,6 +47,8 @@ impl HypervisorExt for Hypervisor {
                 is_warm_pool_supported: true,
                 is_tap_networked: true,
                 is_live_bandwidth_supported: true,
+                is_disk_io_limited: true,
+                is_live_disk_io_supported: true,
                 is_live_disk_growth_supported: true,
                 is_vcpu_hotplug_supported: false,
                 is_memory_hotplug_supported: true,
@@ -76,6 +78,10 @@ impl HypervisorExt for Hypervisor {
                 // A limiter's config is read when the NIC is created, and
                 // the API offers no way to change it after.
                 is_live_bandwidth_supported: false,
+                // A disk's limiter is built from its config when the disk is
+                // added, and nothing changes it after.
+                is_disk_io_limited: true,
+                is_live_disk_io_supported: false,
                 is_live_disk_growth_supported: true,
                 // arm64 KVM creates every vCPU before the VM first runs, and
                 // refuses one created after with EBUSY.
@@ -101,6 +107,8 @@ impl HypervisorExt for Hypervisor {
                 // The node's userspace stack on the other end of the NIC's
                 // socket pair holds the buckets.
                 is_live_bandwidth_supported: true,
+                is_disk_io_limited: false,
+                is_live_disk_io_supported: false,
                 is_live_disk_growth_supported: false,
                 is_vcpu_hotplug_supported: false,
                 // A running machine's memory can only be ballooned below what
@@ -162,6 +170,13 @@ pub struct Capabilities {
     /// [`crate::Vm::set_bandwidth`] or, for vz, in the node's stack. Without
     /// it a change waits for the VM's next start or restore.
     pub is_live_bandwidth_supported: bool,
+    /// Each drive takes a token bucket on bytes and one on requests
+    /// ([`crate::Devices::disk_io`]).
+    pub is_disk_io_limited: bool,
+    /// A running guest's drives can be given new buckets
+    /// ([`crate::Vm::set_disk_io`]). Without it a change waits for the VM's
+    /// next start or restore.
+    pub is_live_disk_io_supported: bool,
     /// A running guest can be told its disk grew ([`crate::Vm::resize_disk`]), and
     /// grow the filesystem on it. Without it a disk grows only while its
     /// sandbox is shut down.
@@ -213,6 +228,9 @@ impl Capabilities {
             if !burrow_display::is_valid_mode(display.width, display.height) {
                 return refuse("give a guest a display of that size");
             }
+        }
+        if !self.is_disk_io_limited && !spec.devices.disk_io.is_unlimited() {
+            return refuse("limit a guest's disk I/O");
         }
         if let Some(restore) = restore
             && !self.is_lazy_memory_supported

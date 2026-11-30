@@ -171,6 +171,8 @@ pub struct NodeConfig {
     pub data_dir: PathBuf,
     /// Each sandbox's default and maximum network bandwidth.
     pub bandwidth: crate::bandwidth::NodeBandwidth,
+    /// Each sandbox's default and maximum disk I/O.
+    pub disk_io: crate::diskio::NodeDiskIo,
     pub firecracker_bin: PathBuf,
     pub firecracker_io_engine: burrow_vmm::IoEngine,
     pub is_firecracker_huge_page_fill_enabled: bool,
@@ -1128,6 +1130,7 @@ fn throttled_of(record: &common::Sandbox) -> burrow_vmm::Throttled {
     burrow_vmm::Throttled {
         egress: record.egress_throttled,
         ingress: record.ingress_throttled,
+        disk: record.disk_throttled,
     }
 }
 
@@ -1139,6 +1142,7 @@ fn with_totals(mut record: common::Sandbox, usage: Option<Usage>) -> common::San
         record.tx_bytes = usage.tx_bytes;
         record.egress_throttled = usage.throttled.egress;
         record.ingress_throttled = usage.throttled.ingress;
+        record.disk_throttled = usage.throttled.disk;
     }
     record
 }
@@ -1157,8 +1161,8 @@ struct Usage {
     last_cpu: u64,
     last_rx: u64,
     last_tx: u64,
-    /// Times the NIC's limiters held traffic back, and the running VM's own
-    /// count as last read.
+    /// Times the NIC's and the drives' limiters held the guest back, and the
+    /// running VM's own count as last read.
     throttled: burrow_vmm::Throttled,
     last_throttled: burrow_vmm::Throttled,
 }
@@ -1201,6 +1205,10 @@ impl Usage {
             .throttled
             .ingress
             .saturating_add(delta(raw.ingress, self.last_throttled.ingress));
+        self.throttled.disk = self
+            .throttled
+            .disk
+            .saturating_add(delta(raw.disk, self.last_throttled.disk));
         self.last_throttled = raw;
     }
 
@@ -1885,6 +1893,7 @@ impl RunningSandbox {
         record.tx_bytes = usage.tx_bytes;
         record.egress_throttled = usage.throttled.egress;
         record.ingress_throttled = usage.throttled.ingress;
+        record.disk_throttled = usage.throttled.disk;
         record.is_durable = self.durable.is_current();
         record.checkpoint_at_unix_ms = 0;
         record.checkpoint_kind = common::CheckpointKind::Unspecified as i32;
@@ -1932,7 +1941,7 @@ impl RunningSandbox {
     async fn absorb_throttled(&self, vm: &Vm, stack: Option<burrow_vmm::Throttled>) {
         let raw = match stack {
             Some(raw) => Some(raw),
-            None => vm.net_throttled().await,
+            None => vm.throttled().await,
         };
         if let Some(raw) = raw {
             self.usage.lock().unwrap().advance_throttled(raw);
@@ -5075,6 +5084,7 @@ impl SandboxManager {
                 is_tpm: record.is_tpm,
                 display: crate::oci::Display::of(&environment, record.display.as_ref()),
                 bandwidth: crate::bandwidth::of(record.policy.as_ref()),
+                disk_io: crate::diskio::of(record.policy.as_ref()),
             },
         );
 
@@ -6692,6 +6702,61 @@ impl SandboxManager {
             ingress = next.ingress.bytes_per_sec,
             change = change.as_str_name(),
             "bandwidth limits updated"
+        );
+        Ok((sandbox.record(), change, reason))
+    }
+
+    /// Changes a sandbox's disk I/O limits: on every drive of its running VM
+    /// at once where the hypervisor can, otherwise for its VM's next start or
+    /// restore, which describes the drives from the record.
+    pub async fn update_disk_io(
+        &self,
+        sandbox_id: &str,
+        requested: common::DiskIoPolicy,
+    ) -> Result<(common::Sandbox, ResourceChange, String), Status> {
+        self.require_settled(sandbox_id)?;
+        let sandbox = self.get(sandbox_id).await?;
+        let current = crate::diskio::of(sandbox.base_record.lock().unwrap().policy.as_ref());
+        let resolved = self
+            .config
+            .disk_io
+            .update(&requested, current, sandbox.hypervisor)?;
+        let next = crate::diskio::limits(Some(&resolved));
+        if next == current {
+            return Ok((sandbox.record(), ResourceChange::Unchanged, String::new()));
+        }
+        let mut slot = sandbox.vm.lock().await;
+        let (change, reason) = match slot.as_mut() {
+            Some(vm) if vm.capabilities().is_live_disk_io_supported => {
+                vm.set_disk_io(&next).await.map_err(|err| {
+                    Status::internal(format!("the VMM refused the new limits: {err}"))
+                })?;
+                (ResourceChange::Live, String::new())
+            }
+            Some(_) => (
+                ResourceChange::Pending,
+                "Cloud Hypervisor cannot change a running VM's limits; the sandbox takes them \
+                 when its VM next starts or resumes"
+                    .to_string(),
+            ),
+            None => (ResourceChange::NextBoot, String::new()),
+        };
+        sandbox.spec.lock().unwrap().devices.disk_io = next;
+        sandbox
+            .base_record
+            .lock()
+            .unwrap()
+            .policy
+            .get_or_insert_with(Default::default)
+            .disk_io = Some(resolved);
+        drop(slot);
+        self.persist(&sandbox).await;
+        tracing::info!(
+            sandbox = sandbox_id,
+            bytes_per_sec = next.bytes.per_sec,
+            ops_per_sec = next.ops.per_sec,
+            change = change.as_str_name(),
+            "disk I/O limits updated"
         );
         Ok((sandbox.record(), change, reason))
     }
@@ -8668,6 +8733,7 @@ impl SandboxManager {
                         tx_bytes: record.tx_bytes,
                         egress_throttled: record.egress_throttled,
                         ingress_throttled: record.ingress_throttled,
+                        disk_throttled: record.disk_throttled,
                     }
                 })
                 .collect(),
@@ -8787,6 +8853,7 @@ impl SandboxManager {
                 tx_bytes: record.tx_bytes,
                 egress_throttled: record.egress_throttled,
                 ingress_throttled: record.ingress_throttled,
+                disk_throttled: record.disk_throttled,
                 is_agent_unconfirmed: record.is_agent_unconfirmed,
                 is_durable: record.is_durable,
                 state_reason: record.state_reason,
@@ -9087,6 +9154,12 @@ impl SandboxManager {
         let resources = policy.resources.clone().unwrap_or_default();
         let machine = self.image_environment(&template).await.machine();
         policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
+        if let Ok((hypervisor, _)) = machine {
+            policy.disk_io = self
+                .config
+                .disk_io
+                .resolve(policy.disk_io.as_ref(), hypervisor)?;
+        }
         if let Ok((Hypervisor::Vz, _)) = machine
             && has_host_limits(&resources)
         {
@@ -9547,6 +9620,7 @@ impl SandboxManager {
                     is_tpm: environment.tpm,
                     display: environment.display,
                     bandwidth: crate::bandwidth::of(Some(&policy)),
+                    disk_io: crate::diskio::of(Some(&policy)),
                 },
             )
         };
@@ -10352,6 +10426,10 @@ impl SandboxManager {
         let manifest = self.snapshots.manifest_for_restore(snapshot_id).await?;
         let mut policy = policy;
         policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
+        policy.disk_io = self
+            .config
+            .disk_io
+            .resolve(policy.disk_io.as_ref(), manifest.hypervisor()?)?;
         if manifest.is_disk_only {
             return self
                 .create_from_disk_snapshot(id, &manifest, policy, tags, node_id, name, request_id)
@@ -10637,6 +10715,10 @@ impl SandboxManager {
         }
         let (mut policy, wanted, tags) = Self::fork_policy(source, policy);
         policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
+        policy.disk_io = self
+            .config
+            .disk_io
+            .resolve(policy.disk_io.as_ref(), source.hypervisor)?;
         if let Some(wanted) = &wanted {
             plan_reshape("a fork", &source.restored_shape(), wanted)?;
         }
@@ -10716,6 +10798,26 @@ impl SandboxManager {
                         egress: asked.egress.or(inherited.egress),
                         ingress: asked.ingress.or(inherited.ingress),
                     }),
+                    (asked, inherited) => asked.or(inherited),
+                };
+                over.disk_io = match (over.disk_io, inherited.disk_io) {
+                    (Some(asked), Some(inherited)) => {
+                        let bytes =
+                            match asked.bytes_per_sec.is_some() || asked.burst_bytes.is_some() {
+                                true => &asked,
+                                false => &inherited,
+                            };
+                        let ops = match asked.ops_per_sec.is_some() || asked.burst_ops.is_some() {
+                            true => &asked,
+                            false => &inherited,
+                        };
+                        Some(common::DiskIoPolicy {
+                            bytes_per_sec: bytes.bytes_per_sec,
+                            burst_bytes: bytes.burst_bytes,
+                            ops_per_sec: ops.ops_per_sec,
+                            burst_ops: ops.burst_ops,
+                        })
+                    }
                     (asked, inherited) => asked.or(inherited),
                 };
                 over.is_console_verbose |= inherited.is_console_verbose;
@@ -10845,6 +10947,10 @@ impl SandboxManager {
         }
         let (mut policy, wanted, tags) = Self::fork_policy(source, policy);
         policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
+        policy.disk_io = self
+            .config
+            .disk_io
+            .resolve(policy.disk_io.as_ref(), source.hypervisor)?;
         // The child restores at the source's shape, which Firecracker takes
         // from the snapshot, and is changed once it runs. Whatever cannot
         // change then is refused here, before the source is paused.
@@ -11194,6 +11300,7 @@ impl SandboxManager {
                 is_tpm,
                 display: environment.display,
                 bandwidth: crate::bandwidth::of(Some(&policy)),
+                disk_io: crate::diskio::of(Some(&policy)),
             },
         );
         // The template's plan names the pages its agent touches on the way to
@@ -11715,6 +11822,7 @@ impl SandboxManager {
                 is_tpm: record.is_tpm,
                 display: crate::oci::Display::of(&environment, record.display.as_ref()),
                 bandwidth: crate::bandwidth::of(Some(&policy)),
+                disk_io: crate::diskio::of(Some(&policy)),
             },
         );
         let from = self.boundary(&sandbox).await;
@@ -13326,6 +13434,7 @@ impl SandboxManager {
                 is_tpm,
                 display: crate::oci::Display::of(&manifest.image, record.display.as_ref()),
                 bandwidth: crate::bandwidth::of(Some(&policy)),
+                disk_io: crate::diskio::of(Some(&policy)),
             },
         );
         let record = common::Sandbox {
@@ -14848,6 +14957,7 @@ pub(crate) mod tests {
         let mut manager = SandboxManager::new(
             NodeConfig {
                 bandwidth: Default::default(),
+                disk_io: Default::default(),
                 data_dir: temp.path().join("data"),
                 firecracker_bin: "/nonexistent/firecracker".into(),
                 firecracker_io_engine: Default::default(),

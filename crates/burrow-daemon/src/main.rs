@@ -17,6 +17,7 @@ mod credential;
 mod delivery;
 mod devvm;
 mod diskcap;
+mod diskio;
 mod display;
 mod droplog;
 mod durable;

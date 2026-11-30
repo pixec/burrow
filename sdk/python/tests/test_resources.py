@@ -266,3 +266,51 @@ def test_a_create_sends_bandwidth_only_when_asked():
     assert policy.bandwidth.ingress.bytes_per_sec == 0
     assert policy.bandwidth.ingress.HasField("bytes_per_sec")
     assert not policy.bandwidth.HasField("egress")
+
+
+def test_a_disk_io_update_sends_only_what_it_names(transport, sandbox):
+    from burrow import DiskIoUpdate
+
+    calls = answering(
+        transport,
+        api_pb2.UpdateDiskIoResponse(
+            sandbox=common_pb2.Sandbox(
+                id="sbx_test",
+                policy=common_pb2.Policy(
+                    disk_io=common_pb2.DiskIoPolicy(
+                        bytes_per_sec=100_000_000, burst_bytes=50_000_000
+                    )
+                ),
+            ),
+            change=api_pb2.RESOURCE_CHANGE_LIVE,
+        ),
+    )
+    updated = sandbox.update_disk_io(bytes_per_sec=100_000_000)
+    method, request = calls[0]
+    assert method == "UpdateDiskIo"
+    assert request.disk_io.bytes_per_sec == 100_000_000
+    assert not request.disk_io.HasField("burst_bytes")
+    assert not request.disk_io.HasField("ops_per_sec")
+    assert updated == DiskIoUpdate(change="live")
+    assert sandbox.policy.disk_io.burst_bytes == 50_000_000
+    assert sandbox.policy.disk_io.ops_per_sec is None
+
+
+def test_a_disk_io_update_naming_nothing_or_a_bad_rate_is_refused(transport, sandbox):
+    calls = answering(transport, api_pb2.UpdateDiskIoResponse())
+    with pytest.raises(BurrowError):
+        sandbox.update_disk_io()
+    with pytest.raises(BurrowError):
+        sandbox.update_disk_io(ops_per_sec=-1)
+    assert calls == []
+
+
+def test_a_create_sends_disk_io_only_when_asked():
+    from burrow._policy import to_policy
+
+    assert not to_policy().HasField("disk_io")
+    policy = to_policy(disk_io={"ops_per_sec": 0})
+    assert policy.disk_io.HasField("ops_per_sec")
+    assert not policy.disk_io.HasField("bytes_per_sec")
+    with pytest.raises(BurrowError):
+        to_policy(disk_io={"iops": 1})

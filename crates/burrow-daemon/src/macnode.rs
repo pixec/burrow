@@ -1902,6 +1902,7 @@ impl UserNets {
                 burrow_vmm::Throttled {
                     egress: throttled.egress,
                     ingress: throttled.ingress,
+                    disk: 0,
                 }
             });
         #[cfg(not(target_os = "macos"))]

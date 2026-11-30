@@ -408,6 +408,46 @@ export interface SandboxPolicy {
   /** Volumes the sandbox has mounted. */
   volumes: Required<VolumeMount>[];
   bandwidth: BandwidthPolicy;
+  diskIo: DiskIoPolicy;
+}
+
+/**
+ * How fast each of the sandbox's drives serves reads and writes: its root
+ * disk and every block volume takes these limits on its own, reads and writes
+ * drawing on the same ones. An omitted field takes the node's default on a
+ * create and is left as it is on an update. A value above the node's maximum
+ * is refused.
+ */
+export interface DiskIoPolicy {
+  /** Sustained bytes per second on each drive; 0 is unlimited. */
+  bytesPerSec?: number;
+  /**
+   * Bytes a drive serves at once after a quiet spell, refilled at the rate;
+   * at least a fifth of a second at it and 1310720. Omitted with a rate given,
+   * half a second at it.
+   */
+  burstBytes?: number;
+  /** Sustained requests per second on each drive; 0 is unlimited. */
+  opsPerSec?: number;
+  /**
+   * Requests a drive serves at once after a quiet spell; at least a fifth of
+   * a second at the rate. Omitted with a rate given, half a second at it.
+   */
+  burstOps?: number;
+}
+
+/** Options for {@link Sandbox.updateDiskIo}. */
+export interface UpdateDiskIoOptions extends CallOptions, DiskIoPolicy {}
+
+/**
+ * What {@link Sandbox.updateDiskIo} did: `live` on a running Firecracker
+ * sandbox, `next_boot` on one that is not running, `pending` on a running
+ * Cloud Hypervisor sandbox, which takes the limits when its VM next starts or
+ * resumes, or `unchanged`.
+ */
+export interface DiskIoUpdate {
+  change: ResourceChange;
+  reason: string;
 }
 
 /**
@@ -478,6 +518,11 @@ export interface Usage {
    */
   egressThrottled: number;
   ingressThrottled: number;
+  /**
+   * Times the disk limit held back the sandbox's drives' requests.
+   * Firecracker counts them; under Cloud Hypervisor it stays 0.
+   */
+  diskThrottled: number;
 }
 
 /**
@@ -838,6 +883,8 @@ export interface CreateOptions extends CallOptions, HandleOptions {
   snapshots?: SnapshotPolicyOptions;
   /** Network bandwidth limits; what is omitted takes the node's default. */
   bandwidth?: BandwidthOptions;
+  /** Disk I/O limits on each drive; what is omitted takes the node's default. */
+  diskIo?: DiskIoPolicy;
   /**
    * Egress policy. Defaults to `"none"`: a sandbox with no network at all.
    * Network access is opt-in, not opt-out. Pass a mode for the common case, or
@@ -997,6 +1044,11 @@ export interface ForkOptions extends CallOptions {
   diskMib?: number;
   /** The child's bandwidth limits; a direction omitted inherits the source's. */
   bandwidth?: BandwidthOptions;
+  /**
+   * The child's disk I/O limits; the byte rate and burst, or the request rate
+   * and burst, omitted together inherit the source's.
+   */
+  diskIo?: DiskIoPolicy;
   /**
    * Require the source's node to carry every one of these labels. A fork is
    * built where its source's state already is, so this cannot move the child:

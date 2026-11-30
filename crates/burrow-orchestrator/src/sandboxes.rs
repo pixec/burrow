@@ -295,12 +295,13 @@ fn placed(row: &burrow_store::PlacementRow) -> Option<Placed> {
         return None;
     }
     sandbox.node_id = row.node_id.clone();
-    if let Some([cpu, rx, tx, egress, ingress]) = row.usage {
+    if let Some([cpu, rx, tx, egress, ingress, disk]) = row.usage {
         sandbox.cpu_usage_usec = cpu as u64;
         sandbox.rx_bytes = rx as u64;
         sandbox.tx_bytes = tx as u64;
         sandbox.egress_throttled = egress as u64;
         sandbox.ingress_throttled = ingress as u64;
+        sandbox.disk_throttled = disk as u64;
     }
     Some(Placed {
         sandbox,
@@ -320,6 +321,7 @@ fn with_held_usage(cache: &Cache, id: &str, mut entry: Placed) -> Placed {
         entry.sandbox.tx_bytes = held.sandbox.tx_bytes;
         entry.sandbox.egress_throttled = held.sandbox.egress_throttled;
         entry.sandbox.ingress_throttled = held.sandbox.ingress_throttled;
+        entry.sandbox.disk_throttled = held.sandbox.disk_throttled;
     }
     entry
 }
@@ -1020,6 +1022,7 @@ impl SandboxRegistry {
                     tx_bytes: report.tx_bytes as i64,
                     egress_throttled: report.egress_throttled as i64,
                     ingress_throttled: report.ingress_throttled as i64,
+                    disk_throttled: report.disk_throttled as i64,
                 })
                 .collect(),
             pending_after_ms: now - PENDING_DEADLINE_MS,
@@ -1099,6 +1102,7 @@ impl SandboxRegistry {
                 held.sandbox.tx_bytes = report.tx_bytes;
                 held.sandbox.egress_throttled = report.egress_throttled;
                 held.sandbox.ingress_throttled = report.ingress_throttled;
+                held.sandbox.disk_throttled = report.disk_throttled;
             }
         }
         Ok(Reconciled {

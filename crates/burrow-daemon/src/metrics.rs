@@ -22,6 +22,7 @@ pub struct Reading {
     pub tx_bytes: u64,
     pub egress_throttled: u64,
     pub ingress_throttled: u64,
+    pub disk_throttled: u64,
     /// Memory the running VM holds; 0 while it is suspended or stopped.
     pub mem_mib: u64,
 }
@@ -148,6 +149,11 @@ impl SandboxMetrics {
             .u64_observable_counter("burrow.sandbox.ingress_throttled")
             .with_description("Times the sandbox's ingress limit held back what it received")
             .with_callback(observe(|r| r.ingress_throttled))
+            .build();
+        meter
+            .u64_observable_counter("burrow.sandbox.disk_throttled")
+            .with_description("Times the sandbox's disk limit held back its drives' requests")
+            .with_callback(observe(|r| r.disk_throttled))
             .build();
         meter
             .u64_observable_gauge("burrow.sandbox.mem_mib")

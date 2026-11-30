@@ -9,14 +9,17 @@ pub const INGRESS: &str = "ingress";
 pub const PUBLIC_IPS: &str = "public_ips";
 /// `Policy.bandwidth`, a rate limiter on each direction of a sandbox's NIC.
 pub const BANDWIDTH: &str = "bandwidth";
+/// `Policy.disk_io`, a rate limiter on each of a sandbox's drives.
+pub const DISK_IO: &str = "disk_io";
 
 /// Every feature this build enforces.
-pub const ALL: &[&str] = &[INGRESS, PUBLIC_IPS, BANDWIDTH];
+pub const ALL: &[&str] = &[INGRESS, PUBLIC_IPS, BANDWIDTH, DISK_IO];
 
 /// What a node on this platform enforces. A macOS node's sandboxes sit behind
 /// a userspace stack with no route a public address could arrive on, so it
-/// names neither ingress nor public addresses and is refused both. The same
-/// stack limits their bandwidth.
+/// names neither ingress nor public addresses, and their disks have no rate
+/// limiter, so it names no disk I/O either. The same stack limits their
+/// bandwidth.
 pub fn enforced() -> Vec<&'static str> {
     ALL.iter()
         .copied()

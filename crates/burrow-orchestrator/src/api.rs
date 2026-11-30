@@ -2556,6 +2556,29 @@ impl Burrow for ApiService {
         Ok(Response::new(updated))
     }
 
+    /// Moves a sandbox's disk I/O limits on the owning node, which holds its
+    /// VM and the defaults and maximum they are resolved against.
+    async fn update_disk_io(
+        &self,
+        req: Request<api::UpdateDiskIoRequest>,
+    ) -> Result<Response<api::UpdateDiskIoResponse>, Status> {
+        let mut req = req.into_inner();
+        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        self.require_policy_features(
+            &self.node_of(&req.sandbox_id)?,
+            Some(&common::Policy {
+                disk_io: req.disk_io,
+                ..Default::default()
+            }),
+        )?;
+        let mut client = self.node_for(&req.sandbox_id).await?;
+        let updated = client.update_disk_io(req).await?.into_inner();
+        if let Some(sandbox) = &updated.sandbox {
+            self.0.sandboxes.update(sandbox.clone()).await;
+        }
+        Ok(Response::new(updated))
+    }
+
     /// Reshapes a sandbox on the owning node, which alone can see its VM and
     /// disk and admits what it grows by. The registry mirror takes the record
     /// it returns, and the node's next report carries its new commitments.

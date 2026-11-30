@@ -53,13 +53,19 @@ pub struct Drive {
     /// told were durable.
     pub cache_type: CacheType,
     pub io_engine: super::IoEngine,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limiter: Option<DriveRateLimiter>,
 }
 
 impl Drive {
     /// The drive Firecracker is given for `spec`, the one place a drive is
     /// rendered, so a boot and a hotplug cannot disagree on its cache mode or
     /// engine.
-    pub fn from_spec(spec: &crate::DriveSpec, io_engine: super::IoEngine) -> Self {
+    pub fn from_spec(
+        spec: &crate::DriveSpec,
+        io_engine: super::IoEngine,
+        disk_io: &burrow_common::diskio::DiskIo,
+    ) -> Self {
         Self {
             drive_id: spec.id.clone(),
             path_on_host: spec.path.clone(),
@@ -67,8 +73,48 @@ impl Drive {
             is_read_only: spec.is_read_only,
             cache_type: CacheType::Writeback,
             io_engine,
+            rate_limiter: (!disk_io.is_unlimited()).then(|| DriveRateLimiter::new(disk_io)),
         }
     }
+}
+
+/// A drive's limiter: a bucket on the bytes it serves and one on its
+/// requests. Both are always sent, a bucket of zeroes turning one off, so an
+/// update replaces whatever a snapshot carried.
+#[derive(Debug, Clone, Serialize)]
+pub struct DriveRateLimiter {
+    pub bandwidth: TokenBucket,
+    pub ops: TokenBucket,
+}
+
+impl DriveRateLimiter {
+    pub fn new(disk_io: &burrow_common::diskio::DiskIo) -> Self {
+        use burrow_common::diskio::{Limit, Unit};
+        let bucket = |limit: &Limit, unit| {
+            limit
+                .bucket(unit)
+                .map_or(TokenBucket::OFF, |(size, refill_time)| TokenBucket {
+                    size,
+                    refill_time,
+                })
+        };
+        Self {
+            bandwidth: bucket(&disk_io.bytes, Unit::Bytes),
+            ops: bucket(&disk_io.ops, Unit::Ops),
+        }
+    }
+}
+
+/// What `GET /vm/config` says of the drives.
+#[derive(Debug, Deserialize)]
+pub struct VmConfig {
+    #[serde(default)]
+    pub drives: Vec<DriveId>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DriveId {
+    pub drive_id: String,
 }
 
 /// How a drive's writes reach the host.
@@ -106,10 +152,7 @@ pub struct NetworkInterfaceUpdate {
 impl NetworkInterfaceUpdate {
     pub fn new(iface_id: &str, bandwidth: &burrow_common::bandwidth::Bandwidth) -> Self {
         let bucket = |limit: &burrow_common::bandwidth::Limit| RateLimiter {
-            bandwidth: TokenBucket::for_limit(limit).unwrap_or(TokenBucket {
-                size: 0,
-                refill_time: 0,
-            }),
+            bandwidth: TokenBucket::for_limit(limit).unwrap_or(TokenBucket::OFF),
         };
         Self {
             iface_id: iface_id.into(),
@@ -140,6 +183,12 @@ pub struct TokenBucket {
 }
 
 impl TokenBucket {
+    /// No limit, as an update names one.
+    pub const OFF: Self = Self {
+        size: 0,
+        refill_time: 0,
+    };
+
     pub fn for_limit(limit: &burrow_common::bandwidth::Limit) -> Option<Self> {
         limit
             .bucket()
@@ -267,8 +316,12 @@ mod tests {
             volume,
             read_only_volume,
         ] {
-            let body = serde_json::to_value(Drive::from_spec(&spec, super::super::IoEngine::Sync))
-                .unwrap();
+            let body = serde_json::to_value(Drive::from_spec(
+                &spec,
+                super::super::IoEngine::Sync,
+                &Default::default(),
+            ))
+            .unwrap();
             assert_eq!(body["cache_type"], "Writeback", "{}", spec.id);
             assert_eq!(body["io_engine"], "Sync", "{}", spec.id);
             assert_eq!(body["drive_id"], spec.id.as_str());
@@ -321,5 +374,40 @@ mod tests {
                 "tx_rate_limiter": {"bandwidth": {"size": 1_250_000, "refill_time": 100}},
             })
         );
+    }
+
+    /// A limited drive is created with both buckets, the one without a limit
+    /// switched off, and an unlimited one with no limiter at all.
+    #[test]
+    fn a_drive_takes_both_buckets() {
+        use burrow_common::diskio::{DiskIo, Limit};
+        let disk_io = DiskIo {
+            bytes: Limit::default(),
+            ops: Limit {
+                per_sec: 1000,
+                burst: 500,
+            },
+        };
+        let spec = crate::DriveSpec::root_rw("rootfs.ext4");
+        let body = serde_json::to_value(Drive::from_spec(
+            &spec,
+            super::super::IoEngine::Sync,
+            &disk_io,
+        ))
+        .unwrap();
+        assert_eq!(
+            body["rate_limiter"],
+            serde_json::json!({
+                "bandwidth": {"size": 0, "refill_time": 0},
+                "ops": {"size": 500, "refill_time": 500},
+            })
+        );
+        let body = serde_json::to_value(Drive::from_spec(
+            &spec,
+            super::super::IoEngine::Sync,
+            &DiskIo::default(),
+        ))
+        .unwrap();
+        assert!(body.get("rate_limiter").is_none());
     }
 }

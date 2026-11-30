@@ -33,8 +33,12 @@ const MIB: u64 = 1024 * 1024;
 /// guest. The guest caches its own disk. Not for Windows: Cloud Hypervisor
 /// then gives the disk 4096-byte logical blocks, and neither its firmware nor
 /// Windows finds the GPT of a disk installed with 512-byte sectors.
-pub(crate) fn disk(drive: &crate::DriveSpec, guest_os: GuestOs) -> Value {
-    json!({
+pub(crate) fn disk(
+    drive: &crate::DriveSpec,
+    guest_os: GuestOs,
+    disk_io: &burrow_common::diskio::DiskIo,
+) -> Value {
+    let mut disk = json!({
         "id": drive.id,
         "path": drive.path,
         "readonly": drive.is_read_only,
@@ -42,7 +46,35 @@ pub(crate) fn disk(drive: &crate::DriveSpec, guest_os: GuestOs) -> Value {
         "image_type": "Raw",
         // What a Windows guest finds a volume's disk by.
         "serial": drive.id,
-    })
+    });
+    limit_disk(&mut disk, disk_io);
+    disk
+}
+
+/// Gives a disk its own limiter, which Cloud Hypervisor builds into a rate
+/// limit group of that disk alone: each drive is limited apart, as under
+/// Firecracker.
+fn limit_disk(disk: &mut Value, disk_io: &burrow_common::diskio::DiskIo) {
+    use burrow_common::diskio::Unit;
+    let Some(disk) = disk.as_object_mut() else {
+        return;
+    };
+    let mut config = serde_json::Map::new();
+    for (key, limit, unit) in [
+        ("bandwidth", &disk_io.bytes, Unit::Bytes),
+        ("ops", &disk_io.ops, Unit::Ops),
+    ] {
+        if let Some((size, refill_time)) = limit.bucket(unit) {
+            config.insert(
+                key.into(),
+                json!({ "size": size, "refill_time": refill_time }),
+            );
+        }
+    }
+    match config.is_empty() {
+        true => disk.remove("rate_limiter_config"),
+        false => disk.insert("rate_limiter_config".into(), Value::Object(config)),
+    };
 }
 
 /// The NIC on the sandbox's tap, with checksum and segmentation offload.
@@ -171,7 +203,7 @@ pub(crate) fn vm_config(
         .devices
         .drives
         .iter()
-        .map(|drive| disk(drive, spec.guest_os))
+        .map(|drive| disk(drive, spec.guest_os, &spec.devices.disk_io))
         .collect();
     let mut vm = json!({
         "cpus": { "boot_vcpus": spec.cpu.vcpus, "max_vcpus": spec.cpu.max_vcpus.max(spec.cpu.vcpus) },
@@ -322,6 +354,9 @@ pub(crate) fn retarget(snapshot: &mut Value, spec: &MachineSpec) -> Result<()> {
             limit(nic, &net.bandwidth);
         }
     }
+    for disk in snapshot["disks"].as_array_mut().into_iter().flatten() {
+        limit_disk(disk, &spec.devices.disk_io);
+    }
     Ok(())
 }
 
@@ -437,6 +472,7 @@ mod tests {
         let hotplugged = disk(
             &crate::DriveSpec::scratch_rw("volume1.ext4"),
             GuestOs::Linux,
+            &Default::default(),
         );
         assert_eq!(hotplugged["image_type"], "Raw");
         assert_eq!(hotplugged["serial"], "scratch");
@@ -639,6 +675,41 @@ mod tests {
         retarget(&mut snapshot, &unlimited).unwrap();
         assert!(snapshot["net"][0].get("rx_rate_limiter_config").is_none());
         assert!(snapshot["net"][0].get("tx_rate_limiter_config").is_none());
+    }
+
+    fn disk_limited() -> burrow_common::diskio::DiskIo {
+        burrow_common::diskio::DiskIo {
+            bytes: burrow_common::diskio::Limit {
+                per_sec: 50_000_000,
+                burst: 25_000_000,
+            },
+            ops: burrow_common::diskio::Limit::default(),
+        }
+    }
+
+    /// Every disk takes a limiter of its own, and a restore takes the
+    /// restoring sandbox's limits over the snapshot's.
+    #[test]
+    fn each_disk_is_limited_apart() {
+        let mut limited_spec = spec();
+        limited_spec.devices.disk_io = disk_limited();
+        let mut snapshot = vm_config(&limited_spec, &config(), "aarch64").unwrap();
+        for disk in snapshot["disks"].as_array().unwrap() {
+            assert_eq!(
+                disk["rate_limiter_config"],
+                json!({ "bandwidth": { "size": 25_000_000, "refill_time": 500 } })
+            );
+            assert!(disk.get("rate_limit_group").is_none());
+        }
+        retarget(&mut snapshot, &spec()).unwrap();
+        for disk in snapshot["disks"].as_array().unwrap() {
+            assert!(disk.get("rate_limiter_config").is_none());
+        }
+        retarget(&mut snapshot, &limited_spec).unwrap();
+        assert_eq!(
+            snapshot["disks"][1]["rate_limiter_config"]["bandwidth"]["size"],
+            25_000_000
+        );
     }
 
     /// A snapshot from before the console pipe names a console file a jailed

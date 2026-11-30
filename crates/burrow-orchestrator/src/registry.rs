@@ -355,6 +355,15 @@ pub fn policy_features(policy: Option<&common::Policy>) -> Vec<&'static str> {
     {
         used.push(features::BANDWIDTH);
     }
+    let is_disk_limited = |disk_io: &common::DiskIoPolicy| {
+        disk_io.bytes_per_sec.is_some()
+            || disk_io.burst_bytes.is_some()
+            || disk_io.ops_per_sec.is_some()
+            || disk_io.burst_ops.is_some()
+    };
+    if policy.disk_io.as_ref().is_some_and(is_disk_limited) {
+        used.push(features::DISK_IO);
+    }
     used
 }
 
@@ -2117,9 +2126,16 @@ mod tests {
                 }),
                 ingress: None,
             }),
+            disk_io: Some(common::DiskIoPolicy {
+                ops_per_sec: Some(1000),
+                ..Default::default()
+            }),
             ..Default::default()
         }));
-        assert_eq!(used, [features::INGRESS, features::BANDWIDTH]);
+        assert_eq!(
+            used,
+            [features::INGRESS, features::BANDWIDTH, features::DISK_IO]
+        );
         let want = Placement {
             template: "t".into(),
             vcpus: 1,
@@ -2155,6 +2171,7 @@ mod tests {
             policy_features(Some(&common::Policy {
                 network: Some(common::NetworkPolicy::default()),
                 bandwidth: Some(common::BandwidthPolicy::default()),
+                disk_io: Some(common::DiskIoPolicy::default()),
                 ..Default::default()
             }))
             .is_empty()

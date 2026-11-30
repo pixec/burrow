@@ -106,8 +106,9 @@ pub struct ChVm {
     /// [`Self::workdir`] as the VMM sees it.
     vmm_workdir: PathBuf,
     jail: Option<ChJail>,
-    /// What [`config::disk`] opens a hotplugged drive for.
+    /// What [`config::disk`] opens a hotplugged drive for, and limits it to.
     guest_os: GuestOs,
+    disk_io: burrow_common::diskio::DiskIo,
     boot_latency: Duration,
     /// The input side of an interactive console.
     console_in: Option<tokio::net::unix::OwnedWriteHalf>,
@@ -310,6 +311,7 @@ impl ChVm {
             vmm_workdir: jail::vmm_workdir(&spec.workdir, config.jail.as_ref())?,
             jail: config.jail.clone(),
             guest_os: spec.guest_os,
+            disk_io: spec.devices.disk_io,
             boot_latency: Duration::ZERO,
             console_in: None,
             console,
@@ -577,7 +579,7 @@ impl Machine for ChVm {
             .call(
                 Method::PUT,
                 "/api/v1/vm.add-disk",
-                Some(&config::disk(drive, self.guest_os)),
+                Some(&config::disk(drive, self.guest_os, &self.disk_io)),
             )
             .await
             .map(|_| ())

@@ -84,9 +84,9 @@ pub(crate) trait Machine {
         Err(self.unsupported("change a running guest's memory"))
     }
 
-    /// How often the NIC's limiters have held traffic back since the VM
-    /// started, where the backend counts it.
-    async fn net_throttled(&self) -> Option<crate::firecracker::Throttled> {
+    /// How often the NIC's and the drives' limiters have held the guest back
+    /// since the VM started, where the backend counts it.
+    async fn throttled(&self) -> Option<crate::firecracker::Throttled> {
         None
     }
 
@@ -95,6 +95,10 @@ pub(crate) trait Machine {
         _bandwidth: &burrow_common::bandwidth::Bandwidth,
     ) -> Result<()> {
         Err(self.unsupported("change a running guest's bandwidth limits"))
+    }
+
+    async fn set_disk_io(&mut self, _disk_io: &burrow_common::diskio::DiskIo) -> Result<()> {
+        Err(self.unsupported("change a running guest's disk I/O limits"))
     }
 
     async fn plugged_memory(&self) -> Result<u32> {

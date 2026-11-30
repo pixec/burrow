@@ -278,7 +278,11 @@ impl MicroVm {
 
         for drive in &self.spec.devices.drives {
             self.api
-                .add_drive(&Drive::from_spec(drive, self.config.io_engine))
+                .add_drive(&Drive::from_spec(
+                    drive,
+                    self.config.io_engine,
+                    &self.spec.devices.disk_io,
+                ))
                 .await?;
         }
 
@@ -566,9 +570,9 @@ impl MicroVm {
             // restore mapping the memory file itself needs KVM's dirty log.
             is_diff_snapshots_enabled: self.spec.restore.is_dirty_pages_tracked
                 && !self.is_lazy_memory_active(),
-            // Resumed only once the NIC has this VM's limiters, not the
-            // snapshot's.
-            is_vm_resumed: resume && self.spec.devices.net.is_none(),
+            // Resumed only once the NIC and the drives have this VM's
+            // limiters, not the snapshot's.
+            is_vm_resumed: false,
             // Point the snapshotted interface at this sandbox's own tap.
             network_overrides: self
                 .spec
@@ -606,23 +610,24 @@ impl MicroVm {
         if let Some(memory) = &self.memory {
             memory.restored();
         }
-        if let Some(net) = &self.spec.devices.net {
-            let limited = async {
+        let limited = async {
+            if let Some(net) = &self.spec.devices.net {
                 self.api
                     .update_network_interface(&NetworkInterfaceUpdate::new(
                         IFACE_ID,
                         &net.bandwidth,
                     ))
                     .await?;
-                match resume {
-                    true => self.api.set_vm_state(VmState::Resumed).await,
-                    false => Ok(()),
-                }
-            };
-            if let Err(err) = limited.await {
-                let _ = self.process.kill().await;
-                return Err(err);
             }
+            self.limit_drives(&self.spec.devices.disk_io).await?;
+            match resume {
+                true => self.api.set_vm_state(VmState::Resumed).await,
+                false => Ok(()),
+            }
+        };
+        if let Err(err) = limited.await {
+            let _ = self.process.kill().await;
+            return Err(err);
         }
         self.phases.mark("load");
         // The VMM's own time, not the time it spent waiting to be loaded.
@@ -737,6 +742,16 @@ impl MicroVm {
             false
         }
     }
+
+    /// Gives every drive the VM has, attached since a restore or not, the
+    /// limiter `disk_io` describes.
+    async fn limit_drives(&self, disk_io: &burrow_common::diskio::DiskIo) -> Result<()> {
+        let limiter = DriveRateLimiter::new(disk_io);
+        for id in self.api.drive_ids().await? {
+            self.api.update_drive_rate_limiter(&id, &limiter).await?;
+        }
+        Ok(())
+    }
 }
 
 impl Machine for MicroVm {
@@ -773,7 +788,7 @@ impl Machine for MicroVm {
             .await
     }
 
-    async fn net_throttled(&self) -> Option<Throttled> {
+    async fn throttled(&self) -> Option<Throttled> {
         self.api.flush_metrics().await.ok()?;
         Some(self.metrics.read())
     }
@@ -792,6 +807,12 @@ impl Machine for MicroVm {
             .update_network_interface(&NetworkInterfaceUpdate::new(IFACE_ID, bandwidth))
             .await?;
         net.bandwidth = *bandwidth;
+        Ok(())
+    }
+
+    async fn set_disk_io(&mut self, disk_io: &burrow_common::diskio::DiskIo) -> Result<()> {
+        self.limit_drives(disk_io).await?;
+        self.spec.devices.disk_io = *disk_io;
         Ok(())
     }
 
@@ -842,7 +863,11 @@ impl Machine for MicroVm {
     /// captured without it.
     async fn attach_drive(&self, drive: &DriveSpec) -> Result<()> {
         self.api
-            .add_drive(&Drive::from_spec(drive, self.config.io_engine))
+            .add_drive(&Drive::from_spec(
+                drive,
+                self.config.io_engine,
+                &self.spec.devices.disk_io,
+            ))
             .await
     }
 

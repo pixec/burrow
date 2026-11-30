@@ -58,6 +58,7 @@ import {
   toExecPolicy,
   toFsPolicy,
   toBandwidthPolicy,
+  toDiskIoPolicy,
   toKitSpec,
   toLifetimePolicy,
   toNetworkPolicy,
@@ -71,6 +72,7 @@ import { Terminal, type TerminalOptions } from "./terminal.js";
 import type { ConnectionOptions, Transport, TransportOptions } from "./transport.js";
 import type {
   BandwidthUpdate,
+  DiskIoUpdate,
   CheckpointKind,
   CallOptions,
   CommandInfo,
@@ -114,6 +116,7 @@ import type {
   StartOptions,
   UpdateAccessOptions,
   UpdateBandwidthOptions,
+  UpdateDiskIoOptions,
   UpdateLifetimeOptions,
   Usage,
   WindowsActivation,
@@ -170,6 +173,7 @@ export function toSandboxInfo(raw: any): SandboxInfo {
       txBytes: Number(raw.txBytes ?? 0),
       egressThrottled: Number(raw.egressThrottled ?? 0),
       ingressThrottled: Number(raw.ingressThrottled ?? 0),
+      diskThrottled: Number(raw.diskThrottled ?? 0),
     },
     durable: raw.isDurable ?? false,
     hypervisor: raw.hypervisor ?? "",
@@ -413,6 +417,7 @@ export class Sandbox {
         networks: toNetworks(options.networks, options.alias),
         volumes: toVolumeMounts(options.volumes),
         bandwidth: toBandwidthPolicy(options.bandwidth),
+        diskIo: toDiskIoPolicy(options.diskIo),
         isConsoleVerbose: options.verboseConsole ?? false,
       },
       tags: options.tags ?? {},
@@ -1752,6 +1757,37 @@ export class Sandbox {
     };
   }
 
+  /**
+   * Changes the disk I/O limits each of the sandbox's drives takes. A field
+   * omitted is left as it is, except that a rate without a burst takes the
+   * default burst for that rate.
+   *
+   * A running Firecracker sandbox takes the change at once (`live`); a running
+   * Cloud Hypervisor sandbox when its VM next starts or resumes (`pending`,
+   * with the reason). A value above the node's maximum throws
+   * `invalid_argument`, as does any limit on a macOS sandbox.
+   *
+   * ```ts
+   * await sandbox.updateDiskIo({ bytesPerSec: 100_000_000, opsPerSec: 2000 });
+   * ```
+   */
+  async updateDiskIo(options: UpdateDiskIoOptions): Promise<DiskIoUpdate> {
+    const { bytesPerSec, burstBytes, opsPerSec, burstOps } = options;
+    const diskIo = toDiskIoPolicy({ bytesPerSec, burstBytes, opsPerSec, burstOps });
+    if (!diskIo) {
+      throw new BurrowError(
+        "name bytesPerSec, burstBytes, opsPerSec or burstOps",
+        "invalid_argument",
+      );
+    }
+    const raw = await this.call<any>("UpdateDiskIo", { sandboxId: this.id, diskIo }, options);
+    if (raw.sandbox) this.info = toSandboxInfo(raw.sandbox);
+    return {
+      change: enumOf(raw.change, "RESOURCE_CHANGE_", RESOURCE_CHANGES),
+      reason: raw.reason ?? "",
+    };
+  }
+
   /** Replaces the sandbox's tags. An empty map clears them. */
   updateTags(tags: Record<string, string>, options: CallOptions = {}): Promise<SandboxInfo> {
     return this.mutate("UpdateTags", { sandboxId: this.id, tags }, options);
@@ -1975,9 +2011,11 @@ export class Sandbox {
       options.memoryMib !== undefined ||
       options.diskMib !== undefined;
     const bandwidth = toBandwidthPolicy(options.bandwidth);
+    const diskIo = toDiskIoPolicy(options.diskIo);
     const stated =
       reshaped ||
       bandwidth !== undefined ||
+      diskIo !== undefined ||
       network !== undefined ||
       options.networks !== undefined ||
       options.exec !== undefined ||
@@ -1999,6 +2037,7 @@ export class Sandbox {
           exec: toExecPolicy(options.exec),
           fs: toFsPolicy(options.fs),
           bandwidth,
+          diskIo,
         };
     return {
       sandboxId: this.id,

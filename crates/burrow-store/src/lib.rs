@@ -209,9 +209,9 @@ pub struct PlacementRow {
     pub pending_since_ms: i64,
     /// The usage totals heartbeats last wrote, apart from the record and
     /// without a new version, as `[cpu_usage_usec, rx_bytes, tx_bytes,
-    /// egress_throttled, ingress_throttled]`. `None` when none has been
-    /// written, or for a row not read back.
-    pub usage: Option<[i64; 5]>,
+    /// egress_throttled, ingress_throttled, disk_throttled]`. `None` when none
+    /// has been written, or for a row not read back.
+    pub usage: Option<[i64; 6]>,
 }
 
 type PlacementRaw = (
@@ -227,17 +227,19 @@ type PlacementRaw = (
     i64,
     i64,
     i64,
+    i64,
 );
 
 const PLACEMENT_COLUMNS: &str = "id, node_id, record, version, generation, pending_since_ms, \
-    usage_at_ms, cpu_usage_usec, rx_bytes, tx_bytes, egress_throttled, ingress_throttled";
+    usage_at_ms, cpu_usage_usec, rx_bytes, tx_bytes, egress_throttled, ingress_throttled, \
+    disk_throttled";
 const PLACEMENT_COLUMNS_OF_P: &str = "p.id, p.node_id, p.record, p.version, p.generation, \
     p.pending_since_ms, p.usage_at_ms, p.cpu_usage_usec, p.rx_bytes, p.tx_bytes, \
-    p.egress_throttled, p.ingress_throttled";
+    p.egress_throttled, p.ingress_throttled, p.disk_throttled";
 const PLACEMENT_COLUMNS_OF_PLACEMENTS: &str = "placements.id, placements.node_id, \
     placements.record, placements.version, placements.generation, placements.pending_since_ms, \
     placements.usage_at_ms, placements.cpu_usage_usec, placements.rx_bytes, placements.tx_bytes, \
-    placements.egress_throttled, placements.ingress_throttled";
+    placements.egress_throttled, placements.ingress_throttled, placements.disk_throttled";
 
 fn placement_row(r: PlacementRaw) -> PlacementRow {
     PlacementRow {
@@ -247,7 +249,7 @@ fn placement_row(r: PlacementRaw) -> PlacementRow {
         version: r.3,
         generation: r.4,
         pending_since_ms: r.5,
-        usage: (r.6 > 0).then_some([r.7, r.8, r.9, r.10, r.11]),
+        usage: (r.6 > 0).then_some([r.7, r.8, r.9, r.10, r.11, r.12]),
     }
 }
 
@@ -340,6 +342,8 @@ pub struct ReportedSandbox {
     pub egress_throttled: i64,
     #[serde(rename = "n")]
     pub ingress_throttled: i64,
+    #[serde(rename = "d")]
+    pub disk_throttled: i64,
 }
 
 /// A node's heartbeat, as [`Store::reconcile_node`] applies it.
@@ -1679,15 +1683,16 @@ impl Store {
                    (id TEXT PRIMARY KEY, generation BIGINT NOT NULL, hash BIGINT NOT NULL,
                     in_flight BIGINT NOT NULL, cpu_usage_usec BIGINT NOT NULL,
                     rx_bytes BIGINT NOT NULL, tx_bytes BIGINT NOT NULL,
-                    egress_throttled BIGINT NOT NULL, ingress_throttled BIGINT NOT NULL)
+                    egress_throttled BIGINT NOT NULL, ingress_throttled BIGINT NOT NULL,
+                    disk_throttled BIGINT NOT NULL)
                    ON COMMIT DELETE ROWS",
                 None,
                 "INSERT INTO reported (id, generation, hash, in_flight, cpu_usage_usec, rx_bytes,
-                    tx_bytes, egress_throttled, ingress_throttled)
-                 SELECT i, g, h, f, c, r, t, e, n
+                    tx_bytes, egress_throttled, ingress_throttled, disk_throttled)
+                 SELECT i, g, h, f, c, r, t, e, n, d
                  FROM jsonb_to_recordset($1::jsonb)
                     AS x(i TEXT, g BIGINT, h BIGINT, f BIGINT, c BIGINT, r BIGINT, t BIGINT,
-                         e BIGINT, n BIGINT)
+                         e BIGINT, n BIGINT, d BIGINT)
                  WHERE true ON CONFLICT (id) DO NOTHING",
             )
         } else {
@@ -1696,15 +1701,16 @@ impl Store {
                    (id TEXT PRIMARY KEY, generation INTEGER NOT NULL, hash INTEGER NOT NULL,
                     in_flight INTEGER NOT NULL, cpu_usage_usec INTEGER NOT NULL,
                     rx_bytes INTEGER NOT NULL, tx_bytes INTEGER NOT NULL,
-                    egress_throttled INTEGER NOT NULL, ingress_throttled INTEGER NOT NULL)",
+                    egress_throttled INTEGER NOT NULL, ingress_throttled INTEGER NOT NULL,
+                    disk_throttled INTEGER NOT NULL)",
                 Some("DELETE FROM reported"),
                 "INSERT INTO reported (id, generation, hash, in_flight, cpu_usage_usec, rx_bytes,
-                    tx_bytes, egress_throttled, ingress_throttled)
+                    tx_bytes, egress_throttled, ingress_throttled, disk_throttled)
                  SELECT json_extract(value, '$.i'), json_extract(value, '$.g'),
                         json_extract(value, '$.h'), json_extract(value, '$.f'),
                         json_extract(value, '$.c'), json_extract(value, '$.r'),
                         json_extract(value, '$.t'), json_extract(value, '$.e'),
-                        json_extract(value, '$.n')
+                        json_extract(value, '$.n'), json_extract(value, '$.d')
                  FROM json_each($1) WHERE true ON CONFLICT (id) DO NOTHING",
             )
         };
@@ -1824,7 +1830,8 @@ impl Store {
                 sqlx::query(
                     "UPDATE placements SET cpu_usage_usec=r.cpu_usage_usec, rx_bytes=r.rx_bytes,
                         tx_bytes=r.tx_bytes, egress_throttled=r.egress_throttled,
-                        ingress_throttled=r.ingress_throttled, usage_at_ms=$2
+                        ingress_throttled=r.ingress_throttled, disk_throttled=r.disk_throttled,
+                        usage_at_ms=$2
                      FROM reported r
                      WHERE placements.node_id=$1 AND r.id = placements.id
                        AND r.generation = placements.generation AND r.in_flight = 0
@@ -3804,22 +3811,23 @@ mod tests {
         beat.sandboxes[0].tx_bytes = 9;
         beat.sandboxes[0].egress_throttled = 3;
         beat.sandboxes[0].ingress_throttled = 4;
+        beat.sandboxes[0].disk_throttled = 5;
         let out = applied(apply(&store, &beat).await);
         assert!(out.restated.is_empty());
         let row = store.get_placement("a").await.unwrap().unwrap();
-        assert_eq!((row.usage, row.version), (Some([7, 8, 9, 3, 4]), 1));
+        assert_eq!((row.usage, row.version), (Some([7, 8, 9, 3, 4, 5]), 1));
 
         beat.seq = 2;
         beat.sandboxes[0].cpu_usage_usec = 70;
         applied(apply(&store, &beat).await);
         let row = store.get_placement("a").await.unwrap().unwrap();
-        assert_eq!(row.usage, Some([7, 8, 9, 3, 4]));
+        assert_eq!(row.usage, Some([7, 8, 9, 3, 4, 5]));
 
         beat.seq = 3;
         beat.usage_before_ms = 1_500;
         applied(apply(&store, &beat).await);
         let row = store.get_placement("a").await.unwrap().unwrap();
-        assert_eq!((row.usage, row.version), (Some([70, 8, 9, 3, 4]), 1));
+        assert_eq!((row.usage, row.version), (Some([70, 8, 9, 3, 4, 5]), 1));
     }
 
     /// A read since a time returns only rows written since and ids deleted

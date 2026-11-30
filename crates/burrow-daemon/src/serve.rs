@@ -382,6 +382,37 @@ pub struct ServeArgs {
     /// The largest ingress burst a sandbox may have; 0 is no maximum.
     #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_INGRESS_MAX_BURST")]
     pub sandbox_ingress_max_burst: u64,
+    /// What each drive of a sandbox reads and writes per second when its
+    /// create names no disk rate: bytes, or a number with k, m or g for
+    /// thousands, millions or billions of bytes (`200m`). 0 is unlimited.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_DISK_RATE")]
+    pub sandbox_disk_rate: u64,
+    /// The disk burst that goes with that rate, in bytes; 0 is half a second
+    /// at the rate.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_DISK_BURST")]
+    pub sandbox_disk_burst: u64,
+    /// The highest disk rate a sandbox may have. A create or update asking for
+    /// more, or for no limit, is refused. 0 is no maximum.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_DISK_MAX_RATE")]
+    pub sandbox_disk_max_rate: u64,
+    /// The largest disk burst a sandbox may have, in bytes; 0 is no maximum.
+    #[arg(long, default_value = "0", value_parser = burrow_common::bandwidth::parse_bytes, env = "BURROWD_SANDBOX_DISK_MAX_BURST")]
+    pub sandbox_disk_max_burst: u64,
+    /// The requests per second each drive of a sandbox serves when its create
+    /// names no disk operation rate; 0 is unlimited.
+    #[arg(long, default_value_t = 0, env = "BURROWD_SANDBOX_DISK_IOPS")]
+    pub sandbox_disk_iops: u64,
+    /// The requests that go with that rate at once; 0 is half a second at
+    /// the rate.
+    #[arg(long, default_value_t = 0, env = "BURROWD_SANDBOX_DISK_IOPS_BURST")]
+    pub sandbox_disk_iops_burst: u64,
+    /// The highest disk operation rate a sandbox may have. A create or update
+    /// asking for more, or for no limit, is refused. 0 is no maximum.
+    #[arg(long, default_value_t = 0, env = "BURROWD_SANDBOX_DISK_MAX_IOPS")]
+    pub sandbox_disk_max_iops: u64,
+    /// The largest disk operation burst a sandbox may have; 0 is no maximum.
+    #[arg(long, default_value_t = 0, env = "BURROWD_SANDBOX_DISK_MAX_IOPS_BURST")]
+    pub sandbox_disk_max_iops_burst: u64,
     /// OTLP collector to export traces and sandbox metrics to, e.g.
     /// `http://collector:4317`. Unset leaves tracing local to this node's logs.
     #[arg(long, env = "OTEL_EXPORTER_OTLP_ENDPOINT")]
@@ -803,6 +834,31 @@ fn node_bandwidth(args: &ServeArgs) -> crate::bandwidth::NodeBandwidth {
             args.sandbox_ingress_burst,
             args.sandbox_ingress_max_rate,
             args.sandbox_ingress_max_burst,
+        ),
+    }
+}
+
+fn node_disk_io(args: &ServeArgs) -> crate::diskio::NodeDiskIo {
+    use burrow_common::diskio::{Limit, NodeLimit};
+    let node = |per_sec, burst, max_per_sec, max_burst| NodeLimit {
+        default: Limit { per_sec, burst },
+        max: Limit {
+            per_sec: max_per_sec,
+            burst: max_burst,
+        },
+    };
+    crate::diskio::NodeDiskIo {
+        bytes: node(
+            args.sandbox_disk_rate,
+            args.sandbox_disk_burst,
+            args.sandbox_disk_max_rate,
+            args.sandbox_disk_max_burst,
+        ),
+        ops: node(
+            args.sandbox_disk_iops,
+            args.sandbox_disk_iops_burst,
+            args.sandbox_disk_max_iops,
+            args.sandbox_disk_max_iops_burst,
         ),
     }
 }
@@ -2158,6 +2214,10 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     bandwidth
         .validate()
         .map_err(|reason| anyhow::anyhow!("--sandbox-egress-* or --sandbox-ingress-*: {reason}"))?;
+    let disk_io = node_disk_io(&args);
+    disk_io
+        .validate()
+        .map_err(|reason| anyhow::anyhow!("--sandbox-disk-*: {reason}"))?;
     let sandboxes = SandboxManager::new(
         NodeConfig {
             data_dir: args.data_dir.clone(),
@@ -2227,6 +2287,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             warm: warm_policy(&args),
             checkpoint_min_secs: args.checkpoint_min_secs,
             bandwidth,
+            disk_io,
         },
         Arc::clone(&proxy_policies),
         Arc::clone(&resolutions),

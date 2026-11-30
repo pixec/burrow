@@ -414,6 +414,7 @@ message Policy {
   // since a warm snapshot's kernel has already booted quiet.
   bool is_console_verbose = 9;
   BandwidthPolicy bandwidth = 10;
+  DiskIoPolicy disk_io = 11;
 }
 
 // How fast a sandbox's network interface passes traffic, each direction a
@@ -437,6 +438,28 @@ message BandwidthLimit {
   // least a fifth of a second at the rate, and never less than 65536. Unset
   // with a rate given is half a second at that rate.
   optional uint64 burst_bytes = 2;
+}
+
+// How fast each of a sandbox's drives serves reads and writes: its root disk
+// and every block volume it mounts takes its own pair of token buckets, one
+// on bytes and one on requests, reads and writes drawing on the same ones. A
+// create's unset fields take the node's defaults (`burrowd
+// --sandbox-disk-rate` and the like), and the record carries what was
+// resolved. A value above the node's maximum is refused.
+message DiskIoPolicy {
+  // Sustained bytes per second on each drive; 0 is unlimited.
+  optional uint64 bytes_per_sec = 1;
+  // Bytes a drive serves at once after a quiet spell, refilled at the rate;
+  // at least a fifth of a second at the rate, and never less than 1310720.
+  // Unset with a rate given is half a second at that rate.
+  optional uint64 burst_bytes = 2;
+  // Sustained requests per second on each drive, reads, writes and flushes
+  // alike; 0 is unlimited.
+  optional uint64 ops_per_sec = 3;
+  // Requests a drive serves at once after a quiet spell; at least a fifth of
+  // a second at the rate, and never less than 1. Unset with a rate given is
+  // half a second at that rate.
+  optional uint64 burst_ops = 4;
 }
 
 // A volume attached to one sandbox at one path.
@@ -548,6 +571,10 @@ message Sandbox {
   // them; under Cloud Hypervisor they stay 0.
   uint64 egress_throttled = 50;
   uint64 ingress_throttled = 51;
+  // Times the sandbox's disk limit held back its drives' requests,
+  // accumulated the same way. Firecracker counts them; under Cloud
+  // Hypervisor it stays 0.
+  uint64 disk_throttled = 52;
   // The VM is running but its guest agent has not answered yet, or never did.
   //
   // A warm create returns as soon as the VM is restored and the firewall is in

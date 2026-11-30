@@ -398,10 +398,10 @@ impl Vm {
         dispatch!(self, vm => vm.resize_vcpus(vcpus).await)
     }
 
-    /// How often the NIC's limiters have held traffic back since this VM
-    /// started; `None` for a backend that does not count it.
-    pub async fn net_throttled(&self) -> Option<Throttled> {
-        dispatch!(self, vm => vm.net_throttled().await)
+    /// How often the NIC's and the drives' limiters have held the guest back
+    /// since this VM started; `None` for a backend that does not count it.
+    pub async fn throttled(&self) -> Option<Throttled> {
+        dispatch!(self, vm => vm.throttled().await)
     }
 
     /// Gives the running guest's NIC new token buckets. Only where
@@ -411,6 +411,12 @@ impl Vm {
         bandwidth: &burrow_common::bandwidth::Bandwidth,
     ) -> Result<()> {
         dispatch!(self, vm => vm.set_bandwidth(bandwidth).await)
+    }
+
+    /// Gives every drive of the running guest new token buckets. Only where
+    /// [`Capabilities::is_live_disk_io_supported`].
+    pub async fn set_disk_io(&mut self, disk_io: &burrow_common::diskio::DiskIo) -> Result<()> {
+        dispatch!(self, vm => vm.set_disk_io(disk_io).await)
     }
 
     /// Moves the running VMM's CPU and IO limits.

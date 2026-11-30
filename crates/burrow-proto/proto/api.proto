@@ -52,6 +52,9 @@ service Burrow {
   // Change a sandbox's network bandwidth limits: live under Firecracker, and
   // when its VM next starts or resumes under Cloud Hypervisor.
   rpc UpdateBandwidth(UpdateBandwidthRequest) returns (UpdateBandwidthResponse);
+  // Change a sandbox's disk I/O limits: live under Firecracker, and when its
+  // VM next starts or resumes under Cloud Hypervisor.
+  rpc UpdateDiskIo(UpdateDiskIoRequest) returns (UpdateDiskIoResponse);
   // Create a sandbox from another's current state, on the source's node.
   rpc ForkSandbox(ForkSandboxRequest) returns (burrow.common.v1.Sandbox);
   // Move a sandbox to another node through the object store. A running one
@@ -986,6 +989,26 @@ message UpdateBandwidthRequest {
 // the new limits from now on, and its VM takes them when it next starts or
 // resumes. `reason` says so.
 message UpdateBandwidthResponse {
+  burrow.common.v1.Sandbox sandbox = 1;
+  ResourceChange change = 2;
+  string reason = 3;
+}
+
+// Changes a sandbox's disk I/O limits. An absent field is left as it is,
+// except that a rate given without a burst takes the default burst for that
+// rate. A value above the node's maximum is refused, and so is any limit on a
+// macOS sandbox, whose disks have no limiter.
+message UpdateDiskIoRequest {
+  string sandbox_id = 1;
+  burrow.common.v1.DiskIoPolicy disk_io = 2;
+}
+
+// `change` is LIVE for a running Firecracker sandbox, NEXT_BOOT for one that
+// is not running, and PENDING for a running Cloud Hypervisor sandbox, whose
+// VMM cannot change a limit while it runs: `sandbox.policy.disk_io` holds the
+// new limits from now on, and its VM takes them when it next starts or
+// resumes. `reason` says so.
+message UpdateDiskIoResponse {
   burrow.common.v1.Sandbox sandbox = 1;
   ResourceChange change = 2;
   string reason = 3;

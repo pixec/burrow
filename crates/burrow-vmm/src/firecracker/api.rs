@@ -79,6 +79,36 @@ impl FcApi {
             .map(|_| ())
     }
 
+    /// Replaces a running drive's rate limiter.
+    pub async fn update_drive_rate_limiter(
+        &self,
+        drive_id: &str,
+        rate_limiter: &DriveRateLimiter,
+    ) -> Result<()> {
+        self.http
+            .call(
+                Method::PATCH,
+                &format!("/drives/{drive_id}"),
+                Some(&serde_json::json!({
+                    "drive_id": drive_id,
+                    "rate_limiter": rate_limiter,
+                })),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// The drives the running VM has, those its snapshot brought and those
+    /// attached since alike.
+    pub async fn drive_ids(&self) -> Result<Vec<String>> {
+        let config: VmConfig = self.http.get_json("/vm/config").await?;
+        Ok(config
+            .drives
+            .into_iter()
+            .map(|drive| drive.drive_id)
+            .collect())
+    }
+
     pub async fn add_network_interface(&self, iface: &NetworkInterface) -> Result<()> {
         self.http
             .put(&format!("/network-interfaces/{}", iface.iface_id), iface)
