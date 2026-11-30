@@ -1,25 +1,41 @@
-//! `burrow-h264 [--library PATH]`: encodes a display's frames as H.264 for
-//! burrowd, over the socket on stdin. See the library for the protocol.
+//! `burrow-h264 [--library PATH] [--encoder auto|openh264|vaapi|nvenc]`:
+//! encodes a display's frames as H.264 for burrowd, over the socket on stdin.
+//! See the library for the protocol.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use burrow_h264::{Channel, Layout, Rect, Reply, Request};
-use encoder::{Encoder, Planes};
+use backend::{Backend, Planes};
+use burrow_h264::{Channel, Choice, Layout, Rect, Reply, Request};
 use openh264_sys2::DynamicAPI;
 
+mod backend;
 mod encoder;
+mod nvenc;
+mod nvenc_sys;
+mod va_sys;
+mod vaapi;
 
 fn main() -> ExitCode {
     let mut library = burrow_h264::LIBRARY.to_string();
+    let mut choice = Choice::Auto;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match (arg.as_str(), args.next()) {
             ("--library", Some(path)) => library = path,
+            ("--encoder", Some(name)) => match name.parse() {
+                Ok(named) => choice = named,
+                Err(err) => {
+                    eprintln!("burrow-h264: {err}");
+                    return ExitCode::from(2);
+                }
+            },
             _ => {
-                eprintln!("usage: burrow-h264 [--library PATH]");
+                eprintln!(
+                    "usage: burrow-h264 [--library PATH] [--encoder auto|openh264|vaapi|nvenc]"
+                );
                 return ExitCode::from(2);
             }
         }
@@ -28,19 +44,17 @@ fn main() -> ExitCode {
     // nothing else in this process reads.
     let stream = unsafe { UnixStream::from_raw_fd(0) };
     let mut channel = Channel::new(stream);
-    let api = match DynamicAPI::from_blob_path(&library) {
-        Ok(api) => api,
-        Err(err) => {
-            let _ = channel.send_reply(&Reply::Failed(format!(
-                "Cisco's OpenH264 binary did not load from {library}: {err}"
-            )));
+    let (encoder, described) = match open(choice, &library) {
+        Ok(opened) => opened,
+        Err(why) => {
+            let _ = channel.send_reply(&Reply::Failed(why));
             return ExitCode::FAILURE;
         }
     };
-    if channel.send_reply(&Reply::Ready).is_err() {
+    if channel.send_reply(&Reply::Ready(described)).is_err() {
         return ExitCode::FAILURE;
     }
-    match serve(&mut channel, api) {
+    match serve(&mut channel, encoder, &library) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => ExitCode::SUCCESS,
         Err(err) => {
@@ -50,8 +64,45 @@ fn main() -> ExitCode {
     }
 }
 
-fn serve(channel: &mut Channel, api: DynamicAPI) -> std::io::Result<()> {
-    let mut encoder = Encoder::new(api)?;
+/// The encoder `choice` names, falling back to OpenH264, and a description
+/// of it for burrowd's log.
+fn open(choice: Choice, library: &str) -> Result<(Box<dyn Backend>, String), String> {
+    let mut passed = Vec::new();
+    if matches!(choice, Choice::Auto | Choice::Nvenc) {
+        match nvenc::Nvenc::open() {
+            Ok(nvenc) => return Ok((Box::new(nvenc), "nvenc".into())),
+            Err(err) => passed.push(format!("nvenc: {err}")),
+        }
+    }
+    if matches!(choice, Choice::Auto | Choice::Vaapi) {
+        match vaapi::Vaapi::open(None) {
+            Ok(vaapi) => return Ok((Box::new(vaapi), "vaapi".into())),
+            Err(err) => passed.push(format!("vaapi: {err}")),
+        }
+    }
+    let openh264 = openh264(library).map_err(|err| {
+        passed.push(format!("openh264: {err}"));
+        format!("no encoder opened ({})", passed.join("; "))
+    })?;
+    let described = match passed.is_empty() {
+        true => "openh264".to_string(),
+        false => format!("openh264, since {}", passed.join("; ")),
+    };
+    Ok((openh264, described))
+}
+
+fn openh264(library: &str) -> Result<Box<dyn Backend>, String> {
+    let api = DynamicAPI::from_blob_path(library)
+        .map_err(|err| format!("Cisco's OpenH264 binary did not load from {library}: {err}"))?;
+    let encoder = encoder::Encoder::new(api).map_err(|err| err.to_string())?;
+    Ok(Box::new(encoder))
+}
+
+fn serve(
+    channel: &mut Channel,
+    mut encoder: Box<dyn Backend>,
+    library: &str,
+) -> std::io::Result<()> {
     let mut picture: Option<Picture> = None;
     let started = Instant::now();
     loop {
@@ -84,7 +135,21 @@ fn serve(channel: &mut Channel, api: DynamicAPI) -> std::io::Result<()> {
                     v: &picture.v,
                 };
                 let at = started.elapsed().as_millis() as i64;
-                let encoded = encoder.encode(&planes, at, is_key || picture.is_new, bitrate)?;
+                let is_key = is_key || picture.is_new;
+                let encoded = match encoder.encode(&planes, at, is_key, bitrate) {
+                    Ok(encoded) => encoded,
+                    // A GPU encoder that fails hands over to OpenH264, which
+                    // starts again with a keyframe.
+                    Err(err) if encoder.name() != "openh264" => {
+                        eprintln!(
+                            "burrow-h264: {} failed, using openh264: {err}",
+                            encoder.name()
+                        );
+                        encoder = openh264(library).map_err(std::io::Error::other)?;
+                        encoder.encode(&planes, at, true, bitrate)?
+                    }
+                    Err(err) => return Err(err),
+                };
                 if encoded.is_key {
                     picture.is_new = false;
                 }

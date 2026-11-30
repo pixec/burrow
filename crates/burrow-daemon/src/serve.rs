@@ -500,9 +500,14 @@ pub struct ServeArgs {
     #[arg(long)]
     pub h264_encoder: Option<PathBuf>,
     /// Cisco's prebuilt OpenH264 binary, which the encoder loads. Without
-    /// it a display is served as RFB only.
+    /// it, or a GPU encoder, a display is served as RFB only.
     #[arg(long, default_value = burrow_h264::LIBRARY)]
     pub openh264: PathBuf,
+    /// The H.264 encoder: `auto` takes NVENC, else VA-API, on a GPU the
+    /// node can use, and OpenH264 otherwise; `openh264`, `vaapi` or `nvenc`
+    /// names one. OpenH264 takes over from a GPU encoder that fails.
+    #[arg(long, default_value = "auto", env = "BURROWD_H264_BACKEND")]
+    pub h264_backend: burrow_h264::Choice,
     /// URL clients reach --access-listen at, scheme included, e.g.
     /// `https://node-a.example.com:7073`. Handed out with every token for
     /// this node. Defaults to --advertise's host on --access-listen's port,
@@ -2489,6 +2494,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
                     .with_file_name("burrow-h264")
             }),
             args.openh264.clone(),
+            args.h264_backend,
         )),
         recordings: Arc::default(),
     };

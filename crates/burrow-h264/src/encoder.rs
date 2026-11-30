@@ -14,6 +14,8 @@ use openh264_sys2::{
     TRC_IEC61966_2_1, videoFormatI420, videoFrameTypeIDR, videoFrameTypeSkip,
 };
 
+use crate::backend::{Backend, Encoded, Planes};
+
 pub struct Encoder {
     api: DynamicAPI,
     raw: *mut ISVCEncoder,
@@ -21,20 +23,6 @@ pub struct Encoder {
     bitrate: u32,
     timestamp: i64,
     info: Box<SFrameBSInfo>,
-}
-
-pub struct Planes<'a> {
-    pub width: usize,
-    pub height: usize,
-    pub y: &'a [u8],
-    pub u: &'a [u8],
-    pub v: &'a [u8],
-}
-
-pub struct Encoded {
-    pub is_key: bool,
-    /// Annex B; empty when rate control skipped the frame.
-    pub data: Vec<u8>,
 }
 
 fn check(what: &str, code: i32) -> std::io::Result<()> {
@@ -175,10 +163,14 @@ impl Encoder {
         self.bitrate = bitrate;
         Ok(())
     }
+}
 
-    /// Encodes one picture at `at_ms`, an IDR when `is_key` or the size
-    /// changed.
-    pub fn encode(
+impl Backend for Encoder {
+    fn name(&self) -> &'static str {
+        "openh264"
+    }
+
+    fn encode(
         &mut self,
         planes: &Planes,
         at_ms: i64,

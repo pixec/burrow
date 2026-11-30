@@ -1,6 +1,6 @@
 [package]
 name = "burrow-h264"
-description = "Burrow's H.264 encoder helper, which runs Cisco's OpenH264 binary for burrowd, and the protocol between them"
+description = "Burrow's H.264 encoder helper, which encodes for burrowd with NVENC, VA-API or Cisco's OpenH264 binary, and the protocol between them"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,3 +15,5 @@ path = "src/main.rs"
 burrow-display = { workspace = true }
 libc = { workspace = true }
 openh264-sys2 = { version = "0.9.10", default-features = false, features = ["libloading"] }
+# VA-API and NVENC are loaded at run time from the system's own libraries.
+libloading = "0.8"

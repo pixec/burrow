@@ -1,7 +1,8 @@
 //! The protocol between burrowd and `burrow-h264`, its H.264 encoder helper.
 //!
 //! burrowd is a static binary and cannot load a shared library, so encoding
-//! runs in this helper, which loads Cisco's prebuilt OpenH264 at start. The
+//! runs in this helper, which loads an encoder at start: NVENC or VA-API on a
+//! GPU when one is usable, and Cisco's prebuilt OpenH264 otherwise. The
 //! two talk over a Unix stream socket on the helper's stdin. burrowd passes
 //! the display's frame memfd once per mode, and asks for one encode at a
 //! time with the parts of the frame that changed; the helper reads the
@@ -19,6 +20,40 @@ pub use burrow_display::Rect;
 
 /// Where the node image installs Cisco's OpenH264 binary.
 pub const LIBRARY: &str = "/usr/local/lib/burrow/libopenh264.so";
+
+/// Which encoder the helper uses. Whatever is chosen, OpenH264 takes over
+/// when it fails to open or to encode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Choice {
+    /// NVENC, else VA-API, else OpenH264.
+    #[default]
+    Auto,
+    OpenH264,
+    Vaapi,
+    Nvenc,
+}
+
+impl Choice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Choice::Auto => "auto",
+            Choice::OpenH264 => "openh264",
+            Choice::Vaapi => "vaapi",
+            Choice::Nvenc => "nvenc",
+        }
+    }
+}
+
+impl std::str::FromStr for Choice {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        [Choice::Auto, Choice::OpenH264, Choice::Vaapi, Choice::Nvenc]
+            .into_iter()
+            .find(|choice| choice.as_str() == s)
+            .ok_or_else(|| format!("{s:?} is not auto, openh264, vaapi or nvenc"))
+    }
+}
 
 /// The largest message either side accepts.
 const MAX_MESSAGE: usize = 64 << 20;
@@ -50,8 +85,9 @@ pub enum Request {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
-    /// The library loaded and the helper is ready for frames.
-    Ready,
+    /// An encoder opened and the helper is ready for frames. Says which,
+    /// and why any preferred to it did not open.
+    Ready(String),
     /// The helper cannot encode, and why.
     Failed(String),
     Encoded {
@@ -133,7 +169,10 @@ impl Reply {
     fn encode(&self) -> Vec<u8> {
         let mut out = vec![0; 4];
         match self {
-            Reply::Ready => out.push(REP_READY),
+            Reply::Ready(encoder) => {
+                out.push(REP_READY);
+                out.extend_from_slice(encoder.as_bytes());
+            }
             Reply::Failed(why) => {
                 out.push(REP_FAILED);
                 out.extend_from_slice(why.as_bytes());
@@ -150,7 +189,7 @@ impl Reply {
     fn decode(body: &[u8]) -> io::Result<Self> {
         let mut r = Reader(body);
         Ok(match r.u8()? {
-            REP_READY => Reply::Ready,
+            REP_READY => Reply::Ready(String::from_utf8_lossy(r.0).into_owned()),
             REP_FAILED => Reply::Failed(String::from_utf8_lossy(r.0).into_owned()),
             REP_ENCODED => Reply::Encoded {
                 is_key: r.u8()? != 0,
@@ -300,11 +339,21 @@ mod tests {
             is_key: false,
             data: vec![0, 0, 0, 1, 0x65],
         };
+        b.send_reply(&Reply::Ready("vaapi".into())).unwrap();
         b.send_reply(&encoded).unwrap();
         b.send_reply(&Reply::Failed("no library".into())).unwrap();
         let mut a = a;
+        assert_eq!(a.recv_reply().unwrap(), Reply::Ready("vaapi".into()));
         assert_eq!(a.recv_reply().unwrap(), encoded);
         assert_eq!(a.recv_reply().unwrap(), Reply::Failed("no library".into()));
+    }
+
+    #[test]
+    fn encoder_choices_read_back() {
+        for choice in [Choice::Auto, Choice::OpenH264, Choice::Vaapi, Choice::Nvenc] {
+            assert_eq!(choice.as_str().parse(), Ok(choice));
+        }
+        assert!("x264".parse::<Choice>().is_err());
     }
 
     #[test]

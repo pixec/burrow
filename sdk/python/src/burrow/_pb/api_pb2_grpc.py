@@ -3337,7 +3337,8 @@ class AccessServicer:
 
         H264 is a browser stream: each message is one message of the display
         stream protocol, which maps one to one onto WebSocket binary messages. A
-        node without Cisco's OpenH264 binary refuses it with FAILED_PRECONDITION.
+        node with neither a GPU encoder nor Cisco's OpenH264 binary refuses it
+        with FAILED_PRECONDITION.
 
         A "display:view" token is sent frames and has its keyboard, pointer and
         resize requests dropped; "display:control" adds them.

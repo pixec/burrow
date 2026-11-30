@@ -82,15 +82,17 @@ const MAX_DIRTY: usize = burrow_h264::MAX_DAMAGE;
 pub struct Encoders {
     program: PathBuf,
     library: PathBuf,
+    choice: burrow_h264::Choice,
     permits: Arc<Semaphore>,
 }
 
 impl Encoders {
-    pub fn new(program: PathBuf, library: PathBuf) -> Self {
+    pub fn new(program: PathBuf, library: PathBuf, choice: burrow_h264::Choice) -> Self {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         Self {
             program,
             library,
+            choice,
             permits: Arc::new(Semaphore::new((cores / 2).max(1))),
         }
     }
@@ -107,6 +109,8 @@ impl Encoders {
         let child = tokio::process::Command::new(&self.program)
             .arg("--library")
             .arg(&self.library)
+            .arg("--encoder")
+            .arg(self.choice.as_str())
             .stdin(Stdio::from(OwnedFd::from(theirs)))
             .stdout(Stdio::null())
             .env_clear()
@@ -128,7 +132,7 @@ impl Encoders {
         .await
         .map_err(|err| Status::internal(err.to_string()))?;
         match first {
-            Ok(Reply::Ready) => {}
+            Ok(Reply::Ready(encoder)) => tracing::info!(encoder, "H.264 encoder ready"),
             Ok(Reply::Failed(why)) => return Err(unavailable(why)),
             Ok(other) => return Err(unavailable(format!("the encoder opened with {other:?}"))),
             Err(err) => return Err(unavailable(format!("the encoder did not answer: {err}"))),

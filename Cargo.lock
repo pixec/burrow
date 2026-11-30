@@ -823,6 +823,7 @@ version = "0.1.0"
 dependencies = [
  "burrow-display",
  "libc",
+ "libloading",
  "openh264-sys2",
 ]
 

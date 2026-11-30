@@ -161,6 +161,26 @@ RUN set -eu; \
         | bunzip2 > /usr/local/lib/burrow/libopenh264.so; \
     echo "${want}  /usr/local/lib/burrow/libopenh264.so" | sha256sum -c -
 
+# VA-API, which burrow-h264 loads to encode on an Intel or AMD GPU when the
+# node is given one (/dev/dri). libva is MIT, and Intel's media driver and
+# its gmmlib are MIT and BSD; Intel's driver exists for x86_64 only. AMD
+# needs Mesa's VA-API driver as well, which the image leaves out because it
+# brings LLVM and an X11 stack; add mesa-va-drivers in an image built on this
+# one to encode on AMD. NVENC comes from the host's NVIDIA driver, which the
+# NVIDIA container toolkit mounts in.
+RUN set -eu; \
+    arch="$FC_ARCH"; \
+    if [ -z "$arch" ]; then \
+        case "$TARGETARCH" in \
+            amd64) arch=x86_64 ;; \
+            arm64) arch=aarch64 ;; \
+        esac; \
+    fi; \
+    packages="libva2 libva-drm2"; \
+    if [ "$arch" = x86_64 ]; then packages="$packages intel-media-va-driver"; fi; \
+    apt-get update && apt-get install -y --no-install-recommends $packages && \
+    rm -rf /var/lib/apt/lists/*
+
 COPY --from=firecracker /build/firecracker-bin/firecracker /build/firecracker-bin/jailer /usr/local/bin/
 RUN firecracker --version
 
