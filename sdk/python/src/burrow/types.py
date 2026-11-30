@@ -519,6 +519,34 @@ class DisplayAccess:
 
 
 @dataclass
+class Screenshot:
+    """A sandbox's display, or a region of it, as a PNG."""
+
+    png: bytes
+    width: int
+    height: int
+
+
+@dataclass
+class Recording:
+    """A display recording in progress, writing an MP4 file in the sandbox."""
+
+    id: str
+    # Where the file is in the sandbox.
+    path: str
+
+
+@dataclass
+class RecordingSummary:
+    """A finished recording: its file in the sandbox and what it holds."""
+
+    path: str
+    bytes: int
+    duration_ms: int
+    frames: int
+
+
+@dataclass
 class GuestUser:
     username: str
     uid: int

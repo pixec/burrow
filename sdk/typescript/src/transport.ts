@@ -202,12 +202,16 @@ export class Transport {
     return this.isRelayed ? this : this.direct(sandboxId);
   }
 
-  /** The way to a sandbox's exec, attach and file calls: its node. */
-  direct(sandboxId: string): Direct {
-    let direct = this.directs.get(sandboxId);
+  /**
+   * The way to a sandbox's calls on its node, on tokens for `ops`: exec,
+   * attach and file calls when empty.
+   */
+  direct(sandboxId: string, ops: string[] = []): Direct {
+    const key = `${sandboxId} ${ops.join(",")}`;
+    let direct = this.directs.get(key);
     if (!direct) {
-      direct = new Direct(this, sandboxId);
-      this.directs.set(sandboxId, direct);
+      direct = new Direct(this, sandboxId, ops);
+      this.directs.set(key, direct);
     }
     return direct;
   }
@@ -411,6 +415,7 @@ export class Direct {
   constructor(
     private readonly transport: Transport,
     readonly sandboxId: string,
+    readonly ops: string[] = [],
   ) {}
 
   private current(renew = false): Promise<Grant> {
@@ -421,7 +426,7 @@ export class Direct {
       );
     }
     const issued = this.transport
-      .unary<any, Grant>("IssueAccess", { sandboxId: this.sandboxId })
+      .unary<any, Grant>("IssueAccess", { sandboxId: this.sandboxId, ops: this.ops })
       .catch((err) => {
         // A failed issue is not kept, so the next call asks again.
         if (this.grant === issued) this.grant = undefined;

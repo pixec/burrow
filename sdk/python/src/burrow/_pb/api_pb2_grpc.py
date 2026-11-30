@@ -3270,6 +3270,26 @@ class AccessStub:
                 request_serializer=api__pb2.DisplayInput.SerializeToString,
                 response_deserializer=api__pb2.DisplayOutput.FromString,
                 _registered_method=True)
+        self.Screenshot = channel.unary_unary(
+                '/burrow.api.v1.Access/Screenshot',
+                request_serializer=api__pb2.ScreenshotRequest.SerializeToString,
+                response_deserializer=api__pb2.ScreenshotResponse.FromString,
+                _registered_method=True)
+        self.WaitForSettle = channel.unary_unary(
+                '/burrow.api.v1.Access/WaitForSettle',
+                request_serializer=api__pb2.WaitForSettleRequest.SerializeToString,
+                response_deserializer=api__pb2.WaitForSettleResponse.FromString,
+                _registered_method=True)
+        self.StartRecording = channel.unary_unary(
+                '/burrow.api.v1.Access/StartRecording',
+                request_serializer=api__pb2.StartRecordingRequest.SerializeToString,
+                response_deserializer=api__pb2.StartRecordingResponse.FromString,
+                _registered_method=True)
+        self.StopRecording = channel.unary_unary(
+                '/burrow.api.v1.Access/StopRecording',
+                request_serializer=api__pb2.StopRecordingRequest.SerializeToString,
+                response_deserializer=api__pb2.StopRecordingResponse.FromString,
+                _registered_method=True)
 
 
 class AccessServicer:
@@ -3326,6 +3346,42 @@ class AccessServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Screenshot(self, request, context):
+        """The display as a PNG, whole or one region of it. Needs "display:view" or
+        "display:control".
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def WaitForSettle(self, request, context):
+        """Waits until the guest has drawn nothing for `quiet_ms`, and answers then,
+        with a screenshot if asked; DEADLINE_EXCEEDED once `timeout_ms` passes
+        first. Needs "display:view" or "display:control".
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def StartRecording(self, request, context):
+        """Records the display as H.264 into an MP4 file in the sandbox, until
+        StopRecording, the sandbox stopping, or the token's revocation. The file
+        is fragmented MP4, so it plays up to its last fragment even when the
+        recording ends without StopRecording. It is written as the token's
+        user, so the token needs "files:write" as well as "display:view" or
+        "display:control". FAILED_PRECONDITION on a node that cannot encode
+        H.264.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def StopRecording(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_AccessServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -3353,6 +3409,26 @@ def add_AccessServicer_to_server(servicer, server):
                     servicer.Display,
                     request_deserializer=api__pb2.DisplayInput.FromString,
                     response_serializer=api__pb2.DisplayOutput.SerializeToString,
+            ),
+            'Screenshot': grpc.unary_unary_rpc_method_handler(
+                    servicer.Screenshot,
+                    request_deserializer=api__pb2.ScreenshotRequest.FromString,
+                    response_serializer=api__pb2.ScreenshotResponse.SerializeToString,
+            ),
+            'WaitForSettle': grpc.unary_unary_rpc_method_handler(
+                    servicer.WaitForSettle,
+                    request_deserializer=api__pb2.WaitForSettleRequest.FromString,
+                    response_serializer=api__pb2.WaitForSettleResponse.SerializeToString,
+            ),
+            'StartRecording': grpc.unary_unary_rpc_method_handler(
+                    servicer.StartRecording,
+                    request_deserializer=api__pb2.StartRecordingRequest.FromString,
+                    response_serializer=api__pb2.StartRecordingResponse.SerializeToString,
+            ),
+            'StopRecording': grpc.unary_unary_rpc_method_handler(
+                    servicer.StopRecording,
+                    request_deserializer=api__pb2.StopRecordingRequest.FromString,
+                    response_serializer=api__pb2.StopRecordingResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -3494,6 +3570,114 @@ class Access:
             '/burrow.api.v1.Access/Display',
             api__pb2.DisplayInput.SerializeToString,
             api__pb2.DisplayOutput.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Screenshot(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Access/Screenshot',
+            api__pb2.ScreenshotRequest.SerializeToString,
+            api__pb2.ScreenshotResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def WaitForSettle(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Access/WaitForSettle',
+            api__pb2.WaitForSettleRequest.SerializeToString,
+            api__pb2.WaitForSettleResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def StartRecording(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Access/StartRecording',
+            api__pb2.StartRecordingRequest.SerializeToString,
+            api__pb2.StartRecordingResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def StopRecording(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Access/StopRecording',
+            api__pb2.StopRecordingRequest.SerializeToString,
+            api__pb2.StopRecordingResponse.FromString,
             options,
             channel_credentials,
             insecure,

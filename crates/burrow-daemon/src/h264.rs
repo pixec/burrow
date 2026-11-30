@@ -164,9 +164,47 @@ enum Job {
     Encode(Request, OwnedSemaphorePermit),
 }
 
-struct Encoded {
-    is_key: bool,
-    data: Vec<u8>,
+pub struct Encoded {
+    pub is_key: bool,
+    /// Annex B; empty when rate control skipped the frame.
+    pub data: Vec<u8>,
+}
+
+impl Helper {
+    /// Hands the helper a new frame, which its next encode reads.
+    pub async fn frame(&self, frame: Arc<Frame>) -> io::Result<()> {
+        self.jobs
+            .send(Job::Frame(frame))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+
+    /// Encodes the frame with `damage` changed since the last encode, once
+    /// the node has an encode to spare.
+    pub async fn encode(
+        &mut self,
+        is_key: bool,
+        bitrate: u32,
+        damage: Vec<Rect>,
+    ) -> io::Result<Encoded> {
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(io::Error::other)?;
+        let request = Request::Encode {
+            is_key,
+            bitrate,
+            damage,
+        };
+        self.jobs
+            .send(Job::Encode(request, permit))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        self.done
+            .recv()
+            .await
+            .unwrap_or_else(|| Err(io::ErrorKind::BrokenPipe.into()))
+    }
 }
 
 fn work(
@@ -370,11 +408,7 @@ impl Session {
             .as_ref()
             .map_or((0, 0), |f| (f.mode().width, f.mode().height));
         if let Some(frame) = &frame {
-            self.helper
-                .jobs
-                .send(Job::Frame(Arc::clone(frame)))
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+            self.helper.frame(Arc::clone(frame)).await?;
         }
         self.frame = frame;
         if size != self.size {

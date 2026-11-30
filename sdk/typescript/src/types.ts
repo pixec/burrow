@@ -1114,6 +1114,60 @@ export interface DisplayAccessOptions extends CallOptions {
   ttlSecs?: number;
 }
 
+export interface DisplayRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** A sandbox's display, or a region of it, as a PNG. */
+export interface Screenshot {
+  png: Buffer;
+  width: number;
+  height: number;
+}
+
+export interface ScreenshotOptions extends CallOptions {
+  /** Only this part of the display. Omitted, the whole display. */
+  region?: DisplayRegion;
+}
+
+export interface WaitForSettleOptions extends CallOptions {
+  /** How long the display has to go without a change. Omitted is 500. */
+  quietMs?: number;
+  /** How long to wait in all, at most 600000. Omitted is 30000. */
+  settleTimeoutMs?: number;
+  /** Resolve with the settled display as a PNG. */
+  screenshot?: boolean;
+  /** With `screenshot`, only this part of the display. */
+  region?: DisplayRegion;
+}
+
+export interface RecordingOptions extends CallOptions {
+  /** Where the MP4 goes in the sandbox. Omitted is /tmp/burrow-recording-<id>.mp4. */
+  path?: string;
+  /** Frames a second at most, up to 60. Omitted is 30. */
+  maxFps?: number;
+  /** Target bitrate. Omitted is one by the display's size. */
+  bitrateKbps?: number;
+}
+
+/** A display recording in progress, writing an MP4 file in the sandbox. */
+export interface Recording {
+  id: string;
+  /** Where the file is in the sandbox. */
+  path: string;
+}
+
+/** A finished recording: its file in the sandbox and what it holds. */
+export interface RecordingSummary {
+  path: string;
+  bytes: number;
+  durationMs: number;
+  frames: number;
+}
+
 export interface ShareOptions extends CallOptions {
   /** Guest TCP ports reachable through the share. Omitted shares every port. */
   ports?: number[];

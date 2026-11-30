@@ -2490,6 +2490,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             }),
             args.openh264.clone(),
         )),
+        recordings: Arc::default(),
     };
     let access_server = serve_access(&args, args.access_listen, access)?;
     node_info.access_endpoint = args.access_advertisement();

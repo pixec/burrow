@@ -7,7 +7,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 import grpc
 
@@ -111,7 +111,7 @@ class Transport:
         self._stub = api_pb2_grpc.BurrowStub(self._channel)
         self._options = options
         self._lock = threading.Lock()
-        self._directs: Dict[str, "Direct"] = {}
+        self._directs: Dict[Tuple[str, Tuple[str, ...]], "Direct"] = {}
         self._node_channels: Dict[str, grpc.Channel] = {}
 
     def _metadata(self):
@@ -173,13 +173,14 @@ class Transport:
             return self
         return self.direct(sandbox_id)
 
-    def direct(self, sandbox_id: str) -> "Direct":
-        """The way to a sandbox's exec, attach and file calls: its node."""
+    def direct(self, sandbox_id: str, ops: Tuple[str, ...] = ()) -> "Direct":
+        """The way to a sandbox's calls on its node, on tokens for `ops`: exec,
+        attach and file calls when empty."""
         with self._lock:
-            direct = self._directs.get(sandbox_id)
+            direct = self._directs.get((sandbox_id, ops))
             if direct is None:
-                direct = Direct(self, sandbox_id)
-                self._directs[sandbox_id] = direct
+                direct = Direct(self, sandbox_id, ops)
+                self._directs[(sandbox_id, ops)] = direct
             return direct
 
     def _node_channel(self, endpoint: str) -> grpc.Channel:
@@ -228,9 +229,10 @@ class Direct:
     it already sent cannot be taken back, and the next one gets a fresh token.
     """
 
-    def __init__(self, transport: Transport, sandbox_id: str):
+    def __init__(self, transport: Transport, sandbox_id: str, ops: Tuple[str, ...] = ()):
         self._transport = transport
         self.sandbox_id = sandbox_id
+        self._ops = ops
         self._lock = threading.Lock()
         self._grant: Optional[api_pb2.AccessGrant] = None
 
@@ -244,7 +246,7 @@ class Direct:
             ):
                 grant = self._transport.unary(
                     "IssueAccess",
-                    api_pb2.IssueAccessRequest(sandbox_id=self.sandbox_id),
+                    api_pb2.IssueAccessRequest(sandbox_id=self.sandbox_id, ops=list(self._ops)),
                 )
                 self._grant = grant
             return grant

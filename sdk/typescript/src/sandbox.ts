@@ -76,6 +76,12 @@ import type {
   CreateOptions,
   DisplayAccess,
   DisplayAccessOptions,
+  Recording,
+  RecordingOptions,
+  RecordingSummary,
+  Screenshot,
+  ScreenshotOptions,
+  WaitForSettleOptions,
   ExposePortOptions,
   ForkOptions,
   GetCommandOptions,
@@ -1522,6 +1528,109 @@ export class Sandbox {
   }
 
   /**
+   * The sandbox's display as a PNG, or a region of it. Uses a `display:view`
+   * token.
+   *
+   * ```ts
+   * await writeFile("screen.png", (await sandbox.screenshot()).png);
+   * ```
+   */
+  async screenshot(options: ScreenshotOptions = {}): Promise<Screenshot> {
+    this.assertLive();
+    const shot = await this.display().unary<any, any>(
+      "Screenshot",
+      { sandboxId: this.id, region: options.region },
+      options.timeoutMs,
+      options.signal,
+    );
+    return toScreenshot(shot);
+  }
+
+  /**
+   * Waits until the display has drawn nothing for `quietMs`, and resolves
+   * with its screenshot then when `screenshot` is set, or with null. Rejects
+   * with `deadline_exceeded` if it is still changing after `settleTimeoutMs`.
+   * Uses a `display:view` token.
+   *
+   * ```ts
+   * const shot = await sandbox.waitForSettle({ quietMs: 1000, screenshot: true });
+   * ```
+   */
+  async waitForSettle(options: WaitForSettleOptions = {}): Promise<Screenshot | null> {
+    this.assertLive();
+    const settleTimeoutMs = options.settleTimeoutMs ?? 30_000;
+    const settled = await this.display().unary<any, any>(
+      "WaitForSettle",
+      {
+        sandboxId: this.id,
+        quietMs: options.quietMs ?? 500,
+        timeoutMs: settleTimeoutMs,
+        screenshot: options.screenshot ?? false,
+        region: options.region,
+      },
+      options.timeoutMs ?? settleTimeoutMs + 30_000,
+      options.signal,
+    );
+    return settled.screenshot ? toScreenshot(settled.screenshot) : null;
+  }
+
+  /**
+   * Starts recording the display as H.264 into an MP4 file in the sandbox.
+   * It runs until {@link stopRecording}, and the file is written as the
+   * token's user, so the token carries `display:view` and `files:write`.
+   *
+   * ```ts
+   * const recording = await sandbox.startRecording({ path: "/tmp/session.mp4" });
+   * // ...
+   * await sandbox.stopRecording(recording);
+   * const video = await sandbox.readFile("/tmp/session.mp4");
+   * ```
+   */
+  async startRecording(options: RecordingOptions = {}): Promise<Recording> {
+    this.assertLive();
+    const started = await this.display(["display:view", "files:write"]).unary<any, any>(
+      "StartRecording",
+      {
+        sandboxId: this.id,
+        path: options.path ?? "",
+        maxFps: options.maxFps ?? 0,
+        bitrateKbps: options.bitrateKbps ?? 0,
+      },
+      options.timeoutMs,
+      options.signal,
+    );
+    return { id: started.recordingId ?? "", path: started.path ?? "" };
+  }
+
+  /** Stops a recording and resolves once its file is complete. */
+  async stopRecording(
+    recording: Recording | string,
+    options: CallOptions = {},
+  ): Promise<RecordingSummary> {
+    this.assertLive();
+    const stopped = await this.display().unary<any, any>(
+      "StopRecording",
+      {
+        sandboxId: this.id,
+        recordingId: typeof recording === "string" ? recording : recording.id,
+      },
+      options.timeoutMs,
+      options.signal,
+    );
+    return {
+      path: stopped.path ?? "",
+      bytes: Number(stopped.bytes ?? 0),
+      durationMs: Number(stopped.durationMs ?? 0),
+      frames: stopped.frames ?? 0,
+    };
+  }
+
+  /** This sandbox's node, on tokens for `ops`. */
+  private display(ops: string[] = ["display:view"]) {
+    return this.transport.direct(this.id, ops);
+  }
+
+  /**
    * Moves the clocks the sandbox is measured against, and how long its
    * snapshots are kept.
    *
@@ -1940,4 +2049,8 @@ export class Sandbox {
   async [Symbol.asyncDispose](): Promise<void> {
     await this.delete();
   }
+}
+
+function toScreenshot(raw: any): Screenshot {
+  return { png: Buffer.from(raw.png ?? []), width: raw.width ?? 0, height: raw.height ?? 0 };
 }

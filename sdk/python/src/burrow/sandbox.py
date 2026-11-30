@@ -35,6 +35,9 @@ from .types import (
     DeletedGroup,
     DeletedUser,
     DisplayAccess,
+    Recording,
+    RecordingSummary,
+    Screenshot,
     GuestGroup,
     GuestUser,
     LimitsOutcome,
@@ -997,6 +1000,93 @@ class Sandbox(ShutilMixin, SubprocessMixin):
             view_only=view_only,
         )
 
+    def screenshot(self, *, region: Optional[Tuple[int, int, int, int]] = None) -> Screenshot:
+        """The sandbox's display as a PNG, or the `region` of it given as
+        (x, y, width, height). Uses a "display:view" token.
+
+        ```python
+        open("screen.png", "wb").write(sandbox.screenshot().png)
+        ```
+        """
+        self._assert_live()
+        request = api_pb2.ScreenshotRequest(sandbox_id=self.id, region=_region(region))
+        return _to_screenshot(self._display().unary("Screenshot", request))
+
+    def wait_for_settle(
+        self,
+        *,
+        quiet_ms: int = 500,
+        timeout_ms: int = 30_000,
+        screenshot: bool = False,
+        region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[Screenshot]:
+        """Waits until the display has drawn nothing for `quiet_ms`, and
+        returns its screenshot then when `screenshot` is set. Raises
+        `deadline_exceeded` if it is still changing after `timeout_ms`, at most
+        600000. Uses a "display:view" token.
+
+        ```python
+        sandbox.exec("xdg-open https://example.com")
+        shot = sandbox.wait_for_settle(quiet_ms=1000, screenshot=True)
+        ```
+        """
+        self._assert_live()
+        request = api_pb2.WaitForSettleRequest(
+            sandbox_id=self.id,
+            quiet_ms=quiet_ms,
+            timeout_ms=timeout_ms,
+            screenshot=screenshot,
+            region=_region(region),
+        )
+        settled = self._display().unary(
+            "WaitForSettle", request, timeout=timeout_ms / 1000 + 30
+        )
+        return _to_screenshot(settled.screenshot) if settled.HasField("screenshot") else None
+
+    def start_recording(
+        self, *, path: str = "", max_fps: int = 0, bitrate_kbps: int = 0
+    ) -> Recording:
+        """Starts recording the display as H.264 into an MP4 file at `path` in
+        the sandbox, /tmp/burrow-recording-<id>.mp4 when empty. It runs until
+        `stop_recording`, and the file is written as the token's user, so the
+        token carries "display:view" and "files:write".
+
+        ```python
+        recording = sandbox.start_recording(path="/tmp/session.mp4")
+        ...
+        sandbox.stop_recording(recording)
+        with sandbox.open("/tmp/session.mp4", "rb") as src, open("session.mp4", "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        ```
+        """
+        self._assert_live()
+        started = self._display(("display:view", "files:write")).unary(
+            "StartRecording",
+            api_pb2.StartRecordingRequest(
+                sandbox_id=self.id, path=path, max_fps=max_fps, bitrate_kbps=bitrate_kbps
+            ),
+        )
+        return Recording(id=started.recording_id, path=started.path)
+
+    def stop_recording(self, recording: Union[Recording, str]) -> RecordingSummary:
+        """Stops a recording and returns once its file is complete."""
+        self._assert_live()
+        recording_id = recording.id if isinstance(recording, Recording) else recording
+        stopped = self._display().unary(
+            "StopRecording",
+            api_pb2.StopRecordingRequest(sandbox_id=self.id, recording_id=recording_id),
+        )
+        return RecordingSummary(
+            path=stopped.path,
+            bytes=stopped.bytes,
+            duration_ms=stopped.duration_ms,
+            frames=stopped.frames,
+        )
+
+    def _display(self, ops: Tuple[str, ...] = ("display:view",)) -> Any:
+        """The sandbox's node, on tokens for `ops`."""
+        return self._transport.direct(self.id, ops)
+
     def update_lifetime(
         self,
         *,
@@ -1458,3 +1548,14 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         """Releases the connection when the `with` block ends; the sandbox
         goes on. `deleting()` is the block that destroys it."""
         self.close()
+
+
+def _region(region: Optional[Tuple[int, int, int, int]]) -> Optional[api_pb2.DisplayRegion]:
+    if region is None:
+        return None
+    x, y, width, height = region
+    return api_pb2.DisplayRegion(x=x, y=y, width=width, height=height)
+
+
+def _to_screenshot(raw: api_pb2.ScreenshotResponse) -> Screenshot:
+    return Screenshot(png=raw.png, width=raw.width, height=raw.height)

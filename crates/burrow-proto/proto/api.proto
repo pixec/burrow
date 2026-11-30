@@ -197,6 +197,91 @@ service Access {
   // A "display:view" token is sent frames and has its keyboard, pointer and
   // resize requests dropped; "display:control" adds them.
   rpc Display(stream DisplayInput) returns (stream DisplayOutput);
+  // The display as a PNG, whole or one region of it. Needs "display:view" or
+  // "display:control".
+  rpc Screenshot(ScreenshotRequest) returns (ScreenshotResponse);
+  // Waits until the guest has drawn nothing for `quiet_ms`, and answers then,
+  // with a screenshot if asked; DEADLINE_EXCEEDED once `timeout_ms` passes
+  // first. Needs "display:view" or "display:control".
+  rpc WaitForSettle(WaitForSettleRequest) returns (WaitForSettleResponse);
+  // Records the display as H.264 into an MP4 file in the sandbox, until
+  // StopRecording, the sandbox stopping, or the token's revocation. The file
+  // is fragmented MP4, so it plays up to its last fragment even when the
+  // recording ends without StopRecording. It is written as the token's
+  // user, so the token needs "files:write" as well as "display:view" or
+  // "display:control". FAILED_PRECONDITION on a node that cannot encode
+  // H.264.
+  rpc StartRecording(StartRecordingRequest) returns (StartRecordingResponse);
+  rpc StopRecording(StopRecordingRequest) returns (StopRecordingResponse);
+}
+
+// A rectangle of the display, in pixels.
+message DisplayRegion {
+  uint32 x = 1;
+  uint32 y = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+message ScreenshotRequest {
+  string sandbox_id = 1;
+  // Unset for the whole display. INVALID_ARGUMENT unless it lies inside it.
+  DisplayRegion region = 2;
+}
+
+message ScreenshotResponse {
+  bytes png = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+}
+
+message WaitForSettleRequest {
+  string sandbox_id = 1;
+  // How long the display has to go without a change. 0 selects 500.
+  uint32 quiet_ms = 2;
+  // How long to wait in all. 0 selects 30000; at most 600000.
+  uint32 timeout_ms = 3;
+  // Whether to answer with the settled display as a PNG.
+  bool screenshot = 4;
+  // With `screenshot`, the region to capture; unset for the whole display.
+  // Changes anywhere on the display count, whatever the region.
+  DisplayRegion region = 5;
+}
+
+message WaitForSettleResponse {
+  // How long it took to settle, from the call.
+  uint32 waited_ms = 1;
+  // Set when the request asked for it.
+  ScreenshotResponse screenshot = 2;
+}
+
+message StartRecordingRequest {
+  string sandbox_id = 1;
+  // Where in the sandbox the MP4 goes, replaced if it exists. Empty selects
+  // /tmp/burrow-recording-<recording id>.mp4.
+  string path = 2;
+  // Frames a second at most. 0 selects 30; at most 60. Frames are encoded
+  // only when the display changes.
+  uint32 max_fps = 3;
+  // Target bitrate. 0 selects one by the display's size.
+  uint32 bitrate_kbps = 4;
+}
+
+message StartRecordingResponse {
+  string recording_id = 1;
+  string path = 2;
+}
+
+message StopRecordingRequest {
+  string sandbox_id = 1;
+  string recording_id = 2;
+}
+
+message StopRecordingResponse {
+  string path = 1;
+  uint64 bytes = 2;
+  uint64 duration_ms = 3;
+  uint32 frames = 4;
 }
 
 message DisplayInput {

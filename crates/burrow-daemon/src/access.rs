@@ -210,6 +210,7 @@ pub struct AccessApi {
     pub keys: SharedKeys,
     pub sessions: Arc<Sessions>,
     pub encoders: Arc<crate::h264::Encoders>,
+    pub recordings: Arc<crate::record::Recordings>,
 }
 
 impl AccessApi {
@@ -261,7 +262,39 @@ impl AccessApi {
     }
 }
 
+/// The display op a token holds: control, which includes viewing, or else
+/// view, which `admit` refuses if the token lacks it too.
+fn display_op(claims: &Claims) -> &'static str {
+    match claims.allows(OP_DISPLAY_CONTROL) {
+        true => OP_DISPLAY_CONTROL,
+        false => OP_DISPLAY_VIEW,
+    }
+}
+
+/// The longest a WaitForSettle call waits.
+const MAX_SETTLE: Duration = Duration::from_secs(600);
+
+fn region(region: Option<api::DisplayRegion>) -> Option<burrow_display::Rect> {
+    region.map(|r| burrow_display::Rect::new(r.x, r.y, r.width, r.height))
+}
+
+fn screenshot(
+    frame: &burrow_display::client::Frame,
+    region: Option<burrow_display::Rect>,
+) -> Result<api::ScreenshotResponse, Status> {
+    let (png, width, height) =
+        crate::display::screenshot(frame, region).map_err(Status::invalid_argument)?;
+    Ok(api::ScreenshotResponse { png, width, height })
+}
+
 impl AccessApi {
+    async fn viewer(&self, sandbox_id: &str) -> Result<crate::display::Viewer, Status> {
+        let socket = self.api.sandboxes.display_socket(sandbox_id).await?;
+        crate::display::watch(&socket)
+            .await
+            .map_err(|err| Status::unavailable(format!("{sandbox_id}'s display: {err}")))
+    }
+
     async fn own(&self, sandbox_id: &str, command_id: &str, held: &Held) {
         if self.sessions.own(sandbox_id, command_id, &held.session) {
             kill(&self.api, sandbox_id, command_id).await;
@@ -477,19 +510,17 @@ impl Access for AccessApi {
                 "first Display message must be Start",
             ));
         };
-        let (op, access) = match claims.allows(OP_DISPLAY_CONTROL) {
-            true => (OP_DISPLAY_CONTROL, crate::rfb::Access::Control),
-            false => (OP_DISPLAY_VIEW, crate::rfb::Access::View),
+        let op = display_op(&claims);
+        let access = match op {
+            OP_DISPLAY_CONTROL => crate::rfb::Access::Control,
+            _ => crate::rfb::Access::View,
         };
         let held = self.admit(&claims, &start.sandbox_id, op).await?;
-        let socket = self.api.sandboxes.display_socket(&start.sandbox_id).await?;
         let helper = match start.protocol() {
             api::DisplayProtocol::H264 => Some(self.encoders.start().await?),
             api::DisplayProtocol::Unspecified | api::DisplayProtocol::Rfb => None,
         };
-        let viewer = crate::display::watch(&socket)
-            .await
-            .map_err(|err| Status::unavailable(format!("{}'s display: {err}", start.sandbox_id)))?;
+        let viewer = self.viewer(&start.sandbox_id).await?;
         let (sandboxes, id) = (self.api.sandboxes.clone(), start.sandbox_id.clone());
         let viewer = viewer.on_resize(Box::new(move |width, height| {
             let (sandboxes, id) = (sandboxes.clone(), id.clone());
@@ -525,6 +556,131 @@ impl Access for AccessApi {
             relay_rfb(inbound, viewer, access, name),
             held,
         ))))
+    }
+
+    async fn screenshot(
+        &self,
+        req: Request<api::ScreenshotRequest>,
+    ) -> Result<Response<api::ScreenshotResponse>, Status> {
+        let claims = self.claims(&req)?;
+        let req = req.into_inner();
+        let _held = self
+            .admit(&claims, &req.sandbox_id, display_op(&claims))
+            .await?;
+        let viewer = self.viewer(&req.sandbox_id).await?;
+        let settled = crate::display::settle(viewer, Duration::ZERO, Duration::from_secs(10))
+            .await
+            .map_err(|err| Status::unavailable(format!("{}'s display: {err}", req.sandbox_id)))?;
+        let frame = settled.frame.ok_or_else(|| {
+            Status::failed_precondition(format!("{} shows nothing", req.sandbox_id))
+        })?;
+        screenshot(&frame, region(req.region)).map(Response::new)
+    }
+
+    async fn wait_for_settle(
+        &self,
+        req: Request<api::WaitForSettleRequest>,
+    ) -> Result<Response<api::WaitForSettleResponse>, Status> {
+        let claims = self.claims(&req)?;
+        let req = req.into_inner();
+        let held = self
+            .admit(&claims, &req.sandbox_id, display_op(&claims))
+            .await?;
+        let quiet = match req.quiet_ms {
+            0 => Duration::from_millis(500),
+            ms => Duration::from_millis(ms.into()),
+        };
+        let timeout = match req.timeout_ms {
+            0 => Duration::from_secs(30),
+            ms => Duration::from_millis(ms.into()),
+        };
+        if timeout > MAX_SETTLE {
+            return Err(Status::invalid_argument("timeout_ms is at most 600000"));
+        }
+        let region = region(req.region);
+        let viewer = self.viewer(&req.sandbox_id).await?;
+        let started = Instant::now();
+        let settled = tokio::select! {
+            settled = crate::display::settle(viewer, quiet, timeout) => settled,
+            _ = held.session.ended.cancelled() => return Err(revoked()),
+        }
+        .map_err(|err| Status::unavailable(format!("{}'s display: {err}", req.sandbox_id)))?;
+        let frame = match settled {
+            crate::display::Settled {
+                frame: Some(frame),
+                is_quiet: true,
+            } => frame,
+            _ => {
+                return Err(Status::deadline_exceeded(format!(
+                    "{}'s display did not settle in {} ms",
+                    req.sandbox_id,
+                    timeout.as_millis()
+                )));
+            }
+        };
+        let screenshot = match req.screenshot {
+            true => Some(screenshot(&frame, region)?),
+            false => None,
+        };
+        Ok(Response::new(api::WaitForSettleResponse {
+            waited_ms: started.elapsed().as_millis() as u32,
+            screenshot,
+        }))
+    }
+
+    async fn start_recording(
+        &self,
+        req: Request<api::StartRecordingRequest>,
+    ) -> Result<Response<api::StartRecordingResponse>, Status> {
+        let claims = self.claims(&req)?;
+        let req = req.into_inner();
+        // The recording is a file the token's user writes in the sandbox.
+        permit(&claims, &req.sandbox_id, OP_FILES_WRITE)?;
+        let held = self
+            .admit(&claims, &req.sandbox_id, display_op(&claims))
+            .await?;
+        let max_fps = match req.max_fps {
+            0 => crate::record::DEFAULT_FPS,
+            fps if fps <= crate::record::MAX_FPS => fps,
+            _ => return Err(Status::invalid_argument("max_fps is at most 60")),
+        };
+        let start = crate::record::Start {
+            sandbox_id: req.sandbox_id,
+            path: req.path,
+            user: claims.user.clone(),
+            max_fps,
+            bitrate: req.bitrate_kbps.saturating_mul(1000),
+        };
+        let ended = held.session.ended.clone();
+        let (recording_id, path) = self
+            .recordings
+            .start(&self.api, &self.encoders, start, ended, held)
+            .await?;
+        Ok(Response::new(api::StartRecordingResponse {
+            recording_id,
+            path,
+        }))
+    }
+
+    async fn stop_recording(
+        &self,
+        req: Request<api::StopRecordingRequest>,
+    ) -> Result<Response<api::StopRecordingResponse>, Status> {
+        let claims = self.claims(&req)?;
+        let req = req.into_inner();
+        let _held = self
+            .admit(&claims, &req.sandbox_id, display_op(&claims))
+            .await?;
+        let summary = self
+            .recordings
+            .stop(&req.sandbox_id, &req.recording_id)
+            .await?;
+        Ok(Response::new(api::StopRecordingResponse {
+            path: summary.path,
+            bytes: summary.bytes,
+            duration_ms: summary.duration_ms,
+            frames: summary.frames,
+        }))
     }
 }
 
@@ -627,6 +783,30 @@ mod tests {
             _: Request<tonic::Streaming<api::DisplayInput>>,
         ) -> Result<Response<Self::DisplayStream>, Status> {
             Err(Status::unimplemented("display"))
+        }
+        async fn screenshot(
+            &self,
+            _: Request<api::ScreenshotRequest>,
+        ) -> Result<Response<api::ScreenshotResponse>, Status> {
+            Err(Status::unimplemented("screenshot"))
+        }
+        async fn wait_for_settle(
+            &self,
+            _: Request<api::WaitForSettleRequest>,
+        ) -> Result<Response<api::WaitForSettleResponse>, Status> {
+            Err(Status::unimplemented("wait_for_settle"))
+        }
+        async fn start_recording(
+            &self,
+            _: Request<api::StartRecordingRequest>,
+        ) -> Result<Response<api::StartRecordingResponse>, Status> {
+            Err(Status::unimplemented("start_recording"))
+        }
+        async fn stop_recording(
+            &self,
+            _: Request<api::StopRecordingRequest>,
+        ) -> Result<Response<api::StopRecordingResponse>, Status> {
+            Err(Status::unimplemented("stop_recording"))
         }
         async fn fs(
             &self,

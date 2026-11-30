@@ -471,14 +471,16 @@ async fn carry_out(request: Request, displays: &impl Displays) -> anyhow::Result
                 .socket(&sandbox)
                 .await
                 .map_err(unavailable(&sandbox))?;
-            let Some(frame) = settled_frame(watch(&socket).await?).await? else {
+            let viewer = watch(&socket).await?;
+            let settled =
+                settle(viewer, Duration::from_millis(500), Duration::from_secs(10)).await?;
+            let Some(frame) = settled.frame else {
                 anyhow::bail!("{sandbox} shows nothing");
             };
-            let mode = frame.mode();
-            let png = png(mode.width, mode.height, &frame.to_rgb());
+            let (png, width, height) = screenshot(&frame, None).map_err(anyhow::Error::msg)?;
             let reply = Reply::Png {
-                width: mode.width,
-                height: mode.height,
+                width,
+                height,
                 len: png.len(),
             };
             Ok((reply, png))
@@ -508,28 +510,89 @@ async fn carry_out(request: Request, displays: &impl Displays) -> anyhow::Result
     }
 }
 
-/// The frame once the guest has shown one and stopped drawing for half a
-/// second, waiting ten seconds at most.
-async fn settled_frame(mut viewer: Viewer) -> std::io::Result<Option<Arc<Frame>>> {
-    use tokio::sync::broadcast::error::RecvError;
+/// How a wait for a display to settle ended: the frame it then showed, and
+/// whether it went quiet before the wait ran out.
+pub struct Settled {
+    pub frame: Option<Arc<Frame>>,
+    pub is_quiet: bool,
+}
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+/// Waits for the guest to show a frame and then draw nothing for `quiet`,
+/// counted from the call at the earliest, and `timeout` at most.
+pub async fn settle(
+    mut viewer: Viewer,
+    quiet: Duration,
+    timeout: Duration,
+) -> std::io::Result<Settled> {
+    use tokio::sync::broadcast::error::RecvError;
+    use tokio::time::Instant;
+
+    let deadline = Instant::now() + timeout;
     let mut frame = viewer.frame.take();
+    let mut changed = Instant::now();
     loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let wait = match frame {
-            Some(_) => left.min(Duration::from_millis(500)),
-            None => left,
+        let now = Instant::now();
+        if frame.is_some() && now >= changed + quiet {
+            return Ok(Settled {
+                frame,
+                is_quiet: true,
+            });
+        }
+        if now >= deadline {
+            return Ok(Settled {
+                frame,
+                is_quiet: false,
+            });
+        }
+        let until = match frame {
+            Some(_) => (changed + quiet).min(deadline),
+            None => deadline,
         };
-        match tokio::time::timeout(wait, viewer.events.recv()).await {
-            Err(_) => return Ok(frame),
-            Ok(Ok(Event::Frame(new))) => frame = new,
-            Ok(Ok(_) | Err(RecvError::Lagged(_))) => {}
+        match tokio::time::timeout_at(until, viewer.events.recv()).await {
+            Err(_) => {}
+            Ok(Ok(Event::Frame(new))) => {
+                frame = new;
+                changed = Instant::now();
+            }
+            Ok(Ok(Event::Damage(_)) | Err(RecvError::Lagged(_))) => changed = Instant::now(),
+            Ok(Ok(Event::Cursor(_) | Event::CursorImage(_))) => {}
             Ok(Err(RecvError::Closed)) => {
                 return Err(std::io::ErrorKind::UnexpectedEof.into());
             }
         }
     }
+}
+
+/// `frame`, or `region` of it, as a PNG with its width and height.
+pub fn screenshot(frame: &Frame, region: Option<Rect>) -> Result<(Vec<u8>, u32, u32), String> {
+    let mode = frame.mode();
+    let Some(region) = region else {
+        return Ok((
+            png(mode.width, mode.height, &frame.to_rgb()),
+            mode.width,
+            mode.height,
+        ));
+    };
+    if region.is_empty() || !region.fits(mode.width, mode.height) {
+        return Err(format!(
+            "the region {}x{} at {},{} does not lie inside the {}x{} display",
+            region.width, region.height, region.x, region.y, mode.width, mode.height
+        ));
+    }
+    let mut raw = Vec::new();
+    frame.copy_rect(region, &mut raw);
+    let [r, g, b] = mode.format.rgb_offsets();
+    let rgb: Vec<u8> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|px| [px[r], px[g], px[b]])
+        .collect();
+    Ok((
+        png(region.width, region.height, &rgb),
+        region.width,
+        region.height,
+    ))
 }
 
 /// Each key pressed in order, then released in reverse.
