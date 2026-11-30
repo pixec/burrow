@@ -66,6 +66,32 @@ impl Drop for Grant {
     }
 }
 
+/// A file's mode without what its ACL grants to named users and groups: the
+/// mode a copy of it that must reach no one else carries.
+pub fn plain_mode(path: &Path) -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mode = std::fs::metadata(path)?.mode();
+    let entries = match xattr::get(path, XATTR) {
+        Ok(Some(raw)) => decode(&raw)?,
+        Ok(None) => return Ok(mode & 0o7777),
+        Err(err)
+            if err.kind() == io::ErrorKind::Unsupported
+                || err.raw_os_error() == Some(libc::EOPNOTSUPP) =>
+        {
+            return Ok(mode & 0o7777);
+        }
+        Err(err) => return Err(err),
+    };
+    let perm = |tag| {
+        entries
+            .iter()
+            .find(|e| e.tag == tag)
+            .map_or(0, |e| u32::from(e.perm))
+    };
+    Ok((mode & 0o7000) | (perm(USER_OBJ) << 6) | (perm(GROUP_OBJ) << 3) | perm(OTHER))
+}
+
 fn edit(path: &Path, change: impl FnOnce(&mut Vec<Entry>)) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
@@ -286,6 +312,8 @@ mod tests {
             Err(err) => panic!("{err}"),
         };
         let second = Grant::read(&path, 1_400_008).unwrap();
+        assert_ne!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(plain_mode(&path).unwrap(), 0o600);
         let entries = decode(&xattr::get(&path, XATTR).unwrap().unwrap()).unwrap();
         let users: Vec<_> = entries
             .iter()

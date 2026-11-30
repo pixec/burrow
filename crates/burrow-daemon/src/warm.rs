@@ -692,7 +692,8 @@ pub async fn is_warm(templates_dir: &Path, template: &str) -> bool {
 
 /// Files a sandbox needs in its working directory to restore from warm, but
 /// its disk ([`clone_warm_disk`]): hard links, every one read-only or
-/// verified immutable.
+/// verified immutable, or clones of them where the working directory is on
+/// another mount.
 pub async fn link_warm(
     templates_dir: &Path,
     template: &str,
@@ -715,7 +716,7 @@ pub async fn link_warm(
     for (source, name) in linked {
         let dest = workdir.join(name);
         let _ = tokio::fs::remove_file(&dest).await;
-        tokio::fs::hard_link(&source, &dest).await?;
+        crate::rootdisk::link_or_clone(&source, &dest).await?;
     }
     // Copied, being small and read by the VMM itself, which may open only
     // what is its own: the shared files are root's alone.
@@ -736,7 +737,7 @@ pub async fn link_warm(
     if tokio::fs::try_exists(&plan).await.unwrap_or(false) {
         let dest = workdir.join(PREFETCH_PLAN);
         let _ = tokio::fs::remove_file(&dest).await;
-        let _ = tokio::fs::hard_link(&plan, &dest).await;
+        let _ = crate::rootdisk::link_or_clone(&plan, &dest).await;
     }
     phases.mark("link");
     Ok(())
@@ -851,7 +852,7 @@ pub async fn build_warm_snapshot(
         kernel => linked.push(kernel),
     }
     for name in linked {
-        tokio::fs::hard_link(template_dir.join(name), run_dir.join(name))
+        crate::rootdisk::link_or_clone(&template_dir.join(name), &run_dir.join(name))
             .await
             .map_err(|err| Status::internal(format!("staging {name}: {err}")))?;
     }
@@ -1082,14 +1083,14 @@ async fn collect_products(
     let layout = hypervisor.layout();
     let carried = (boot == crate::boot::FIRMWARE).then_some(boot);
     for name in layout.files().chain([ROOT_DISK]).chain(carried) {
-        tokio::fs::rename(run_dir.join(name), dir.join(name))
+        crate::rootdisk::move_file(&run_dir.join(name), &dir.join(name))
             .await
             .map_err(|err| Status::internal(format!("collecting {name}: {err}")))?;
     }
     // Optional: a build whose profiling pass failed simply has no plan.
     let plan = run_dir.join(PREFETCH_PLAN);
     if tokio::fs::try_exists(&plan).await.unwrap_or(false) {
-        let _ = tokio::fs::rename(&plan, dir.join(PREFETCH_PLAN)).await;
+        let _ = crate::rootdisk::move_file(&plan, &dir.join(PREFETCH_PLAN)).await;
     }
 
     let collected = dir.to_path_buf();

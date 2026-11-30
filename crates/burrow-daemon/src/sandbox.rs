@@ -3354,7 +3354,7 @@ impl RunningSandbox {
         // Read-only for the guest's whole life, and already links to the
         // template; another link costs nothing and shares the same pages.
         for file in [crate::boot::file(self.guest_os()), TEMPLATE_ROOTFS] {
-            tokio::fs::hard_link(self.workdir.join(file), dest.join(file))
+            crate::rootdisk::link_or_clone(&self.workdir.join(file), &dest.join(file))
                 .await
                 .map_err(|err| io(file, err))?;
         }
@@ -3370,7 +3370,7 @@ impl RunningSandbox {
         // links keep serving the bytes the source had at the fork. The base
         // is already a link to the template's warm image for the same reason.
         for file in &chain {
-            tokio::fs::hard_link(self.workdir.join(file), dest.join(file))
+            crate::rootdisk::link_or_clone(&self.workdir.join(file), &dest.join(file))
                 .await
                 .map_err(|err| io(file, err))?;
         }
@@ -14343,7 +14343,7 @@ async fn prepare_workdir(
                 format!("missing {}", source.display()),
             ));
         }
-        tokio::fs::hard_link(&source, workdir.join(file)).await?;
+        crate::rootdisk::link_or_clone(&source, &workdir.join(file)).await?;
     }
     Ok(())
 }

@@ -970,6 +970,28 @@ fn probe_holes(dir: &std::path::Path) -> burrow_proto::common::v1::HoleProbe {
 /// guest reads or writes then passes through the page cache twice, once as
 /// the filesystem's and once as the loop file's, and the second copy is
 /// charged to whichever VMM touched it.
+/// Warns when a file in the data directory cannot be hard-linked into the
+/// jail's base: two filesystems, or two mounts of one, as two volumes of a
+/// container are. Every file a sandbox would link from a template, a warm
+/// snapshot or a snapshot is then copied in instead, and a volume, which is
+/// one inode its sandboxes share, cannot be mounted at all.
+fn warn_if_unlinkable(data_dir: &std::path::Path, chroot_base: &std::path::Path) {
+    let name = format!(".burrow-link-probe-{}", std::process::id());
+    let (probe, link) = (data_dir.join(&name), chroot_base.join(&name));
+    let linked = std::fs::write(&probe, b"").and_then(|()| std::fs::hard_link(&probe, &link));
+    let _ = std::fs::remove_file(&probe);
+    let _ = std::fs::remove_file(&link);
+    if linked.is_err_and(|err| err.raw_os_error() == Some(libc::EXDEV)) {
+        tracing::warn!(
+            data_dir = %data_dir.display(),
+            chroot_base = %chroot_base.display(),
+            "the jail's base is on another mount than the data directory, so warm creates, \
+             snapshots and forks copy their shared files into it rather than link them, which \
+             is slower and takes more disk, and no volume can be mounted; put both on one mount"
+        );
+    }
+}
+
 fn warn_if_buffered_loop(dir: &std::path::Path) {
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = std::fs::metadata(dir) else {
@@ -2042,6 +2064,9 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         None => &args.data_dir,
     }));
     warn_if_buffered_loop(&args.data_dir);
+    if args.jailer.is_some() {
+        warn_if_unlinkable(&args.data_dir, &args.chroot_base);
+    }
 
     let store = Arc::new(
         burrow_store::Store::open(&args.data_dir.join("node.db"))

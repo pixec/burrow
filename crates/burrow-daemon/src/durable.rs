@@ -810,7 +810,7 @@ pub async fn stage(
             &manifest.rootfs_digest,
         )
         .await?;
-        tokio::fs::hard_link(&image.path, &rootfs_path)
+        crate::rootdisk::link_or_clone(&image.path, &rootfs_path)
             .await
             .map_err(|err| Status::internal(format!("linking the image: {err}")))?;
         Ok::<_, Status>(image)
@@ -1119,7 +1119,7 @@ pub async fn stage_disk(
         )
         .await?;
         if !is_machine {
-            tokio::fs::hard_link(&image.path, &rootfs_path)
+            crate::rootdisk::link_or_clone(&image.path, &rootfs_path)
                 .await
                 .map_err(|err| Status::internal(format!("linking the image: {err}")))?;
         }

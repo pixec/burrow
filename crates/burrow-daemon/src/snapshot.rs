@@ -1237,7 +1237,7 @@ impl SnapshotStore {
         };
 
         for file in [manifest.boot_file(), TEMPLATE_ROOTFS] {
-            tokio::fs::hard_link(dir.join(file), dest.join(file))
+            crate::rootdisk::link_or_clone(&dir.join(file), &dest.join(file))
                 .await
                 .map_err(|err| io(file, err))?;
         }
@@ -1275,11 +1275,17 @@ impl SnapshotStore {
             (Some(remote), true) => Some(self.sealed(remote, id).await?),
             _ => None,
         };
+        // A sandbox on another mount cannot share the inode, so it waits for
+        // the whole image and takes a clone of it.
         let arriving = match self.hydrator(id, memory, remote.as_ref())? {
-            Some(hydrator) => hydrator
-                .link_to(&dest.join(memory))
-                .map_err(|err| io(memory, err))?
-                .then_some(hydrator),
+            Some(hydrator) => match hydrator.link_to(&dest.join(memory)) {
+                Ok(arriving) => arriving.then_some(hydrator),
+                Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+                    hydrator.wait().await;
+                    None
+                }
+                Err(err) => return Err(io(memory, err)),
+            },
             None => None,
         };
         if arriving.is_none()

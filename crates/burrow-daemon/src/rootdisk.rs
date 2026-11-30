@@ -89,13 +89,18 @@ fn device_of(path: &Path) -> std::io::Result<u64> {
 /// Makes `dest` a copy of `source` that shares its blocks where the
 /// filesystem can, and a sparse copy where it cannot.
 pub fn clone_blocking(source: &Path, dest: &Path) -> std::io::Result<Made> {
+    clone_created(source, dest, 0o666)
+}
+
+/// [`clone_blocking`], creating `dest` with `mode` less the umask.
+fn clone_created(source: &Path, dest: &Path, mode: u32) -> std::io::Result<Made> {
     let _ = std::fs::remove_file(dest);
     let pair = (
         device_of(source)?,
         device_of(dest.parent().unwrap_or(Path::new(".")))?,
     );
     if !UNCLONABLE.lock().unwrap().contains(&pair) {
-        match reflink(source, dest) {
+        match reflink(source, dest, mode) {
             Ok(()) => {
                 let mut known = CLONABLE.lock().unwrap();
                 if !known.contains(&pair) {
@@ -117,7 +122,7 @@ pub fn clone_blocking(source: &Path, dest: &Path) -> std::io::Result<Made> {
             Err(err) => return Err(err),
         }
     }
-    sparse_copy(source, dest)?;
+    sparse_copy(source, dest, mode)?;
     Ok(Made::Copy)
 }
 
@@ -126,6 +131,47 @@ pub async fn clone(source: &Path, dest: &Path) -> std::io::Result<Made> {
     tokio::task::spawn_blocking(move || clone_blocking(&source, &dest))
         .await
         .map_err(std::io::Error::other)?
+}
+
+/// Gives `source` a second name at `dest`: a hard link, or where the two are
+/// on different mounts a clone owned and permissioned as `source` is, less
+/// any ACL grant, so it reaches no one the link would not.
+fn link_or_clone_blocking(source: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(source, dest) {
+        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => clone_as(source, dest),
+        linked => linked,
+    }
+}
+
+pub async fn link_or_clone(source: &Path, dest: &Path) -> std::io::Result<()> {
+    let (source, dest) = (source.to_path_buf(), dest.to_path_buf());
+    tokio::task::spawn_blocking(move || link_or_clone_blocking(&source, &dest))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// Renames `source` to `dest`, or clones it there as [`link_or_clone`] does
+/// and removes it, across mounts.
+pub async fn move_file(source: &Path, dest: &Path) -> std::io::Result<()> {
+    match tokio::fs::rename(source, dest).await {
+        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+            let (from, to) = (source.to_path_buf(), dest.to_path_buf());
+            tokio::task::spawn_blocking(move || clone_as(&from, &to))
+                .await
+                .map_err(std::io::Error::other)??;
+            tokio::fs::remove_file(source).await
+        }
+        moved => moved,
+    }
+}
+
+fn clone_as(source: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let meta = std::fs::metadata(source)?;
+    let mode = burrow_vmm::plain_mode(source)?;
+    clone_created(source, dest, 0o600)?;
+    std::os::unix::fs::chown(dest, Some(meta.uid()), Some(meta.gid()))?;
+    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))
 }
 
 /// Whether disks cloned from `source` into `dir` share blocks with it.
@@ -169,14 +215,16 @@ fn is_unclonable(err: &std::io::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn reflink(source: &Path, dest: &Path) -> std::io::Result<()> {
+fn reflink(source: &Path, dest: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     /// `_IOW(0x94, 9, int)`.
     const FICLONE: libc::c_ulong = 0x4004_9409;
     let from = std::fs::File::open(source)?;
     let to = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(mode)
         .open(dest)?;
     // SAFETY: both descriptors are open for the call.
     if unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as _, from.as_raw_fd()) } != 0 {
@@ -186,7 +234,7 @@ fn reflink(source: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn reflink(source: &Path, dest: &Path) -> std::io::Result<()> {
+fn reflink(source: &Path, dest: &Path, _mode: u32) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt as _;
     let cstr = |path: &Path| {
         std::ffi::CString::new(path.as_os_str().as_bytes())
@@ -201,16 +249,18 @@ fn reflink(source: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn reflink(_source: &Path, _dest: &Path) -> std::io::Result<()> {
+fn reflink(_source: &Path, _dest: &Path, _mode: u32) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Copies `source`'s data to a new `dest` of the same size, leaving holes.
-fn sparse_copy(source: &Path, dest: &Path) -> std::io::Result<()> {
+fn sparse_copy(source: &Path, dest: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let from = std::fs::File::open(source)?;
     let to = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(mode)
         .open(dest)?;
     let size = from.metadata()?.len();
     to.set_len(size)?;
@@ -1009,6 +1059,94 @@ mod tests {
         dir
     }
 
+    /// A sparse file of `mode` with one page of data in its middle.
+    fn sparse_source(dir: &Path, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("warm.mem");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(8 * MIB).unwrap();
+        file.write_all_at(&[7; 4096], 4 * MIB).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    fn assert_reads_as(copy: &Path, source: &Path) {
+        use std::os::unix::fs::MetadataExt as _;
+        let (from, to) = (
+            std::fs::metadata(source).unwrap(),
+            std::fs::metadata(copy).unwrap(),
+        );
+        assert_ne!(from.ino(), to.ino());
+        assert_eq!(
+            (to.uid(), to.gid(), to.mode() & 0o7777),
+            (from.uid(), from.gid(), from.mode() & 0o7777)
+        );
+        assert_eq!(std::fs::read(copy).unwrap(), std::fs::read(source).unwrap());
+        #[cfg(target_os = "linux")]
+        assert!(to.blocks() * 512 < MIB, "the holes were filled in");
+    }
+
+    #[test]
+    fn a_clone_in_place_of_a_link_is_owned_and_permissioned_as_its_source() {
+        let dir = scratch("clone-as");
+        let source = sparse_source(&dir, 0o600);
+        clone_as(&source, &dir.join("copy")).unwrap();
+        assert_reads_as(&dir.join("copy"), &source);
+        std::fs::create_dir(dir.join("template")).unwrap();
+        let kernel = sparse_source(&dir.join("template"), 0o644);
+        clone_as(&kernel, &dir.join("kernel-copy")).unwrap();
+        assert_reads_as(&dir.join("kernel-copy"), &kernel);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_on_one_mount_stays_a_link() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("link");
+        let source = sparse_source(&dir, 0o600);
+        link_or_clone_blocking(&source, &dir.join("linked")).unwrap();
+        assert_eq!(
+            std::fs::metadata(dir.join("linked")).unwrap().ino(),
+            std::fs::metadata(&source).unwrap().ino()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Between the temporary directory and `/dev/shm`, where the two are
+    /// different mounts.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn across_mounts_a_link_is_a_clone_and_a_move_a_clone_and_remove() {
+        let (dir, shm) = (
+            scratch("cross"),
+            Path::new("/dev/shm").join(format!(
+                "burrow-rootdisk-cross-{}",
+                uuid::Uuid::new_v4().simple()
+            )),
+        );
+        let source = sparse_source(&dir, 0o600);
+        if std::fs::create_dir(&shm).is_err() {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let probe = std::fs::hard_link(&source, shm.join("probe"));
+        if probe.is_ok() || probe.unwrap_err().raw_os_error() != Some(libc::EXDEV) {
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::remove_dir_all(&shm).unwrap();
+            return;
+        }
+        link_or_clone(&source, &shm.join("linked")).await.unwrap();
+        assert_reads_as(&shm.join("linked"), &source);
+        let kept = std::fs::read(&source).unwrap();
+        move_file(&shm.join("linked"), &dir.join("moved"))
+            .await
+            .unwrap();
+        assert!(!shm.join("linked").exists());
+        assert_eq!(std::fs::read(dir.join("moved")).unwrap(), kept);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&shm).unwrap();
+    }
+
     #[test]
     fn the_root_disk_boots_writable() {
         assert!(BOOT_ARGS.contains(" rw"));
@@ -1079,7 +1217,7 @@ mod tests {
         file.write_all_at(b"end", 4 * MIB + 14).unwrap();
         drop(file);
         let copy = dir.join("copy");
-        sparse_copy(&image, &copy).unwrap();
+        sparse_copy(&image, &copy, 0o600).unwrap();
         assert_eq!(
             std::fs::read(&copy).unwrap(),
             std::fs::read(&image).unwrap()
