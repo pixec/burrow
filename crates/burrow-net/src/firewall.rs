@@ -1779,7 +1779,13 @@ pub fn redirect_inspected(guest: Ipv4Addr, addresses: &[Ipv4Addr], secs: u64) ->
 /// for deleting selected entries; `nft` can match on conntrack state but
 /// cannot delete. Its absence is logged rather than fatal, because a node
 /// missing it still applies its rules to every *new* connection.
+///
+/// A macOS node has no conntrack: its userspace stack resets the flows a new
+/// policy denies itself.
 pub async fn flush_conntrack(guest_ip: Ipv4Addr, guest_ip6: Ipv6Addr) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
     // One call per direction: `conntrack -D` ANDs its selectors, so a single
     // call naming both would only match entries that are from *and* to the
     // guest. It exits non-zero when it matched nothing, which is the ordinary
