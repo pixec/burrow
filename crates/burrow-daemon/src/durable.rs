@@ -684,6 +684,17 @@ pub async fn write_held(
     }
 }
 
+/// What a failed adopt that claimed `read` at `placement` writes back: the
+/// state as it read it, at the placement it was given, so a node taking back
+/// a sandbox it released, whose manifest still names it at the older
+/// placement, can hand it back too.
+pub fn handed_back(read: &Manifest, placement: u64) -> Manifest {
+    Manifest {
+        placement,
+        ..read.clone()
+    }
+}
+
 fn lost(id: &str, current: Option<&Held>) -> Status {
     match current {
         Some(held) => Status::aborted(format!(
@@ -1840,6 +1851,33 @@ pub(crate) mod tests {
         write_held(&store, "node-a", &manifest("node-a", STATE_RUNNING), false)
             .await
             .unwrap();
+    }
+
+    /// The node a move released the sandbox from takes it back and fails:
+    /// the manifest it read still names it, at the placement of the release.
+    #[tokio::test]
+    async fn a_failed_take_back_by_the_source_leaves_it_adoptable() {
+        let store = crate::objstore::fake::store(true).await;
+        let released = manifest("node-a", STATE_SUSPENDED);
+        let held = replace_manifest(&store, None, &released).await.unwrap();
+        let claimed = Manifest {
+            placement: 3,
+            ..manifest("node-a", STATE_RUNNING)
+        };
+        replace_manifest(&store, Some(&held), &claimed)
+            .await
+            .unwrap();
+
+        let as_read = write_held(&store, "node-a", &released, false)
+            .await
+            .unwrap_err();
+        assert_eq!(as_read.code(), tonic::Code::Aborted);
+        write_held(&store, "node-a", &handed_back(&released, 3), false)
+            .await
+            .unwrap();
+        let back = read_manifest(&store, "sbx_1").await.unwrap().unwrap();
+        assert!(back.manifest.is_adoptable());
+        assert_eq!(back.manifest.placement, 3);
     }
 
     /// A node holding a sandbox at an older placement than the store records

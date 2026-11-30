@@ -13281,7 +13281,7 @@ impl SandboxManager {
             if let Err(err) = self.tear_down(Arc::clone(&sandbox)).await {
                 tracing::warn!(sandbox = id, %err, "could not release a failed adopt");
             }
-            self.hand_back(store, &node_id, manifest).await;
+            self.hand_back(store, &node_id, manifest, generation).await;
             return Err(err);
         }
         let handshaken = started.elapsed();
@@ -13346,7 +13346,7 @@ impl SandboxManager {
         let (sandbox, disk) = match provisioned {
             Ok(provisioned) => provisioned,
             Err(err) => {
-                self.hand_back(store, &node_id, manifest).await;
+                self.hand_back(store, &node_id, manifest, generation).await;
                 return Err(err);
             }
         };
@@ -13399,7 +13399,7 @@ impl SandboxManager {
         {
             Ok(sandbox) => sandbox,
             Err(err) => {
-                self.hand_back(store, &node_id, manifest).await;
+                self.hand_back(store, &node_id, manifest, generation).await;
                 return Err(err);
             }
         };
@@ -13411,7 +13411,7 @@ impl SandboxManager {
             if let Err(err) = self.tear_down(sandbox).await {
                 tracing::warn!(sandbox = id, %err, "could not release a failed adopt");
             }
-            self.hand_back(store, &node_id, manifest).await;
+            self.hand_back(store, &node_id, manifest, generation).await;
             return Err(err);
         }
         tracing::info!(
@@ -13580,16 +13580,18 @@ impl SandboxManager {
         Ok(sandbox)
     }
 
-    /// Puts back the manifest a failed adopt claimed over, provided the store
-    /// still names this node: the guest never ran, or was stopped, so the
-    /// state is exactly as it was read.
+    /// Puts back the manifest a failed adopt claimed over at `generation`,
+    /// provided the store still names this node: the guest never ran, or was
+    /// stopped, so the state is exactly as it was read.
     async fn hand_back(
         &self,
         store: &crate::objstore::ObjectStore,
         node_id: &str,
         manifest: &crate::durable::Manifest,
+        generation: u64,
     ) {
-        if let Err(err) = crate::durable::write_held(store, node_id, manifest, false).await {
+        let back = crate::durable::handed_back(manifest, generation);
+        if let Err(err) = crate::durable::write_held(store, node_id, &back, false).await {
             tracing::error!(
                 sandbox = manifest.id,
                 %err,
