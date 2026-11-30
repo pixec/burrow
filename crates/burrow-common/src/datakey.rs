@@ -250,11 +250,9 @@ pub fn is_sealed(bytes: &[u8]) -> bool {
 
 /// A fresh salt for a memory file.
 pub fn salt() -> Result<[u8; 32], Error> {
-    let mut salt = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut salt)
-        .map_err(|_| Error::Entropy)?;
-    Ok(salt)
+    ring::rand::generate(&SystemRandom::new())
+        .map(|salt| salt.expose())
+        .map_err(|_| Error::Entropy)
 }
 
 /// Seals the pages of one memory file, each with its index as the nonce:
