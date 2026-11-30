@@ -112,7 +112,7 @@ pub async fn install(
     write_machine_id(dir)?;
     create_disk(&dir.join(crate::VZ_DISK_FILE), spec.disk_bytes).await?;
 
-    let vm = VzVm::create(&template_spec(dir, &installed)?, &VzConfig::default()).await?;
+    let vm = VzVm::create(&template_spec(dir, &installed)?, &nat()).await?;
     let ipsw = OnQueue(file_url(ipsw));
     let (tx, rx) = oneshot::channel();
     let tx = OnQueue(Cell::new(Some(tx)));
@@ -155,10 +155,17 @@ pub async fn install(
     }
 }
 
+fn nat() -> VzConfig {
+    VzConfig {
+        network: super::Network::Nat,
+        ..Default::default()
+    }
+}
+
 /// The machine the installer runs, as Apple's sample configures it: the
 /// template's own files, NAT, no vsock.
 fn template_spec(dir: &Path, installed: &InstalledImage) -> Result<MachineSpec> {
-    let mut spec = MachineSpec::new("install", dir, Backend::Vz(VzConfig::default()));
+    let mut spec = MachineSpec::new("install", dir, Backend::Vz(nat()));
     spec.guest_os = GuestOs::MacOs;
     spec.boot = Boot::MacOs(MacOsBoot::read(dir)?);
     spec.devices.drives = vec![root_drive()];

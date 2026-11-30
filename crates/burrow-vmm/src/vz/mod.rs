@@ -118,9 +118,12 @@ pub struct VzConfig {
 /// Where the guest's network interface leads.
 #[derive(Debug, Clone, Default)]
 pub enum Network {
-    /// The framework's own NAT onto the host's network. Unfiltered: it can
-    /// carry no egress policy, so it is for templates and development only.
+    /// Nothing, so a machine that asks for a NIC fails to create rather than
+    /// falling back to an unfiltered network.
     #[default]
+    None,
+    /// The framework's own NAT onto the host's network. Unfiltered: it can
+    /// carry no egress policy, so it is for the installer only.
     Nat,
     /// One end of a connected `SOCK_DGRAM` socket pair, one Ethernet frame
     /// per datagram. The other end belongs to a network stack in the daemon,
@@ -691,6 +694,7 @@ pub fn configuration(
         if let Some(spec_net) = &spec.devices.net {
             let net = VZVirtioNetworkDeviceConfiguration::new();
             match &node.network {
+                Network::None => return Err(invalid("a NIC needs a network")),
                 Network::Nat => net.setAttachment(Some(&VZNATNetworkDeviceAttachment::new())),
                 Network::Datagram(fd) => {
                     let handle = NSFileHandle::initWithFileDescriptor_closeOnDealloc(

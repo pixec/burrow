@@ -665,6 +665,7 @@ async fn first_boot(
         format!("template-{name}"),
         dir,
         burrow_vmm::Backend::Vz(burrow_vmm::VzConfig {
+            network: burrow_vmm::vz::Network::Nat,
             provisioning: Some(burrow_vmm::vz::Provisioning {
                 full_name: "Burrow".into(),
                 username: "burrow".into(),
@@ -672,7 +673,6 @@ async fn first_boot(
                 is_auto_login: true,
                 is_remote_login_enabled: true,
             }),
-            ..Default::default()
         }),
     );
     spec.guest_os = GuestOs::MacOs;

@@ -92,9 +92,11 @@ mod macos {
                 Ok(())
             }
             (Some("run"), Some(dir), _) => {
-                if has("--capture") {
-                    node.network = capture()?;
-                }
+                node.network = if has("--capture") {
+                    capture()?
+                } else {
+                    vz::Network::Nat
+                };
                 let spec = spec(dir, node, cpus, mem_mib, flags.get("--mac").cloned())?;
                 runtime()?.block_on(run(spec))
             }
