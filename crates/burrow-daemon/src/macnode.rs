@@ -714,11 +714,25 @@ async fn first_boot(
             .await?;
         say(tx, "agent answers on vsock; shutting the guest down".into());
         // Remote Login was only for this; nothing in a sandbox knows the
-        // password, but nothing should be listening for it either.
-        ssh.sudo("launchctl disable system/com.openssh.sshd; shutdown -h +0")
-            .await
-            .ok();
-        vm.wait_stopped(SHUTDOWN).await?;
+        // password, but nothing should be listening for it either. A guest
+        // still busy after its first login can miss SSH's banner timeout, so
+        // this is asked again until the guest stops.
+        let deadline = std::time::Instant::now() + SHUTDOWN;
+        loop {
+            let asked = ssh
+                .sudo("launchctl disable system/com.openssh.sshd; shutdown -h +0")
+                .await;
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let wait = match asked {
+                Ok(()) => left,
+                Err(_) => left.min(Duration::from_secs(10)),
+            };
+            match vm.wait_stopped(wait).await {
+                Ok(()) => break,
+                Err(err) if wait == left => return Err(err.into()),
+                Err(_) => {}
+            }
+        }
         anyhow::Ok(())
     }
     .await;
