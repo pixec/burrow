@@ -82,19 +82,29 @@ fn user_environment(token: &token::UserToken) -> Result<Env, Status> {
     win::check(unsafe { CreateEnvironmentBlock(&mut block, token.token.as_raw_handle(), 0) })
         .map_err(|err| Status::internal(format!("{}'s environment: {err}", token.name)))?;
     let mut env = Env::default();
-    let mut at = block.cast::<u16>();
-    // SAFETY: a block of NUL-terminated strings ending in an empty one.
-    unsafe {
-        while *at != 0 {
-            let entry = win::from_wide_ptr(at);
-            at = at.add(entry.encode_utf16().count() + 1);
-            // `=C:=C:\` style entries are the shell's per-drive directories.
-            if let Some((key, value)) = entry.split_once('=').filter(|(key, _)| !key.is_empty()) {
-                env.set(key, value);
-            }
+    let at = block.cast::<u16>().cast_const();
+    let mut offset = 0;
+    loop {
+        let mut len = 0;
+        // SAFETY: the block is NUL-terminated strings ending in an empty one,
+        // so every unit up to and including each terminator is in it.
+        while unsafe { *at.add(offset + len) } != 0 {
+            len += 1;
         }
-        DestroyEnvironmentBlock(block);
+        if len == 0 {
+            break;
+        }
+        // SAFETY: the `len` units just read.
+        let units = unsafe { std::slice::from_raw_parts(at.add(offset), len) };
+        let entry = String::from_utf16_lossy(units);
+        offset += len + 1;
+        // `=C:=C:\` style entries are the shell's per-drive directories.
+        if let Some((key, value)) = entry.split_once('=').filter(|(key, _)| !key.is_empty()) {
+            env.set(key, value);
+        }
     }
+    // SAFETY: made by CreateEnvironmentBlock above and not read after.
+    unsafe { DestroyEnvironmentBlock(block) };
     Ok(env)
 }
 

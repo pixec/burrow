@@ -115,6 +115,24 @@ pub fn lookup_user(name: &str) -> Result<(), Status> {
     }
 }
 
+/// The flags and privilege level of the account `name_w` names.
+fn user_info_1(name_w: &[u16], what: &str) -> Result<(u32, u32), Status> {
+    let mut buf = std::ptr::null_mut();
+    // SAFETY: `name_w` is NUL-terminated; the buffer is freed below.
+    let rc = unsafe { NetUserGetInfo(std::ptr::null(), name_w.as_ptr(), 1, &mut buf) };
+    if buf.is_null() {
+        return Err(net_error(what, rc));
+    }
+    // SAFETY: on success level 1 fills a USER_INFO_1, which the call allocated
+    // aligned for it.
+    let info = (rc == NERR_SUCCESS)
+        .then(|| unsafe { buf.cast::<USER_INFO_1>().read() })
+        .map(|info| (info.usri1_flags, info.usri1_priv));
+    // SAFETY: allocated by the call for us to free, and not read after.
+    unsafe { NetApiBufferFree(buf.cast()) };
+    info.ok_or_else(|| net_error(what, rc))
+}
+
 fn lookup_group(name: &str) -> Result<(), Status> {
     validate_existing(name)?;
     let name_w = win::wide(name);
@@ -337,15 +355,7 @@ fn set_password_blocking(
     if rc != NERR_SUCCESS {
         return Err(net_error(&format!("setting {name}'s password"), rc));
     }
-    let mut buf = std::ptr::null_mut();
-    // SAFETY: `name_w` is NUL-terminated; the buffer is freed below.
-    let rc = unsafe { NetUserGetInfo(std::ptr::null(), name_w.as_ptr(), 1, &mut buf) };
-    if rc != NERR_SUCCESS {
-        return Err(net_error(&format!("reading {name}"), rc));
-    }
-    // SAFETY: level 1 fills a USER_INFO_1, freed once read.
-    let flags = unsafe { (*buf.cast::<USER_INFO_1>()).usri1_flags };
-    unsafe { NetApiBufferFree(buf.cast()) };
+    let (flags, _) = user_info_1(&name_w, &format!("reading {name}"))?;
     if flags & UF_ACCOUNTDISABLE != 0 {
         let info = USER_INFO_1008 {
             usri1008_flags: flags & !UF_ACCOUNTDISABLE,
@@ -599,16 +609,7 @@ fn delete_user_blocking(
     lookup_user(name)?;
     let sid = check_deletable("user", name)?;
     let name_w = win::wide(name);
-    let mut buf = std::ptr::null_mut();
-    // SAFETY: `name_w` is NUL-terminated; the buffer is freed below.
-    let rc = unsafe { NetUserGetInfo(std::ptr::null(), name_w.as_ptr(), 1, &mut buf) };
-    if rc != NERR_SUCCESS {
-        return Err(net_error(&format!("looking up {name}"), rc));
-    }
-    // SAFETY: level 1 fills a USER_INFO_1, freed once read.
-    let privilege = unsafe { (*buf.cast::<USER_INFO_1>()).usri1_priv };
-    // SAFETY: allocated by the call for us to free.
-    unsafe { NetApiBufferFree(buf.cast()) };
+    let (_, privilege) = user_info_1(&name_w, &format!("looking up {name}"))?;
     if privilege == USER_PRIV_ADMIN {
         return Err(Status::permission_denied(format!(
             "user {name} is an administrator"
