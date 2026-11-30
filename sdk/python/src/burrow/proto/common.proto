@@ -825,10 +825,6 @@ message NodeInfo {
   uint32 total_vcpus = 3;
   uint64 total_mem_mib = 4;
   string hostname = 5;
-  // Where this node accepts forwarded sandbox traffic, e.g. "10.0.0.5:7072".
-  // Separate from the API address because it carries tenant traffic rather
-  // than control calls.
-  string sandbox_proxy_address = 6;
   // Operator-set facts about where this node is and what it is for, e.g.
   // {"rack": "b7", "tenant": "acme"}. Burrow has no regions; a caller
   // constrains placement by naming labels a node must carry. Held to the same

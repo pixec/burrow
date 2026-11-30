@@ -247,9 +247,8 @@ pub struct ServeArgs {
     /// The node-facing secret, matching the orchestrator's --node-token.
     ///
     /// Used in both directions: this node accepts orchestrator calls signed
-    /// with it, requires it from a peer's sandbox proxy, and presents it when
-    /// registering and when dialling a peer. Keeping it distinct from --api-key is what
-    /// stops a tenant key registering a node or calling one.
+    /// with it and presents it when registering. Keeping it distinct from
+    /// --api-key is what stops a tenant key registering a node or calling one.
     #[arg(long, env = "BURROW_NODE_TOKEN", hide_env_values = true)]
     pub node_token: Option<String>,
     #[arg(long, env = "BURROW_NODE_TOKEN_FILE")]
@@ -461,18 +460,6 @@ pub struct ServeArgs {
     /// substitution after first contact but takes that first key on faith.
     #[arg(long, default_value = "/etc/burrow/mesh-pins")]
     pub mesh_pins: PathBuf,
-    /// Where this node accepts sandbox traffic forwarded with the cluster
-    /// token's prelude. This node's own edge splices into a guest directly and
-    /// does not go through it.
-    ///
-    /// Separate from the API port because it carries tenant traffic rather
-    /// than control calls, and guests are firewalled off it either way.
-    #[arg(long, default_value = "0.0.0.0:7072")]
-    pub sandbox_proxy_listen: std::net::SocketAddr,
-    /// Address a forwarder should use to reach the above. Defaults to the
-    /// advertised API host with the sandbox-proxy port substituted.
-    #[arg(long)]
-    pub advertise_sandbox_proxy: Option<String>,
     /// Serve an edge router on this node, so published ports on sandboxes
     /// *here* are reachable at `<port>-<sandbox-id>.<edge-domain>`. Unset
     /// disables it, which is the default, and a node without one has no
@@ -675,21 +662,6 @@ impl ServeArgs {
         };
         format!("{scheme}://{host}:{port}")
     }
-
-    fn sandbox_proxy_advertisement(&self) -> String {
-        if let Some(explicit) = &self.advertise_sandbox_proxy {
-            return explicit.clone();
-        }
-        let port = self.sandbox_proxy_listen.port();
-        match &self.advertise {
-            // The advertised API address names the host; only the port differs.
-            Some(advertised) => match advertised.rsplit_once(':') {
-                Some((host, _)) => format!("{host}:{port}"),
-                None => format!("{advertised}:{port}"),
-            },
-            None => self.sandbox_proxy_listen.to_string(),
-        }
-    }
 }
 
 /// The last word of what `<vmm> --version` prints on its first line, e.g.
@@ -806,7 +778,6 @@ fn local_node_info(args: &ServeArgs) -> anyhow::Result<NodeInfo> {
         cpu_overcommit: args.cpu_overcommit,
         total_mem_mib: sys.total_memory() / (1024 * 1024),
         hostname: sysinfo::System::host_name().unwrap_or_default(),
-        sandbox_proxy_address: args.sandbox_proxy_advertisement(),
         labels,
         // Filled in once the edge listener is actually serving: a URL naming a
         // router that never bound resolves nowhere.
@@ -2398,9 +2369,9 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     }
 
     // A node has no client-facing surface: everything on it is reached over the
-    // node-facing hop, from the orchestrator or from a peer node. So one secret
-    // guards all of it, in both directions: the orchestrator signs NodeService
-    // calls with it, and it carries the sandbox proxy prelude and registration.
+    // node-facing hop from the orchestrator. So one secret guards all of it,
+    // in both directions: the orchestrator signs NodeService calls with it, and
+    // the node registers with it.
     //
     // `--api-key` is the fallback only so the single-binary dev setup, where
     // one token is handed to everything, keeps working. Sharing the client key
@@ -2446,9 +2417,6 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             "no --node-token or --api-key configured: this node's API is UNAUTHENTICATED"
         );
     }
-    // What this node accepts is also what it presents to a peer's sandbox
-    // proxy, and what it joins the fleet with.
-    let cluster_token = tokens.first().cloned();
     sandboxes
         .metrics()
         .register(Arc::clone(&node_id), sandboxes.cold_boots());
@@ -2460,29 +2428,6 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         Arc::clone(&credentials),
         Arc::clone(&node_id),
     ));
-
-    // Accepts traffic forwarded for sandboxes on this node, behind the cluster
-    // token's prelude. Guests cannot reach it: the `tohost` chain admits only
-    // the resolver and the egress proxy, and drops everything else aimed at the
-    // host.
-    let sandbox_proxy = Arc::new(crate::sandboxproxy::SandboxProxy {
-        sandboxes: sandboxes.clone(),
-        cluster_token: cluster_token.clone(),
-    });
-    match tokio::net::TcpListener::bind(args.sandbox_proxy_listen).await {
-        Ok(listener) => {
-            tracing::info!(
-                listen = %args.sandbox_proxy_listen,
-                advertised = args.sandbox_proxy_advertisement(),
-                "sandbox proxy listening"
-            );
-            tokio::spawn(sandbox_proxy.serve(listener));
-        }
-        Err(err) => tracing::error!(
-            listen = %args.sandbox_proxy_listen, %err,
-            "sandbox proxy could not bind; forwarded sandbox traffic will be refused"
-        ),
-    }
 
     // The node's own edge, when the operator asked for one. Advertised to the
     // orchestrator only once it is serving, so a published port's URL never

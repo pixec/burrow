@@ -40,7 +40,6 @@ mod resizer;
 mod rfb;
 mod rootdisk;
 mod sandbox;
-mod sandboxproxy;
 mod serve;
 mod share;
 mod snapshot;

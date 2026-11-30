@@ -1,65 +1,15 @@
-//! What an edge router agrees on with the rest of the fleet: the hostname, the
-//! head, and the wire format of a forwarded connection.
+//! What an edge router agrees on with the rest of the fleet: the hostname and
+//! the head.
 //!
 //! A node's edge serves `<port>-<sandbox-id>.<domain>` for the sandboxes it
 //! holds. Hostname parsing, the request-head rewrite, trusted proxies and the
 //! bounds live here rather than in the daemon because the rewrite is what keeps
 //! a guest's idea of its caller honest, and because the hostname a caller is
 //! handed and the hostname a router parses must not be able to disagree.
-//!
-//! A forwarded connection has a wire format of its own. Its sender has to say
-//! which sandbox and which port, and prove it is allowed to ask, so it opens
-//! with one line before any of the client's own bytes:
-//!
-//! ```text
-//! BURROW/1 <token> <sandbox-id> <port>\n
-//! ```
-//!
-//! It lives here rather than in either daemon because both ends must agree on
-//! it exactly, and a format defined twice is a format that drifts.
 
 use std::net::IpAddr;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-
-pub struct Prelude<'a> {
-    pub token: &'a str,
-    pub sandbox_id: &'a str,
-    pub port: u16,
-}
-
-impl<'a> Prelude<'a> {
-    pub fn parse(line: &'a str) -> Option<Self> {
-        let mut parts = line.trim_end_matches(['\r', '\n']).split(' ');
-        if parts.next()? != "BURROW/1" {
-            return None;
-        }
-        let token = parts.next()?;
-        let sandbox_id = parts.next()?;
-        let port: u16 = parts.next()?.parse().ok()?;
-        // Extra fields mean a version mismatch, not something to guess at.
-        if parts.next().is_some() || sandbox_id.is_empty() || port == 0 {
-            return None;
-        }
-        Some(Self {
-            // "-" stands in for no token, because the prelude is
-            // space-separated and an empty field would be invisible.
-            token: if token == "-" { "" } else { token },
-            sandbox_id,
-            port,
-        })
-    }
-}
-
-/// Writes the prelude a forwarder sends. Kept here so both ends share one
-/// definition of the format.
-pub fn prelude_line(token: Option<&str>, sandbox_id: &str, port: u16) -> String {
-    let token = match token {
-        Some(token) if !token.is_empty() => token,
-        _ => "-",
-    };
-    format!("BURROW/1 {token} {sandbox_id} {port}\n")
-}
 
 /// The URL a published guest port answers on through the edge.
 ///
@@ -668,49 +618,6 @@ mod tests {
         assert!(sandbox_url(".", 80, "sbx_abc", 8000).is_none());
         assert!(sandbox_url("sandbox.local", 80, "", 8000).is_none());
         assert!(sandbox_url("sandbox.local", 80, "sbx_abc", 0).is_none());
-    }
-
-    #[test]
-    fn a_prelude_round_trips() {
-        let line = prelude_line(Some("secret"), "sbx_abc", 8000);
-        let parsed = Prelude::parse(&line).expect("should parse");
-        assert_eq!(parsed.token, "secret");
-        assert_eq!(parsed.sandbox_id, "sbx_abc");
-        assert_eq!(parsed.port, 8000);
-    }
-
-    #[test]
-    fn a_missing_token_round_trips_as_empty() {
-        let line = prelude_line(None, "sbx_abc", 80);
-        let parsed = Prelude::parse(&line).expect("should parse");
-        assert_eq!(parsed.token, "");
-        assert_eq!(parsed.sandbox_id, "sbx_abc");
-    }
-
-    #[test]
-    fn malformed_preludes_are_refused() {
-        for bad in [
-            "",
-            "BURROW/1",
-            "BURROW/1 tok",
-            "BURROW/1 tok sbx_a",
-            "BURROW/2 tok sbx_a 80",
-            "GET / HTTP/1.1",
-            "BURROW/1 tok sbx_a notaport",
-            "BURROW/1 tok sbx_a 0",
-            "BURROW/1 tok  80",
-            "BURROW/1 tok sbx_a 80 extra",
-            "BURROW/1 tok sbx_a 99999",
-        ] {
-            assert!(Prelude::parse(bad).is_none(), "{bad:?} should not parse");
-        }
-    }
-
-    #[test]
-    fn a_trailing_carriage_return_is_tolerated() {
-        let parsed = Prelude::parse("BURROW/1 tok sbx_a 80\r\n").expect("should parse");
-        assert_eq!(parsed.port, 80);
-        assert_eq!(parsed.sandbox_id, "sbx_a");
     }
 
     #[test]

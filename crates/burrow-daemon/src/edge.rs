@@ -8,7 +8,7 @@
 //! Sandboxes are node-pinned, so a node-scoped hostname stays correct for a
 //! sandbox's whole life and a client that resolves it lands where the sandbox
 //! already is. That is what makes this listener possible at all: there is no
-//! registry lookup, no forwarding prelude and no second hop, and a request for
+//! registry lookup and no second hop, and a request for
 //! a sandbox this node does not hold is a 404. A node serving no edge has no
 //! hostname routing, and its published ports are reachable at the node address
 //! alone.
@@ -79,8 +79,6 @@ impl NodeEdge {
         };
 
         let mut upstream = TcpStream::connect(guest).await?;
-        // No prelude: the sandbox proxy's one exists to name a sandbox to a
-        // node that has not resolved it. This end already has the guest.
         upstream.write_all(&forward.head).await?;
 
         tracing::debug!(
@@ -214,10 +212,8 @@ where
 /// Whether `guest_port` is one of a sandbox's published ports.
 ///
 /// `ports` is `(host_port, guest_port)` pairs, exactly as
-/// [`crate::sandbox::SandboxManager::list_ports`] returns them. Shared with
-/// [`crate::sandboxproxy`], which forwards traffic too and needs the same
-/// check.
-pub(crate) fn is_port_published(ports: &[burrow_net::PortMap], guest_port: u16) -> bool {
+/// [`crate::sandbox::SandboxManager::list_ports`] returns them.
+fn is_port_published(ports: &[burrow_net::PortMap], guest_port: u16) -> bool {
     ports
         .iter()
         .any(|port| port.guest_port == guest_port && port.protocol == burrow_net::Protocol::Tcp)

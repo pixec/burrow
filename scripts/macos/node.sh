@@ -36,7 +36,6 @@ exec env RUST_LOG="${RUST_LOG:-info}" \
   --orchestrator http://127.0.0.1:7070 \
   --listen 127.0.0.1:7171 --advertise host.lima.internal:7171 \
   --access-listen 127.0.0.1:7173 --access-advertise http://host.lima.internal:7173 \
-  --sandbox-proxy-listen 127.0.0.1:7172 \
   --node-id node_mac --label os=macos \
   --api-key dev-token --node-token dev-node-token \
   --guest-binary "$guest" \
