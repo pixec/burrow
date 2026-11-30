@@ -208,11 +208,42 @@ fn stamped(request: &guestpb::HandshakeRequest) -> guestpb::HandshakeRequest {
     }
 }
 
-/// The host clock, for the guest to step to if it has drifted from it.
-pub fn clock_request() -> guestpb::SyncClockRequest {
+/// The host clock as it goes out, and a step for the guest to take.
+pub fn clock_request(step_nanos: i64) -> guestpb::SyncClockRequest {
     guestpb::SyncClockRequest {
         host_time_unix_nanos: unix_nanos_now(),
+        step_nanos,
     }
+}
+
+/// How far apart the clocks must be for a step: a guest with a time daemon
+/// keeping its clock synchronised is left the smaller errors to slew away,
+/// since stepping under the daemon would only argue with it. Past the larger
+/// threshold one of the two clocks missed a sleep, and a daemon that slews
+/// would take days to make that up.
+const STEP_THRESHOLD_NANOS: i64 = 1_000_000_000;
+const DISCIPLINED_STEP_THRESHOLD_NANOS: i64 = 60 * 1_000_000_000;
+
+/// The step that brings a guest's clock to the host's, from a measurement
+/// that took `round_trip`: `None` while they are close enough.
+///
+/// The guest read its clock at some point in the round trip, so the offset
+/// is taken from its middle, and is out by at most half of it. A step is
+/// taken only when the clocks are apart past the threshold even at that
+/// error, so a request held up on its way never reads as drift.
+pub fn clock_step(
+    measured_nanos: i64,
+    round_trip: std::time::Duration,
+    is_disciplined: bool,
+) -> Option<i64> {
+    let half = i64::try_from(round_trip.as_nanos() / 2).unwrap_or(i64::MAX);
+    let offset = measured_nanos.saturating_sub(half);
+    let threshold = match is_disciplined {
+        true => DISCIPLINED_STEP_THRESHOLD_NANOS,
+        false => STEP_THRESHOLD_NANOS,
+    };
+    (offset.unsigned_abs().saturating_sub(half.unsigned_abs()) > threshold as u64)
+        .then(|| offset.saturating_neg())
 }
 
 fn unix_nanos_now() -> i64 {
@@ -671,6 +702,37 @@ async fn handshake_upgrading_once(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    const SEC: i64 = 1_000_000_000;
+
+    #[test]
+    fn a_clock_steps_only_past_the_threshold() {
+        let quick = Duration::from_millis(2);
+        assert_eq!(clock_step(0, quick, false), None);
+        assert_eq!(clock_step(SEC / 2, quick, false), None);
+        assert_eq!(clock_step(-3 * SEC, quick, false), Some(3 * SEC + 1_000_000));
+        assert_eq!(clock_step(5 * SEC, quick, true), None);
+        assert_eq!(clock_step(-900 * SEC, quick, true), Some(900 * SEC + 1_000_000));
+    }
+
+    /// A request held up on its way reads as the guest running ahead by as
+    /// long; that is not drift.
+    #[test]
+    fn a_slow_request_is_not_drift() {
+        assert_eq!(clock_step(10 * SEC, Duration::from_secs(11), false), None);
+        assert_eq!(clock_step(2 * SEC, Duration::from_millis(2500), false), None);
+        assert_eq!(
+            clock_step(-5 * SEC, Duration::from_secs(2), false),
+            Some(6 * SEC)
+        );
+    }
+
+    #[test]
+    fn extreme_offsets_do_not_overflow() {
+        assert_eq!(clock_step(i64::MIN, Duration::ZERO, false), Some(i64::MAX));
+        assert_eq!(clock_step(i64::MAX, Duration::ZERO, true), Some(-i64::MAX));
+        assert_eq!(clock_step(i64::MIN, Duration::MAX, false), None);
+    }
 
     #[test]
     fn a_generated_password_is_four_groups_with_every_class() {

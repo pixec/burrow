@@ -2380,26 +2380,31 @@ impl RunningSandbox {
             .is_some_and(|held| held.iter().any(|f| f == feature)))
     }
 
-    /// Steps the guest's clock to the node's if the two have drifted apart.
-    /// Not use. A guest still handshaking is left to its handshake, which
-    /// sets the clock itself.
+    /// Steps the guest's clock to the node's if the two have drifted apart,
+    /// measuring first and stepping in a second call. A guest still
+    /// handshaking is left to its handshake, which sets the clock itself.
     async fn sync_clock(&self) -> Result<(), Status> {
         if *self.handshake.borrow() != Handshake::Done {
             return Ok(());
         }
         let mut agent = self.reach_agent().await?;
-        let synced = agent
-            .sync_clock(guestconn::clock_request())
+        let sent = std::time::Instant::now();
+        let measured = agent
+            .sync_clock(guestconn::clock_request(0))
             .await?
             .into_inner();
-        if synced.is_stepped {
-            tracing::info!(
-                sandbox = self.id(),
-                offset_ms = synced.offset_nanos / 1_000_000,
-                is_disciplined = synced.is_disciplined,
-                "guest clock had drifted from the node's; stepped it"
-            );
-        }
+        let Some(step) =
+            guestconn::clock_step(measured.offset_nanos, sent.elapsed(), measured.is_disciplined)
+        else {
+            return Ok(());
+        };
+        agent.sync_clock(guestconn::clock_request(step)).await?;
+        tracing::info!(
+            sandbox = self.id(),
+            offset_ms = -step / 1_000_000,
+            is_disciplined = measured.is_disciplined,
+            "guest clock had drifted from the node's; stepped it"
+        );
         Ok(())
     }
 

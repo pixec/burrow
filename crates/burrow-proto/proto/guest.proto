@@ -22,10 +22,11 @@ service Guest {
   // booted as a resize helper shrinks the disk it was given instead. A macOS
   // guest grows or shrinks its boot APFS container, live.
   rpc RootDisk(RootDiskRequest) returns (RootDiskResponse);
-  // Steps the guest's wall clock to the host's once they are far enough
-  // apart. A handshake sets it, but a guest outlives what its clock does not:
-  // the host or the VM under it sleeping, a nested hypervisor pausing it, a
-  // paravirtual clock that does not catch up. The host calls it on a timer.
+  // Reports how far the guest's wall clock is from the host's, and steps it
+  // by what the host asks. A handshake sets it, but a guest outlives what its
+  // clock does not: the host or the VM under it sleeping, a nested hypervisor
+  // pausing it, a paravirtual clock that does not catch up. The host calls it
+  // on a timer, measuring first and stepping in a second call.
   rpc SyncClock(SyncClockRequest) returns (SyncClockResponse);
   // Mirrors the public Exec RPC. Deliberately a separate message set from
   // burrow.api.v1 so the guest protocol can version independently of the
@@ -643,11 +644,17 @@ message GuestResumeTiming {
 }
 
 message SyncClockRequest {
+  // The host's clock as it sent the request.
   int64 host_time_unix_nanos = 1;
+  // Steps the guest's clock by this much, after measuring, when not zero. A
+  // relative step does not depend on how long the request took to arrive,
+  // which a step to host_time_unix_nanos would.
+  int64 step_nanos = 2;
 }
 
 message SyncClockResponse {
-  // Guest minus host as the request arrived, before any step.
+  // Guest minus host_time_unix_nanos as the request arrived, before any
+  // step. It includes the request's time in transit.
   int64 offset_nanos = 1;
   bool is_stepped = 2;
   // Whether a time daemon in the guest had the clock synchronised, which
