@@ -9500,6 +9500,7 @@ impl SandboxManager {
         let layout = hypervisor.layout();
         let workdir = self.config.sandbox_dir(&id, hypervisor);
         let mut resources = policy.resources.clone().unwrap_or_default();
+        crate::macnode::default_shape(guest_os, &machine_dir, &mut resources)?;
         require_min_machine(&template, guest_os, crate::warm::Shape::wanted(&resources))?;
         // The disk this sandbox is provisioned: its root disk at the size
         // asked for, or a macOS guest's clone of its template's disk. Charged

@@ -24,6 +24,33 @@ pub fn is_macos(guest_os: GuestOs) -> bool {
     guest_os == GuestOs::MacOs
 }
 
+/// Gives a macOS create that leaves its vCPUs or memory unset the minimum
+/// the machine in `machine_dir` was installed with, rather than the node's
+/// Linux-sized default, which no macOS boots in.
+pub fn default_shape(
+    guest_os: GuestOs,
+    machine_dir: &Path,
+    resources: &mut common::ResourcePolicy,
+) -> Result<(), Status> {
+    if !is_macos(guest_os) || (resources.vcpus != 0 && resources.mem_mib != 0) {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let requirements = burrow_vmm::vz::Requirements::read(machine_dir)
+            .map_err(|err| Status::failed_precondition(format!("macOS machine: {err}")))?;
+        if resources.vcpus == 0 {
+            resources.vcpus = requirements.min_vcpus;
+        }
+        if resources.mem_mib == 0 {
+            resources.mem_mib = requirements.min_mem_mib;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = machine_dir;
+    Ok(())
+}
+
 /// The writable disk of a macOS guest, which has no scratch image.
 pub fn disk_file(guest_os: GuestOs) -> Option<&'static str> {
     #[cfg(target_os = "macos")]
