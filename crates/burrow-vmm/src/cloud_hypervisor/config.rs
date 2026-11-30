@@ -105,26 +105,28 @@ fn nic(net: &crate::NetSpec) -> Value {
 /// Gives the NIC its limiters, the receive queue the guest's ingress and the
 /// transmit queue its egress, under keys the node's build of Cloud Hypervisor
 /// reads (deploy/cloud-hypervisor), its own `rate_limiter_config` putting one
-/// limit on both.
+/// limit on both. An unlimited direction takes a limiter with no bucket,
+/// which [`net_rate_limiter`] can fill while the guest runs.
 fn limit(nic: &mut Value, bandwidth: &burrow_common::bandwidth::Bandwidth) {
-    let Some(nic) = nic.as_object_mut() else {
-        return;
-    };
-    for (key, limit) in [
-        ("rx_rate_limiter_config", &bandwidth.ingress),
-        ("tx_rate_limiter_config", &bandwidth.egress),
-    ] {
-        match limit.bucket() {
-            Some((size, refill_time)) => {
-                nic.insert(
-                    key.into(),
-                    json!({ "bandwidth": { "size": size, "refill_time": refill_time } }),
-                );
-            }
-            None => {
-                nic.remove(key);
-            }
+    if let Some(nic) = nic.as_object_mut() {
+        nic.insert(
+            "rx_rate_limiter_config".into(),
+            net_rate_limiter(&bandwidth.ingress),
+        );
+        nic.insert(
+            "tx_rate_limiter_config".into(),
+            net_rate_limiter(&bandwidth.egress),
+        );
+    }
+}
+
+/// One direction's `rate_limiter_config`: a bucket where it is limited.
+pub(crate) fn net_rate_limiter(limit: &burrow_common::bandwidth::Limit) -> Value {
+    match limit.bucket() {
+        Some((size, refill_time)) => {
+            json!({ "bandwidth": { "size": size, "refill_time": refill_time } })
         }
+        None => json!({}),
     }
 }
 
@@ -422,6 +424,8 @@ mod tests {
                 "offload_csum": true,
                 "offload_tso": true,
                 "offload_ufo": true,
+                "rx_rate_limiter_config": {},
+                "tx_rate_limiter_config": {},
             }])
         );
         assert_eq!(
@@ -670,7 +674,8 @@ mod tests {
 
     /// A restore takes the restoring sandbox's limits, whatever the snapshot
     /// was taken with: a warm snapshot has none, and a fork's source may have
-    /// had others.
+    /// had others. An unlimited NIC keeps limiters with no bucket, to fill
+    /// while it runs.
     #[test]
     fn a_restore_takes_its_own_limits() {
         let mut snapshot = vm_config(&spec(), &config(), "aarch64").unwrap();
@@ -683,8 +688,8 @@ mod tests {
         );
         let unlimited = spec();
         retarget(&mut snapshot, &unlimited).unwrap();
-        assert!(snapshot["net"][0].get("rx_rate_limiter_config").is_none());
-        assert!(snapshot["net"][0].get("tx_rate_limiter_config").is_none());
+        assert_eq!(snapshot["net"][0]["rx_rate_limiter_config"], json!({}));
+        assert_eq!(snapshot["net"][0]["tx_rate_limiter_config"], json!({}));
     }
 
     fn disk_limited() -> burrow_common::diskio::DiskIo {

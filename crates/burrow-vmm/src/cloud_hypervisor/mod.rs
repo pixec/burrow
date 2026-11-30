@@ -596,6 +596,23 @@ impl Machine for ChVm {
             .await
     }
 
+    /// Gives the NIC's receive and transmit limiters new buckets.
+    async fn set_bandwidth(
+        &mut self,
+        bandwidth: &burrow_common::bandwidth::Bandwidth,
+    ) -> Result<()> {
+        self.api
+            .put(
+                "/api/v1/vm.update-net-rate-limiter",
+                &json!({
+                    "id": config::NET_ID,
+                    "rx_rate_limiter_config": config::net_rate_limiter(&bandwidth.ingress),
+                    "tx_rate_limiter_config": config::net_rate_limiter(&bandwidth.egress),
+                }),
+            )
+            .await
+    }
+
     /// Gives every disk the VM has, attached at boot or since, new buckets.
     async fn set_disk_io(&mut self, disk_io: &burrow_common::diskio::DiskIo) -> Result<()> {
         let info: Value = self.api.get_json("/api/v1/vm.info").await?;

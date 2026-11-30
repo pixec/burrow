@@ -6681,40 +6681,34 @@ impl SandboxManager {
     }
 
     /// Changes a sandbox's network bandwidth limits: on its running VM's NIC
-    /// at once where the hypervisor can, otherwise for its VM's next start or
-    /// restore, which describes the NIC from the record.
+    /// at once, otherwise for its VM's next start or restore, which describes
+    /// the NIC from the record.
     pub async fn update_bandwidth(
         &self,
         sandbox_id: &str,
         requested: common::BandwidthPolicy,
-    ) -> Result<(common::Sandbox, ResourceChange, String), Status> {
+    ) -> Result<(common::Sandbox, ResourceChange), Status> {
         self.require_settled(sandbox_id)?;
         let sandbox = self.get(sandbox_id).await?;
         let current = crate::bandwidth::of(sandbox.base_record.lock().unwrap().policy.as_ref());
         let resolved = self.config.bandwidth.update(&requested, current)?;
         let next = crate::bandwidth::limits(Some(&resolved));
         if next == current {
-            return Ok((sandbox.record(), ResourceChange::Unchanged, String::new()));
+            return Ok((sandbox.record(), ResourceChange::Unchanged));
         }
         let mut slot = sandbox.vm.lock().await;
-        let (change, reason) = match slot.as_mut() {
+        let change = match slot.as_mut() {
             Some(_) if sandbox.hypervisor == Hypervisor::Vz => {
                 self.usernets.set_bandwidth(sandbox_id, next);
-                (ResourceChange::Live, String::new())
+                ResourceChange::Live
             }
-            Some(vm) if vm.capabilities().is_live_bandwidth_supported => {
+            Some(vm) => {
                 vm.set_bandwidth(&next).await.map_err(|err| {
                     Status::internal(format!("the VMM refused the new limits: {err}"))
                 })?;
-                (ResourceChange::Live, String::new())
+                ResourceChange::Live
             }
-            Some(_) => (
-                ResourceChange::Pending,
-                "Cloud Hypervisor cannot change a running VM's limits; the sandbox takes them \
-                 when its VM next starts or resumes"
-                    .to_string(),
-            ),
-            None => (ResourceChange::NextBoot, String::new()),
+            None => ResourceChange::NextBoot,
         };
         if let Some(net) = sandbox.spec.lock().unwrap().devices.net.as_mut() {
             net.bandwidth = next;
@@ -6735,7 +6729,7 @@ impl SandboxManager {
             change = change.as_str_name(),
             "bandwidth limits updated"
         );
-        Ok((sandbox.record(), change, reason))
+        Ok((sandbox.record(), change))
     }
 
     /// Changes a sandbox's disk I/O limits: on every drive of its running VM

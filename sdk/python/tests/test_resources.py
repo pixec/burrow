@@ -233,8 +233,7 @@ def test_a_bandwidth_update_sends_only_the_direction_it_names(transport, sandbox
                     )
                 ),
             ),
-            change=api_pb2.RESOURCE_CHANGE_PENDING,
-            reason="next start",
+            change=api_pb2.RESOURCE_CHANGE_LIVE,
         ),
     )
     updated = sandbox.update_bandwidth(egress=BandwidthLimit(bytes_per_sec=12_500_000))
@@ -243,7 +242,7 @@ def test_a_bandwidth_update_sends_only_the_direction_it_names(transport, sandbox
     assert request.egress.bytes_per_sec == 12_500_000
     assert not request.egress.HasField("burst_bytes")
     assert not request.HasField("ingress")
-    assert updated == BandwidthUpdate(change="pending", reason="next start")
+    assert updated == BandwidthUpdate(change="live")
     assert sandbox.policy.bandwidth.egress.burst_bytes == 1_250_000
 
 

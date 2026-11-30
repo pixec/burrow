@@ -1270,7 +1270,7 @@ impl NodeService for NodeApi {
         if req.egress.is_none() && req.ingress.is_none() {
             return Err(Status::invalid_argument("name egress, ingress or both"));
         }
-        let (sandbox, change, reason) = self
+        let (sandbox, change) = self
             .sandboxes
             .update_bandwidth(
                 &req.sandbox_id,
@@ -1283,7 +1283,6 @@ impl NodeService for NodeApi {
         Ok(Response::new(api::UpdateBandwidthResponse {
             sandbox: Some(redact_secrets(sandbox)),
             change: change as i32,
-            reason,
         }))
     }
 

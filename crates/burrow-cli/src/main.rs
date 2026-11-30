@@ -858,9 +858,8 @@ enum ConfigCommand {
     },
     /// Change a sandbox's network bandwidth limits. A flag you leave out is
     /// left as it is, except that a rate without a burst takes the default
-    /// burst for that rate. A running Firecracker or macOS sandbox takes the
-    /// change at once; a running Cloud Hypervisor sandbox when its VM next
-    /// starts or resumes. Above the node's maximum is refused.
+    /// burst for that rate. A running sandbox takes the change at once. Above
+    /// the node's maximum is refused.
     Bandwidth {
         id: String,
         #[command(flatten)]
@@ -3183,7 +3182,6 @@ async fn main() -> anyhow::Result<()> {
             let when = match api::ResourceChange::try_from(updated.change).unwrap_or_default() {
                 api::ResourceChange::Unchanged => "unchanged",
                 api::ResourceChange::Live => "live",
-                api::ResourceChange::Pending => "pending",
                 _ => "when it next runs",
             };
             println!(
@@ -3192,9 +3190,6 @@ async fn main() -> anyhow::Result<()> {
                 bandwidth_text(bandwidth.egress.as_ref()),
                 bandwidth_text(bandwidth.ingress.as_ref()),
             );
-            if !updated.reason.is_empty() {
-                println!("{}", updated.reason);
-            }
         }
         Command::Config(ConfigCommand::DiskIo { id, disk_io }) => {
             let Some(policy) = disk_io.policy() else {

@@ -49,8 +49,7 @@ service Burrow {
   // allows, while it is shut down otherwise, and refused field by field with
   // the reason where neither can be done.
   rpc UpdateResources(UpdateResourcesRequest) returns (UpdateResourcesResponse);
-  // Change a sandbox's network bandwidth limits: live under Firecracker, and
-  // when its VM next starts or resumes under Cloud Hypervisor.
+  // Change a sandbox's network bandwidth limits, live on a running sandbox.
   rpc UpdateBandwidth(UpdateBandwidthRequest) returns (UpdateBandwidthResponse);
   // Change a sandbox's disk I/O limits, live on a running sandbox.
   rpc UpdateDiskIo(UpdateDiskIoRequest) returns (UpdateDiskIoResponse);
@@ -982,15 +981,11 @@ message UpdateBandwidthRequest {
   burrow.common.v1.BandwidthLimit ingress = 3;
 }
 
-// `change` is LIVE for a running Firecracker or macOS sandbox, NEXT_BOOT for
-// one that is not running, and PENDING for a running Cloud Hypervisor sandbox, whose
-// VMM cannot change a limit while it runs: `sandbox.policy.bandwidth` holds
-// the new limits from now on, and its VM takes them when it next starts or
-// resumes. `reason` says so.
+// `change` is LIVE for a running sandbox and NEXT_BOOT for one that is not
+// running, whose VM takes the limits when it next starts or resumes.
 message UpdateBandwidthResponse {
   burrow.common.v1.Sandbox sandbox = 1;
   ResourceChange change = 2;
-  string reason = 3;
 }
 
 // Changes a sandbox's disk I/O limits. An absent field is left as it is,

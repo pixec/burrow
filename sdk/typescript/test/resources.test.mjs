@@ -196,14 +196,13 @@ test("a bandwidth update sends only the direction it names", async () => {
       state: "SANDBOX_STATE_RUNNING",
       policy: { bandwidth: { egress: { bytesPerSec: 12500000, burstBytes: 1250000 } } },
     },
-    change: "RESOURCE_CHANGE_PENDING",
-    reason: "next start",
+    change: "RESOURCE_CHANGE_LIVE",
   });
   const updated = await sandbox.updateBandwidth({ egress: { bytesPerSec: 12_500_000 } });
   assert.equal(calls[0].method, "UpdateBandwidth");
   assert.deepEqual(calls[0].request.egress, { bytesPerSec: 12_500_000, burstBytes: undefined });
   assert.equal(calls[0].request.ingress, undefined);
-  assert.deepEqual(updated, { change: "pending", reason: "next start" });
+  assert.deepEqual(updated, { change: "live" });
   assert.deepEqual(sandbox.info.policy.bandwidth.egress, {
     bytesPerSec: 12_500_000,
     burstBytes: 1_250_000,

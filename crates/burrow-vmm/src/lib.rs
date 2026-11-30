@@ -404,8 +404,8 @@ impl Vm {
         dispatch!(self, vm => vm.throttled().await)
     }
 
-    /// Gives the running guest's NIC new token buckets. Only where
-    /// [`Capabilities::is_live_bandwidth_supported`].
+    /// Gives the running guest's NIC new token buckets. A vz guest's buckets
+    /// are in the node's network stack instead.
     pub async fn set_bandwidth(
         &mut self,
         bandwidth: &burrow_common::bandwidth::Bandwidth,

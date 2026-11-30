@@ -1135,10 +1135,8 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         is left as it is, except that a rate without a burst takes the default
         burst for that rate.
 
-        A running Firecracker or macOS sandbox takes the change at once
-        ("live"); a running Cloud Hypervisor sandbox when its VM next starts or
-        resumes ("pending", with the reason). A value above the node's maximum
-        raises `invalid_argument`.
+        A running sandbox takes the change at once ("live"). A value above
+        the node's maximum raises `invalid_argument`.
 
         ```python
         sandbox.update_bandwidth(egress={"bytes_per_sec": 12_500_000})
@@ -1161,8 +1159,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         if raw.HasField("sandbox"):
             self._info = _to_sandbox_info(raw.sandbox)
         return BandwidthUpdate(
-            change=label(api_pb2.ResourceChange, raw.change, "RESOURCE_CHANGE_"),
-            reason=raw.reason,
+            change=label(api_pb2.ResourceChange, raw.change, "RESOURCE_CHANGE_")
         )
 
     def update_disk_io(

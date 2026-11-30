@@ -46,7 +46,6 @@ impl HypervisorExt for Hypervisor {
                 guest_oses: &[GuestOs::Linux],
                 is_warm_pool_supported: true,
                 is_tap_networked: true,
-                is_live_bandwidth_supported: true,
                 is_disk_io_limited: true,
                 is_live_disk_growth_supported: true,
                 is_vcpu_hotplug_supported: false,
@@ -74,9 +73,6 @@ impl HypervisorExt for Hypervisor {
                 },
                 is_warm_pool_supported: true,
                 is_tap_networked: true,
-                // A limiter's config is read when the NIC is created, and
-                // the API offers no way to change it after.
-                is_live_bandwidth_supported: false,
                 // Every disk is given a limiter, whose buckets Burrow's build
                 // changes in place.
                 is_disk_io_limited: true,
@@ -102,9 +98,6 @@ impl HypervisorExt for Hypervisor {
                 // restores into only one running machine at a time.
                 is_warm_pool_supported: false,
                 is_tap_networked: false,
-                // The node's userspace stack on the other end of the NIC's
-                // socket pair holds the buckets.
-                is_live_bandwidth_supported: true,
                 is_disk_io_limited: false,
                 is_live_disk_growth_supported: false,
                 is_vcpu_hotplug_supported: false,
@@ -163,10 +156,6 @@ pub struct Capabilities {
     /// The guest's NIC is a host tap, which the node's firewall polices. A
     /// backend without one has no network until it is given its own.
     pub is_tap_networked: bool,
-    /// A running guest's NIC can be given new buckets, with
-    /// [`crate::Vm::set_bandwidth`] or, for vz, in the node's stack. Without
-    /// it a change waits for the VM's next start or restore.
-    pub is_live_bandwidth_supported: bool,
     /// Each drive takes a token bucket on bytes and one on requests
     /// ([`crate::Devices::disk_io`]), which a running guest's drives can be
     /// given anew ([`crate::Vm::set_disk_io`]).

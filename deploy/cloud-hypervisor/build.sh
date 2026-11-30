@@ -2,7 +2,7 @@
 # Builds Cloud Hypervisor with Burrow's display device, a rate limiter of its
 # own on each direction of a NIC, and token buckets that keep the part of a
 # token a refill computes, so a disk's request limit reaches its rate, and
-# an API call that changes a running disk's limiter.
+# API calls that change a running disk's limiter and a running NIC's.
 #
 #   build.sh SOURCE DISPLAY OUT
 #

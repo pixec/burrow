@@ -482,14 +482,11 @@ export interface BandwidthPolicy {
 export interface UpdateBandwidthOptions extends CallOptions, BandwidthOptions {}
 
 /**
- * What {@link Sandbox.updateBandwidth} did: `live` on a running Firecracker
- * or macOS sandbox, `next_boot` on one that is not running, `pending` on a running
- * Cloud Hypervisor sandbox, which takes the limits when its VM next starts or
- * resumes, or `unchanged`.
+ * What {@link Sandbox.updateBandwidth} did: `live` on a running sandbox,
+ * `next_boot` on one that is not running, or `unchanged`.
  */
 export interface BandwidthUpdate {
   change: ResourceChange;
-  reason: string;
 }
 
 /**

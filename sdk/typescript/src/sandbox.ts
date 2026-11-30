@@ -1733,10 +1733,8 @@ export class Sandbox {
    * left as it is, except that a rate without a burst takes the default burst
    * for that rate.
    *
-   * A running Firecracker or macOS sandbox takes the change at once (`live`);
-   * a running Cloud Hypervisor sandbox when its VM next starts or resumes
-   * (`pending`, with the reason). A value above the node's maximum throws
-   * `invalid_argument`.
+   * A running sandbox takes the change at once (`live`). A value above the
+   * node's maximum throws `invalid_argument`.
    *
    * ```ts
    * await sandbox.updateBandwidth({ egress: { bytesPerSec: 12_500_000 } });
@@ -1751,10 +1749,7 @@ export class Sandbox {
       options,
     );
     if (raw.sandbox) this.info = toSandboxInfo(raw.sandbox);
-    return {
-      change: enumOf(raw.change, "RESOURCE_CHANGE_", RESOURCE_CHANGES),
-      reason: raw.reason ?? "",
-    };
+    return { change: enumOf(raw.change, "RESOURCE_CHANGE_", RESOURCE_CHANGES) };
   }
 
   /**
