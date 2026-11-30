@@ -93,16 +93,24 @@ jobs:
   # built (deploy/<vmm>/build.sh). The build fails unless the binary reports
   # the version the series names. The guest kernel likewise, which fails
   # unless its committed configuration resolves unchanged
-  # (deploy/kernel/build.sh). The layer cache makes a run whose inputs did not
-  # change a cache hit.
+  # (deploy/kernel/build.sh). Each architecture builds natively on a runner
+  # of its own kind. The layer cache makes a run whose inputs did not change a
+  # cache hit, and the release workflow builds the node image from the same
+  # scopes, so a release recompiles only what main has not built.
   hypervisors:
     needs: hypervisor-changes
     if: needs.hypervisor-changes.outputs.changed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         stage: [firecracker, cloud-hypervisor, kernel]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -114,9 +122,10 @@ jobs:
           context: .
           file: deploy/node.Dockerfile
           target: ${{ matrix.stage }}
+          platforms: linux/${{ matrix.arch }}
           push: false
-          cache-from: type=gha,scope=hypervisor-${{ matrix.stage }}
-          cache-to: type=gha,mode=max,scope=hypervisor-${{ matrix.stage }}
+          cache-from: type=gha,scope=hypervisor-${{ matrix.stage }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=hypervisor-${{ matrix.stage }}-${{ matrix.arch }}
 
   # The Python SDK additionally commits code generated from its proto copies,
   # so there are two ways to drift: the copies, checked above, and the
