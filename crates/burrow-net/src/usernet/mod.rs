@@ -44,10 +44,10 @@
 //! | `Host` (the resolver, gateway ping) | answered in the stack | `tohost` accept |
 //! | `Deny` | reset (TCP) or dropped (UDP), audited | chain drop |
 //!
-//! The node's own addresses and loopback are denied like the control plane,
-//! because a flow from here is dialled from the node: on Linux the same
-//! packets meet the host input chain, which admits nothing but the gateway's
-//! services.
+//! The node's own addresses, loopback and the unspecified address (which a
+//! host socket dials as the node) are denied like the control plane, because
+//! a flow from here is dialled from the node: on Linux the same packets meet
+//! the host input chain, which admits nothing but the gateway's services.
 //!
 //! The policy is a [`watch`] channel; a new value applies to the next flow,
 //! and a direct flow the new policy denies is reset there and then, the way

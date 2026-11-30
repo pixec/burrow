@@ -546,7 +546,8 @@ pub struct NodeDenials {
     /// This node's own addresses. On Linux a packet for one is delivered
     /// locally and meets the host input chain, which admits nothing but the
     /// gateway's services; a userspace stack dials outward from the node, so
-    /// it must refuse these itself, loopback included.
+    /// it must refuse these itself, loopback included, and the unspecified
+    /// address, which a host socket dials as one of the node's own.
     pub node: Vec<IpAddr>,
     /// The fleet's sandbox addresses, which open mode reaches no further into
     /// than its peers.
@@ -555,7 +556,7 @@ pub struct NodeDenials {
 
 impl NodeDenials {
     fn is_node(&self, address: IpAddr) -> bool {
-        address.is_loopback() || self.node.contains(&address)
+        address.is_loopback() || address.is_unspecified() || self.node.contains(&address)
     }
 }
 

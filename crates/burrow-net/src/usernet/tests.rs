@@ -1611,3 +1611,22 @@ async fn sandboxes_on_two_nodes_reach_each_other_over_the_mesh() {
     let syn = alpha.recv_tcp(WAIT).await.expect("the syn");
     assert!(syn.syn && syn.seq == 3);
 }
+
+#[tokio::test]
+async fn the_unspecified_address_is_the_node() {
+    let mut guest = Guest::attach(policy(NetworkMode::Open, &[], &[], &[])).await;
+    let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    guest
+        .send_udp((GUEST, 6100), (Ipv4Addr::UNSPECIFIED, port), b"datagram")
+        .await;
+    guest
+        .audited(|e| e.port == port && e.reason == "destination is this node")
+        .await;
+    let mut buf = [0u8; 64];
+    assert!(
+        tokio::time::timeout(QUIET, listener.recv_from(&mut buf))
+            .await
+            .is_err()
+    );
+}
