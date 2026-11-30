@@ -56,6 +56,30 @@ pub fn capacity_millis(cores: u32, overcommit: f64) -> u64 {
     (f64::from(cores) * 1000.0 * ratio).floor() as u64
 }
 
+/// The metadata a node's refusal carries when CPU is what it ran out of, so
+/// the orchestrator tells it apart from other `RESOURCE_EXHAUSTED` answers.
+const REFUSAL_KEY: &str = "burrow-refused";
+const REFUSAL_CPU: &str = "cpu";
+
+/// A `RESOURCE_EXHAUSTED` saying the node has no CPU left to admit.
+pub fn cpu_refusal(message: String) -> tonic::Status {
+    let mut status = tonic::Status::resource_exhausted(message);
+    status.metadata_mut().insert(
+        REFUSAL_KEY,
+        tonic::metadata::MetadataValue::from_static(REFUSAL_CPU),
+    );
+    status
+}
+
+/// Whether `status` is a node's [`cpu_refusal`].
+pub fn is_cpu_refusal(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::ResourceExhausted
+        && status
+            .metadata()
+            .get(REFUSAL_KEY)
+            .is_some_and(|value| value == REFUSAL_CPU)
+}
+
 /// `--cpu-overcommit`: a factor from [`MIN_OVERCOMMIT`] to [`MAX_OVERCOMMIT`].
 pub fn parse_overcommit(text: &str) -> Result<f64, String> {
     let value: f64 = text
@@ -190,6 +214,17 @@ pub fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mark travels in the trailers, so the orchestrator still sees it
+    /// on the node's answer.
+    #[test]
+    fn a_cpu_refusal_is_told_apart_after_the_wire() {
+        let sent = cpu_refusal("full".into()).into_http::<()>();
+        let heard = tonic::Status::from_header_map(sent.headers()).unwrap();
+        assert!(is_cpu_refusal(&heard));
+        assert_eq!(heard.message(), "full");
+        assert!(!is_cpu_refusal(&tonic::Status::resource_exhausted("full")));
+    }
 
     #[test]
     fn capacity_is_cores_times_the_overcommit() {

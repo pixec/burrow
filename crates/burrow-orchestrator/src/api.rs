@@ -1890,6 +1890,288 @@ impl ApiService {
         Ok(adopted)
     }
 
+    /// Resumes or starts a placed sandbox on its node. A node that refuses
+    /// for want of CPU, which only one running `--cpu-suspend-release` does,
+    /// has the sandbox moved to a node with room and woken there, once.
+    async fn wake(&self, id: &str, wake: Wake) -> Result<common::Sandbox, Status> {
+        let node = self.placed_on(id).await?;
+        let admitted = self.0.admission.admit(&node).await;
+        let mut client = self.client_on(&node, id).await?;
+        let refused = match wake.send(&mut client, id).await {
+            Ok(sandbox) => {
+                self.0.sandboxes.update(sandbox.clone()).await;
+                return Ok(sandbox);
+            }
+            Err(err) if burrow_common::cpu::is_cpu_refusal(&err) => err,
+            Err(err) => return Err(err),
+        };
+        drop(admitted);
+        let gate = Arc::clone(
+            self.0
+                .relocating
+                .lock()
+                .unwrap()
+                .entry(id.to_string())
+                .or_default(),
+        );
+        let held = gate.lock().await;
+        let woken = self
+            .wake_elsewhere(id, &node, &mut client, wake, refused)
+            .await;
+        drop(held);
+        let mut relocating = self.0.relocating.lock().unwrap();
+        if Arc::strong_count(&gate) == 2 {
+            relocating.remove(id);
+        }
+        woken
+    }
+
+    /// Moves a sandbox `node` refused to wake for want of CPU to a node with
+    /// room, which wakes it as it takes it up. Anything that keeps it on
+    /// `node` answers with the refusal and the reason.
+    async fn wake_elsewhere(
+        &self,
+        id: &str,
+        node: &str,
+        client: &mut NodeClient,
+        wake: Wake,
+        refused: Status,
+    ) -> Result<common::Sandbox, Status> {
+        let (current, generation) = self.0.sandboxes.placed(id).await?;
+        if current.node_id != node {
+            // Another call moved it while this one waited for the gate.
+            if current.node_id.is_empty() {
+                return self.adopt(current, "", HashMap::new()).await;
+            }
+            if current.state == common::SandboxState::Running as i32 {
+                return Ok(current);
+            }
+            let (mut client, _admitted) = self.admitted_node_for(id).await?;
+            let sandbox = wake.send(&mut client, id).await?;
+            self.0.sandboxes.update(sandbox.clone()).await;
+            return Ok(sandbox);
+        }
+        let stays = |why: String| {
+            Status::resource_exhausted(format!(
+                "node {node}: {}; it cannot move to another node: {why}",
+                refused.message()
+            ))
+        };
+        if current.state == common::SandboxState::Stopped as i32
+            && current.hypervisor != Hypervisor::Vz.as_str()
+        {
+            return Err(stays(format!(
+                "sandbox {id} is stopped, and only a suspended sandbox carries its state \
+                 through the object store"
+            )));
+        }
+        let published: Vec<String> = client
+            .list_ports(nodepb::NodeSandboxRef {
+                sandbox_id: id.to_string(),
+            })
+            .await
+            .map_err(|err| stays(format!("listing its published ports: {}", err.message())))?
+            .into_inner()
+            .ports
+            .iter()
+            .map(|port| port.guest_port.to_string())
+            .collect();
+        if !published.is_empty() {
+            return Err(stays(format!(
+                "sandbox {id} publishes port {}, which stays on node {node}",
+                published.join(", ")
+            )));
+        }
+        let started = std::time::Instant::now();
+        match self
+            .move_placed(current, generation, "", HashMap::new(), false)
+            .await
+        {
+            Ok(moved) => {
+                tracing::info!(
+                    sandbox = id,
+                    from = node,
+                    to = moved.node_id,
+                    ms = started.elapsed().as_millis() as u64,
+                    "moved a sandbox its node had no CPU to wake"
+                );
+                Ok(moved)
+            }
+            Err(MoveFailure::Refused(err)) => Err(stays(err.message().to_string())),
+            Err(MoveFailure::Failed(err)) => Err(Status::new(
+                err.code(),
+                format!(
+                    "node {node}: {}; moving it to another node failed: {}",
+                    refused.message(),
+                    err.message()
+                ),
+            )),
+        }
+    }
+
+    /// Moves `current`, which the store has on its node at `generation`, to
+    /// `node_id`, or wherever placement finds room for it when that is empty,
+    /// never back onto the node it leaves.
+    async fn move_placed(
+        &self,
+        mut current: common::Sandbox,
+        generation: i64,
+        node_id: &str,
+        node_labels: HashMap<String, String>,
+        is_cpuset_dropped: bool,
+    ) -> Result<common::Sandbox, MoveFailure> {
+        let id = current.id.clone();
+        let before = current.clone();
+        if is_cpuset_dropped {
+            drop_cpuset(&mut current);
+        }
+        let source = current.node_id.clone();
+        if node_id == source {
+            return Err(Status::invalid_argument(format!(
+                "sandbox {id} is already on node {source}"
+            ))
+            .into());
+        }
+        if current.hypervisor == Hypervisor::Vz.as_str()
+            && current.state == common::SandboxState::Suspended as i32
+        {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {id} is suspended, and a macOS guest's saved memory restores only on \
+                 the Mac that wrote it; resume it, or shut it down, and move its disk"
+            ))
+            .into());
+        }
+        // Refused before anything is suspended: a volume follows the
+        // sandbox only through the object store.
+        let mounts: Vec<String> = current
+            .policy
+            .iter()
+            .flat_map(|p| p.volumes.iter())
+            .filter(|mount| !mount.is_tmpfs)
+            .map(|mount| mount.volume.clone())
+            .collect();
+        let written: Vec<String> = current
+            .policy
+            .iter()
+            .flat_map(|p| p.volumes.iter())
+            .filter(|mount| !mount.is_tmpfs && !mount.is_read_only)
+            .map(|mount| mount.volume.clone())
+            .collect();
+        for name in &mounts {
+            if !self.volume(name).await.is_some_and(|v| v.is_durable) {
+                return Err(Status::failed_precondition(format!(
+                    "sandbox {id} mounts volume {name}, which is not in the object store and \
+                     cannot follow it"
+                ))
+                .into());
+            }
+        }
+        self.require_unpinned(&id).await?;
+        let info = self.0.nodes.info(&source).unwrap_or_default();
+        if current.arch.is_empty() {
+            current.hypervisor_version =
+                crate::registry::version_of(&info, &current.hypervisor).to_string();
+            current.arch = info.arch.clone();
+        }
+        // The move suspends it here, so its memory is written on this CPU.
+        current.cpu = info.cpu;
+        // The destination is chosen before anything is suspended, so a move
+        // that has nowhere to go leaves the sandbox running where it is.
+        let subject = format!("sandbox {id}");
+        let root = current.inspection_root_fingerprint.clone();
+        let placed = if node_id.is_empty() {
+            let want = self.adoption_placement(&current, node_labels.clone());
+            let mut excluded = self.other_roots(&subject, &root, Some(&source))?;
+            excluded.insert(source.clone());
+            let target = self
+                .place_avoiding(&want, excluded)
+                .await
+                .map_err(placement_status)?;
+            let guard = self.place_guard(&target, &want);
+            Some((target, guard))
+        } else if self.0.nodes.endpoint(node_id).is_none() {
+            return Err(Status::unavailable(format!("node {node_id} is unreachable")).into());
+        } else {
+            // Checked here, before the source lets go: the adoption below
+            // would refuse the same node only once nothing held the sandbox.
+            let want = self.adoption_placement(&current, node_labels.clone());
+            self.require_restorer(node_id, &id, &want)?;
+            self.require_labels(node_id, &want.node_labels)?;
+            self.require_inspection_root(node_id, &subject, &root)?;
+            None
+        };
+        let target = placed
+            .as_ref()
+            .map_or_else(|| node_id.to_string(), |(target, _)| target.clone());
+        let (mut client, admitted) = self.admitted_node_for(&id).await?;
+        self.0.sandboxes.mark_releasing(&before, generation).await?;
+        let released = match client
+            .release_sandbox(nodepb::NodeSandboxRef {
+                sandbox_id: id.clone(),
+            })
+            .await
+        {
+            Ok(released) => released.into_inner(),
+            Err(err) => {
+                // The source kept it, or may have: put the record back, and
+                // let its listings settle which.
+                if is_outcome_unknown(&err) {
+                    return Err(MoveFailure::Failed(err));
+                }
+                self.0
+                    .sandboxes
+                    .settle(before, generation)
+                    .await
+                    .map_err(MoveFailure::Failed)?;
+                return Err(MoveFailure::Refused(err));
+            }
+        };
+        // A hand back is admitted to the source again.
+        drop(admitted);
+        for name in &written {
+            if self
+                .0
+                .volumes
+                .get(name)
+                .is_some_and(|volume| volume.node_id == source)
+            {
+                self.0.volumes.release(name);
+            }
+        }
+        let mut released = common::Sandbox {
+            node_id: String::new(),
+            ..released
+        };
+        if is_cpuset_dropped {
+            drop_cpuset(&mut released);
+        }
+        self.release_charge(&common::Sandbox {
+            node_id: source.clone(),
+            ..released.clone()
+        });
+        if released.arch.is_empty() {
+            released.arch = current.arch;
+            released.hypervisor_version = current.hypervisor_version;
+            released.cpu = current.cpu;
+        }
+        tracing::info!(sandbox = id, node = source, "sandbox released for a move");
+        let moved = match self
+            .adopt_from(released.clone(), &source, generation, &target, node_labels)
+            .await
+        {
+            Ok(moved) => moved,
+            Err(err) => {
+                return Err(MoveFailure::Failed(
+                    self.hand_back(released, &source, &target, err).await,
+                ));
+            }
+        };
+        if let Some((_, guard)) = placed {
+            guard.keep();
+        }
+        Ok(moved)
+    }
+
     /// Gives a sandbox whose move failed at the target back to the node it
     /// left, returning the error the caller hears either way.
     ///
@@ -1951,8 +2233,13 @@ impl ApiService {
     fn adoption_placement(
         &self,
         sandbox: &common::Sandbox,
-        node_labels: HashMap<String, String>,
+        mut node_labels: HashMap<String, String>,
     ) -> crate::registry::Placement {
+        // A guest activated with the caller's license stays on the hardware
+        // that license covers, wherever it goes.
+        if sandbox.activation.is_some() {
+            node_labels.extend(self.0.byol_node_labels.clone());
+        }
         let resources = sandbox
             .policy
             .as_ref()
@@ -2331,13 +2618,7 @@ impl Burrow for ApiService {
                 self.adopt(sandbox, "", HashMap::new()).await?,
             ));
         }
-        let (mut client, _admitted) = self.admitted_node_for(&id).await?;
-        let sandbox = client
-            .resume_sandbox(nodepb::NodeSandboxRef { sandbox_id: id })
-            .await?
-            .into_inner();
-        self.0.sandboxes.update(sandbox.clone()).await;
-        Ok(Response::new(sandbox))
+        Ok(Response::new(self.wake(&id, Wake::Resume).await?))
     }
 
     async fn get_console(
@@ -2375,16 +2656,10 @@ impl Burrow for ApiService {
                 self.adopt(sandbox, "", HashMap::new()).await?,
             ));
         }
-        let (mut client, _admitted) = self.admitted_node_for(&id).await?;
-        let sandbox = client
-            .start_sandbox(nodepb::NodeStartRequest {
-                sandbox_id: id,
-                is_kernel_kept: req.is_kernel_kept,
-            })
-            .await?
-            .into_inner();
-        self.0.sandboxes.update(sandbox.clone()).await;
-        Ok(Response::new(sandbox))
+        let wake = Wake::Start {
+            is_kernel_kept: req.is_kernel_kept,
+        };
+        Ok(Response::new(self.wake(&id, wake).await?))
     }
 
     async fn recreate_sandbox(
@@ -2852,157 +3127,25 @@ impl Burrow for ApiService {
         // Read from the store rather than the cache: the sandbox may have
         // moved through another replica in the last second.
         let (mut current, generation) = self.0.sandboxes.placed(&id).await?;
-        let before = current.clone();
-        if req.is_cpuset_dropped {
-            drop_cpuset(&mut current);
-        }
         if current.node_id.is_empty() {
+            if req.is_cpuset_dropped {
+                drop_cpuset(&mut current);
+            }
             let moved = self
                 .adopt_from(current, "", generation, &req.node_id, req.node_labels)
                 .await?;
             return Ok(Response::new(moved));
         }
-        let source = current.node_id.clone();
-        if req.node_id == source {
-            return Err(Status::invalid_argument(format!(
-                "sandbox {id} is already on node {source}"
-            )));
-        }
-        if current.hypervisor == Hypervisor::Vz.as_str()
-            && current.state == common::SandboxState::Suspended as i32
-        {
-            return Err(Status::failed_precondition(format!(
-                "sandbox {id} is suspended, and a macOS guest's saved memory restores only on \
-                 the Mac that wrote it; resume it, or shut it down, and move its disk"
-            )));
-        }
-        // Refused before anything is suspended: a volume follows the
-        // sandbox only through the object store.
-        let mounts: Vec<String> = current
-            .policy
-            .iter()
-            .flat_map(|p| p.volumes.iter())
-            .filter(|mount| !mount.is_tmpfs)
-            .map(|mount| mount.volume.clone())
-            .collect();
-        let written: Vec<String> = current
-            .policy
-            .iter()
-            .flat_map(|p| p.volumes.iter())
-            .filter(|mount| !mount.is_tmpfs && !mount.is_read_only)
-            .map(|mount| mount.volume.clone())
-            .collect();
-        for name in &mounts {
-            if !self.volume(name).await.is_some_and(|v| v.is_durable) {
-                return Err(Status::failed_precondition(format!(
-                    "sandbox {id} mounts volume {name}, which is not in the object store and \
-                     cannot follow it"
-                )));
-            }
-        }
-        self.require_unpinned(&id).await?;
-        let info = self.0.nodes.info(&source).unwrap_or_default();
-        if current.arch.is_empty() {
-            current.hypervisor_version =
-                crate::registry::version_of(&info, &current.hypervisor).to_string();
-            current.arch = info.arch.clone();
-        }
-        // The move suspends it here, so its memory is written on this CPU.
-        current.cpu = info.cpu;
-        // The destination is chosen before anything is suspended, so a move
-        // that has nowhere to go leaves the sandbox running where it is.
-        let subject = format!("sandbox {id}");
-        let root = current.inspection_root_fingerprint.clone();
-        let placed = if req.node_id.is_empty() {
-            let want = self.adoption_placement(&current, req.node_labels.clone());
-            let mut excluded = self.other_roots(&subject, &root, Some(&source))?;
-            excluded.insert(source.clone());
-            let target = self
-                .place_avoiding(&want, excluded)
-                .await
-                .map_err(placement_status)?;
-            let guard = self.place_guard(&target, &want);
-            Some((target, guard))
-        } else if self.0.nodes.endpoint(&req.node_id).is_none() {
-            return Err(Status::unavailable(format!(
-                "node {} is unreachable",
-                req.node_id
-            )));
-        } else {
-            // Checked here, before the source lets go: the adoption below
-            // would refuse the same node only once nothing held the sandbox.
-            let want = self.adoption_placement(&current, req.node_labels.clone());
-            self.require_restorer(&req.node_id, &id, &want)?;
-            self.require_labels(&req.node_id, &want.node_labels)?;
-            self.require_inspection_root(&req.node_id, &subject, &root)?;
-            None
-        };
-        let target = placed
-            .as_ref()
-            .map_or_else(|| req.node_id.clone(), |(target, _)| target.clone());
-        let (mut client, admitted) = self.admitted_node_for(&id).await?;
-        self.0.sandboxes.mark_releasing(&before, generation).await?;
-        let released = match client
-            .release_sandbox(nodepb::NodeSandboxRef {
-                sandbox_id: id.clone(),
-            })
-            .await
-        {
-            Ok(released) => released.into_inner(),
-            Err(err) => {
-                // The source kept it, or may have: put the record back, and
-                // let its listings settle which.
-                if !is_outcome_unknown(&err) {
-                    self.0.sandboxes.settle(before, generation).await?;
-                }
-                return Err(err);
-            }
-        };
-        // A hand back is admitted to the source again.
-        drop(admitted);
-        for name in &written {
-            if self
-                .0
-                .volumes
-                .get(name)
-                .is_some_and(|volume| volume.node_id == source)
-            {
-                self.0.volumes.release(name);
-            }
-        }
-        let mut released = common::Sandbox {
-            node_id: String::new(),
-            ..released
-        };
-        if req.is_cpuset_dropped {
-            drop_cpuset(&mut released);
-        }
-        self.release_charge(&common::Sandbox {
-            node_id: source.clone(),
-            ..released.clone()
-        });
-        if released.arch.is_empty() {
-            released.arch = current.arch;
-            released.hypervisor_version = current.hypervisor_version;
-            released.cpu = current.cpu;
-        }
-        tracing::info!(sandbox = id, node = source, "sandbox released for a move");
-        let moved = match self
-            .adopt_from(
-                released.clone(),
-                &source,
+        let moved = self
+            .move_placed(
+                current,
                 generation,
-                &target,
+                &req.node_id,
                 req.node_labels,
+                req.is_cpuset_dropped,
             )
             .await
-        {
-            Ok(moved) => moved,
-            Err(err) => return Err(self.hand_back(released, &source, &target, err).await),
-        };
-        if let Some((_, guard)) = placed {
-            guard.keep();
-        }
+            .map_err(MoveFailure::into_status)?;
         Ok(Response::new(moved))
     }
 
@@ -4568,6 +4711,61 @@ fn validate_name(name: &str) -> Result<(), Status> {
     Ok(())
 }
 
+/// Why a move did not land.
+enum MoveFailure {
+    /// Refused before the source let go: the sandbox is where it was.
+    Refused(Status),
+    /// Failed once the source had let go, or may have; the status says where
+    /// the sandbox is.
+    Failed(Status),
+}
+
+impl From<Status> for MoveFailure {
+    fn from(status: Status) -> Self {
+        MoveFailure::Refused(status)
+    }
+}
+
+impl MoveFailure {
+    fn into_status(self) -> Status {
+        match self {
+            MoveFailure::Refused(status) | MoveFailure::Failed(status) => status,
+        }
+    }
+}
+
+/// A gate for each sandbox a refused resume or start is moving.
+pub type Relocating = std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+
+/// The call that woke a sleeping sandbox.
+#[derive(Clone, Copy)]
+enum Wake {
+    Resume,
+    Start { is_kernel_kept: bool },
+}
+
+impl Wake {
+    async fn send(self, client: &mut NodeClient, id: &str) -> Result<common::Sandbox, Status> {
+        let sandbox_id = id.to_string();
+        let answer = match self {
+            Wake::Resume => {
+                client
+                    .resume_sandbox(nodepb::NodeSandboxRef { sandbox_id })
+                    .await
+            }
+            Wake::Start { is_kernel_kept } => {
+                client
+                    .start_sandbox(nodepb::NodeStartRequest {
+                        sandbox_id,
+                        is_kernel_kept,
+                    })
+                    .await
+            }
+        };
+        Ok(answer?.into_inner())
+    }
+}
+
 /// Whether a failed adopt left the target holding nothing.
 ///
 /// A node that answered has either never claimed the stored state or handed
@@ -4617,6 +4815,7 @@ pub(crate) mod tests {
             admission: Default::default(),
             byol_node_labels: Default::default(),
             tagged: Default::default(),
+            relocating: Default::default(),
         }))
     }
 
@@ -5377,6 +5576,75 @@ pub(crate) mod tests {
             err.message().contains("io.weight for blkio_weight 500"),
             "{err}"
         );
+    }
+
+    fn unreachable_client(node_id: &str) -> NodeClient {
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        node_client(channel, node_id, None)
+    }
+
+    /// A stopped sandbox has no state the object store can carry, so a
+    /// refused start keeps the refusal and says why it stayed.
+    #[tokio::test]
+    async fn a_refused_start_of_a_stopped_sandbox_stays_with_the_reason() {
+        let api = replica(crate::sandboxes::SandboxRegistry::in_memory().await);
+        api.0
+            .sandboxes
+            .put(common::Sandbox {
+                id: "sbx_a".into(),
+                node_id: "node1".into(),
+                state: common::SandboxState::Stopped as i32,
+                hypervisor: "firecracker".into(),
+                ..Default::default()
+            })
+            .await;
+        let refused = burrow_common::cpu::cpu_refusal("this node is full".into());
+        let err = api
+            .wake_elsewhere(
+                "sbx_a",
+                "node1",
+                &mut unreachable_client("node1"),
+                Wake::Start {
+                    is_kernel_kept: false,
+                },
+                refused,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err}");
+        assert!(
+            err.message()
+                .starts_with("node node1: this node is full; it cannot move")
+        );
+        assert!(err.message().contains("is stopped"), "{err}");
+    }
+
+    /// A resume that waited while another call moved the sandbox answers with
+    /// where it runs now rather than moving it again.
+    #[tokio::test]
+    async fn a_resume_that_waited_for_another_move_answers_with_its_result() {
+        let api = replica(crate::sandboxes::SandboxRegistry::in_memory().await);
+        api.0
+            .sandboxes
+            .put(common::Sandbox {
+                id: "sbx_a".into(),
+                node_id: "node2".into(),
+                state: common::SandboxState::Running as i32,
+                hypervisor: "firecracker".into(),
+                ..Default::default()
+            })
+            .await;
+        let woken = api
+            .wake_elsewhere(
+                "sbx_a",
+                "node1",
+                &mut unreachable_client("node1"),
+                Wake::Resume,
+                burrow_common::cpu::cpu_refusal("this node is full".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(woken.node_id, "node2");
     }
 
     /// Refused before the node is asked anything, naming the sandbox and its

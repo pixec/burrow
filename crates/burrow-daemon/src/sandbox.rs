@@ -1049,7 +1049,7 @@ fn cpu_fit(cores: u32, overcommit: f64, committed: u64, more: u64) -> Result<(),
     } else {
         format!("{cores} CPUs overcommitted to {}", cpus_text(capacity))
     };
-    Err(Status::resource_exhausted(format!(
+    Err(burrow_common::cpu::cpu_refusal(format!(
         "this node has {has} and {} committed; {} more do not fit",
         cpus_text(committed),
         cpus_text(more)
@@ -14576,7 +14576,7 @@ pub(crate) mod tests {
             Ok(_) => panic!("a full node admitted the resume charge"),
             Err(err) => err,
         };
-        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        assert!(burrow_common::cpu::is_cpu_refusal(&refused));
         assert_eq!(
             manager.committed_cpu_millis().await,
             u64::from(node_cpus()) * 1000

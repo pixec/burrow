@@ -231,6 +231,9 @@ pub struct OrchestratorState {
     pub byol_node_labels: std::collections::HashMap<String, String>,
     /// The builds tags resolve to, as last read from the store.
     pub tagged: builds::Tagged,
+    /// One gate per sandbox a refused resume or start is moving, so
+    /// concurrent calls wait for one move instead of racing their own.
+    pub relocating: api::Relocating,
 }
 
 /// Makes `pool` the fleet's sandbox address pool, refusing when the store
@@ -1254,6 +1257,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         },
         admission: admission::Admission::new(args.node_concurrency),
         tagged: Default::default(),
+        relocating: Default::default(),
         byol_node_labels: args
             .byol_node_labels
             .iter()
