@@ -1,0 +1,2 @@
+Burrow's display server encodes JPEG with the jpeg-encoder crate. This
+software is based in part on the work of the Independent JPEG Group.
