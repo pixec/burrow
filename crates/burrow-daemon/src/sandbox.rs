@@ -8077,6 +8077,9 @@ impl SandboxManager {
         let templates_dir = self.config.builds_dir();
         let environment = self.image_environment(template).await;
         let (hypervisor, guest_os) = environment.machine()?;
+        if !hypervisor.capabilities().is_warm_pool_supported {
+            return Ok(None);
+        }
         // A pinned shape below what the guest boots on, the default 1x512 for
         // a Windows template, is not one any create of it can ask for.
         if require_min_machine(template, guest_os, shape).is_err() {
