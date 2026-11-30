@@ -259,6 +259,9 @@ pub struct NodeConfig {
     /// How far CPU committed to sandboxes may exceed the node's cores
     /// (`--cpu-overcommit`).
     pub cpu_overcommit: f64,
+    /// Whether a suspended or stopped sandbox's CPU charge is released while
+    /// it has no VM (`--cpu-suspend-release`).
+    pub cpu_suspend_release: bool,
     /// What this node itself reaches beyond the control plane: its object
     /// store, its registries and its resolver, which the pool must not hold.
     pub depends_on: Vec<std::net::IpAddr>,
@@ -2257,6 +2260,15 @@ impl RunningSandbox {
     fn is_suspended(&self) -> bool {
         self.state.load(std::sync::atomic::Ordering::Relaxed)
             == common::SandboxState::Suspended as i32
+    }
+
+    /// Whether this sandbox's CPU charge is committed while it has no VM to
+    /// run. Creating counts, because a registered create is about to take the
+    /// CPU; Running does. Suspended, stopped and failed do not.
+    fn is_cpu_committed(&self) -> bool {
+        let state = self.state.load(std::sync::atomic::Ordering::Relaxed);
+        state == common::SandboxState::Creating as i32
+            || state == common::SandboxState::Running as i32
     }
 
     pub async fn agent(&self) -> Result<GuestClient<Channel>, Status> {
@@ -8811,23 +8823,53 @@ impl SandboxManager {
         reports
     }
 
-    /// Host CPU promised across every sandbox this node holds, suspended
-    /// included, in thousandths of a CPU.
+    /// Host CPU promised across every sandbox this node holds, in thousandths
+    /// of a CPU.
     ///
-    /// A suspended sandbox keeps its address, disks and snapshot and can be
+    /// With `--cpu-suspend-release` off (the default), a suspended sandbox
+    /// keeps its charge: it holds its address, disks and snapshot and can be
     /// resumed at any moment, so counting only running ones would let a node
     /// accept work it cannot honour when they all come back. A sandbox still
     /// being created counts too, or a heartbeat sampled mid-create would hand
     /// the orchestrator back the capacity it reserved for it.
+    ///
+    /// With the flag on, only creating and running sandboxes count. A resume
+    /// or boot re-admits the charge before the VM starts; if the node is full
+    /// it fails with RESOURCE_EXHAUSTED and the sandbox stays asleep.
     pub async fn committed_cpu_millis(&self) -> u64 {
-        let registered: u64 = self
-            .sandboxes
-            .lock()
-            .await
-            .values()
-            .map(|sandbox| sandbox.cpu_charge_millis())
-            .sum();
-        registered + *self.cpu_admitted.lock().unwrap()
+        self.cpu_ledger().await.0
+    }
+
+    /// The node's CPU ledger as `(committed, sleeping)`, in thousandths of a
+    /// CPU. Both figures are read under one lock, so a heartbeat cannot sample
+    /// between a state transition and see a sandbox in neither.
+    pub async fn cpu_ledger(&self) -> (u64, u64) {
+        let (registered, sleeping) = self
+            .registered_cpu_millis(self.config.cpu_suspend_release)
+            .await;
+        (registered + *self.cpu_admitted.lock().unwrap(), sleeping)
+    }
+
+    /// The registered sandboxes' CPU charge and sleeping charge, in
+    /// thousandths. `registered` leaves sleeping sandboxes out when
+    /// `--cpu-suspend-release` is on; `sleeping` always counts them.
+    async fn registered_cpu_millis(&self, is_suspend_released: bool) -> (u64, u64) {
+        let sandboxes = self.sandboxes.lock().await;
+        let mut committed = 0;
+        let mut sleeping = 0;
+        for sandbox in sandboxes.values() {
+            let charge = sandbox.cpu_charge_millis();
+            if sandbox.is_cpu_committed() {
+                committed += charge;
+            } else {
+                sleeping += charge;
+            }
+        }
+        let registered = match is_suspend_released {
+            true => committed,
+            false => committed + sleeping,
+        };
+        (registered, sleeping)
     }
 
     /// Admits a new sandbox of `resources` to the node's CPU, held until the
@@ -8840,16 +8882,13 @@ impl SandboxManager {
     }
 
     /// Admits `charge` more CPU to the node, held until the returned charge
-    /// is dropped.
+    /// is dropped. The ledger it checks is the one placement sees: with
+    /// `--cpu-suspend-release` on, sleeping sandboxes do not count.
     async fn hold_cpu(&self, charge: u64) -> Result<CpuAdmitted, Status> {
         let _admitting = self.cpu_admission.lock().await;
-        let registered: u64 = self
-            .sandboxes
-            .lock()
-            .await
-            .values()
-            .map(|sandbox| sandbox.cpu_charge_millis())
-            .sum();
+        let (registered, _) = self
+            .registered_cpu_millis(self.config.cpu_suspend_release)
+            .await;
         let mut admitted = self.cpu_admitted.lock().unwrap();
         cpu_fit(
             node_cpus(),
@@ -11358,6 +11397,15 @@ impl SandboxManager {
             self.admit_disk(&sandbox.record().node_id, "resume a sandbox", 0)
                 .await?;
         }
+        // A suspended sandbox was not charged while it slept when
+        // --cpu-suspend-release is on. Take its charge back before the guest
+        // starts; the guard is held until the state becomes Running, and
+        // dropped on any failure while it is still Suspended.
+        let _cpu = if self.config.cpu_suspend_release && !sandbox.is_running() {
+            Some(self.hold_cpu(sandbox.cpu_charge_millis()).await?)
+        } else {
+            None
+        };
         let record = sandbox.record();
         let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
         let _slot = self.reserve_mac_slot(id, guest_os).await?;
@@ -11598,6 +11646,15 @@ impl SandboxManager {
             self.admit_disk(&record.node_id, "start a sandbox", 0)
                 .await?;
         }
+        // A stopped sandbox was not charged while it slept when
+        // --cpu-suspend-release is on. Take its charge back before the guest
+        // boots; the guard is held until the state becomes Running, and
+        // dropped on any failure while it is still Stopped.
+        let _cpu = if self.config.cpu_suspend_release && !sandbox.is_running() {
+            Some(self.hold_cpu(sandbox.cpu_charge_millis()).await?)
+        } else {
+            None
+        };
         let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
         let _slot = self.reserve_mac_slot(id, guest_os).await?;
         if !is_kernel_kept {
@@ -14262,6 +14319,81 @@ pub(crate) mod tests {
         assert_eq!(manager.committed_cpu_millis().await, 1000);
     }
 
+    /// With --cpu-suspend-release on, a sleeping sandbox leaves the placement
+    /// ledger, and a resume has to take its charge back before it runs.
+    #[tokio::test]
+    async fn suspend_release_frees_the_charge_and_resume_re_admits_it() {
+        let mut manager = manager().await;
+        let suspended = running("sbx_sleeping");
+        suspended.set_state(common::SandboxState::Suspended);
+        manager
+            .sandboxes
+            .lock()
+            .await
+            .insert("sbx_sleeping".into(), suspended);
+
+        // Off: the old guarantee, a sleeping sandbox keeps its core.
+        assert_eq!(manager.committed_cpu_millis().await, 1000);
+        assert_eq!(manager.cpu_ledger().await.1, 1000);
+
+        // On: it leaves the placement ledger but is still reported asleep.
+        manager.config.cpu_suspend_release = true;
+        assert_eq!(manager.committed_cpu_millis().await, 0);
+        assert_eq!(manager.cpu_ledger().await.1, 1000);
+
+        // A resume takes the charge back; dropping the guard while still
+        // suspended gives it up again.
+        let resumed = manager.hold_cpu(1000).await.unwrap();
+        assert_eq!(manager.committed_cpu_millis().await, 1000);
+        drop(resumed);
+        assert_eq!(manager.committed_cpu_millis().await, 0);
+
+        // A full node refuses the re-admission, leaving the sandbox asleep.
+        let one = common::ResourcePolicy {
+            vcpus: 1,
+            ..Default::default()
+        };
+        let mut held = Vec::new();
+        for _ in 0..node_cpus() {
+            held.push(manager.admit_new_cpu(&one).await.unwrap());
+        }
+        let refused = match manager.hold_cpu(1000).await {
+            Ok(_) => panic!("a full node admitted the resume charge"),
+            Err(err) => err,
+        };
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            manager.committed_cpu_millis().await,
+            u64::from(node_cpus()) * 1000
+        );
+        drop(held);
+        assert_eq!(manager.committed_cpu_millis().await, 0);
+    }
+
+    /// A sandbox with no VM — stopped or failed — also leaves the ledger when
+    /// the flag is on. The FC sleep path can end here rather than Suspended.
+    #[tokio::test]
+    async fn suspend_release_covers_stopped_and_failed_sandboxes() {
+        let mut manager = manager().await;
+        manager.config.cpu_suspend_release = true;
+        let stopped = running("sbx_stopped");
+        stopped.set_state(common::SandboxState::Stopped);
+        let failed = running("sbx_failed");
+        failed.set_state(common::SandboxState::Failed);
+        let creating = running("sbx_creating");
+        creating.set_state(common::SandboxState::Creating);
+        {
+            let mut sandboxes = manager.sandboxes.lock().await;
+            sandboxes.insert("sbx_stopped".into(), stopped);
+            sandboxes.insert("sbx_failed".into(), failed);
+            sandboxes.insert("sbx_creating".into(), creating);
+        }
+        // A creating sandbox is about to take a CPU, so it stays committed.
+        assert_eq!(manager.committed_cpu_millis().await, 1000);
+        // Stopped and failed have no VM and are reported asleep.
+        assert_eq!(manager.cpu_ledger().await.1, 2000);
+    }
+
     #[tokio::test]
     async fn a_windows_workdir_boots_the_nodes_firmware() {
         let template = std::env::temp_dir().join(format!("burrow-winwork-{}", std::process::id()));
@@ -14767,6 +14899,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 cpu_overcommit: 1.0,
+                cpu_suspend_release: false,
                 cold_boots: 0,
                 cold_boot_wait: std::time::Duration::ZERO,
                 depends_on: Vec::new(),
