@@ -18,7 +18,9 @@ ARG CH_KERNEL=ch-release-v7.2.8-20261009
 # Cloud Hypervisor is built from its vendored release source with Burrow's
 # display device patched in (deploy/cloud-hypervisor). The source tarball is
 # checksummed like every binary below. Bump CH_VERSION and CH_SRC_SHA256
-# together, and rebase the patches onto the new release.
+# together, and rebase the patches onto the new release. The binary reports
+# the release's version and the patch series' (deploy/cloud-hypervisor/build.sh),
+# which every snapshot records.
 FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS cloud-hypervisor
 ARG CH_VERSION=v54.1
 ARG CH_SRC_SHA256=7f030190ea1d47c45d1a6eff02b94378987091cf60c2462ee0a6105e5dfdb78a
@@ -40,7 +42,8 @@ RUN set -eu; \
 # vendored source, so the build fetches the crates its patched Cargo.lock pins
 # and then compiles offline. The toolchain is the one the release pins in its
 # rust-toolchain.toml, which its seccomp filters are written against. Bump
-# FIRECRACKER_VERSION and FC_SRC_SHA256 together, and rebase the patches.
+# FIRECRACKER_VERSION and FC_SRC_SHA256 together, and rebase the patches. Its
+# version names the series the same way.
 FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS firecracker
 ARG FIRECRACKER_VERSION=v1.16.1
 ARG FC_SRC_SHA256=4056d1440f9db53e49aa9fe848954cc8d80cbf202a2454a1a1d93830ff0fb304

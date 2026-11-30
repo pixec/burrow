@@ -2419,9 +2419,10 @@ impl RunningSandbox {
     }
 
     /// Snapshots to disk and stops the VMM. The sandbox keeps its address,
-    /// tap device, and disks, so resuming restores it exactly.
+    /// tap device, and disks, so resuming restores it exactly. `vmm_version`
+    /// is what its VMM reports, recorded as the only one that restores it.
     #[tracing::instrument(skip_all, fields(sandbox = %self.id(), diff))]
-    async fn suspend(&self) -> Result<(), Status> {
+    async fn suspend(&self, vmm_version: &str) -> Result<(), Status> {
         let began = std::time::Instant::now();
         // A warm create or an adopt returns before its handshake lands. A
         // snapshot taken under it captures a guest half reconfigured, and the
@@ -2504,6 +2505,7 @@ impl RunningSandbox {
             }
             current.len() > MAX_MEMORY_CHAIN
         };
+        self.base_record.lock().unwrap().hypervisor_version = vmm_version.to_string();
         self.enter_suspended();
 
         // The cgroup goes with the VMM, so this is the last chance to read what
@@ -4449,7 +4451,10 @@ impl SandboxManager {
             if !sandbox.is_running() {
                 continue;
             }
-            match sandbox.suspend().await {
+            match sandbox
+                .suspend(self.config.version(sandbox.hypervisor))
+                .await
+            {
                 Ok(()) => {
                     self.resync_public(&sandbox).await;
                     self.volumes.release_all(sandbox.id());
@@ -4665,6 +4670,25 @@ impl SandboxManager {
                 sandbox.record().state_reason
             ))),
             false => Ok(()),
+        }
+    }
+
+    /// Refuses to restore `what`, saved by `hypervisor` reporting `written`,
+    /// unless this node's VMM is the build that restores it.
+    fn require_restorable(
+        &self,
+        what: &str,
+        hypervisor: Hypervisor,
+        written: &str,
+    ) -> Result<(), Status> {
+        let written = burrow_common::migrate_0_1::recorded_version(hypervisor, written);
+        let running = self.config.version(hypervisor);
+        match burrow_common::hypervisor::restores_under(written, running) {
+            true => Ok(()),
+            false => Err(Status::failed_precondition(format!(
+                "{what} was saved by {hypervisor} {written}, and this node runs {hypervisor} \
+                 {running}; saved memory restores only under the build that wrote it"
+            ))),
         }
     }
 
@@ -5417,7 +5441,10 @@ impl SandboxManager {
             if !sandbox.is_running() {
                 continue;
             }
-            match sandbox.suspend().await {
+            match sandbox
+                .suspend(self.config.version(sandbox.hypervisor))
+                .await
+            {
                 // Persisted before the event is sent: a stop that runs out of
                 // time waiting on the control plane must not leave the store
                 // saying `Running` over a snapshot that is on disk.
@@ -10222,7 +10249,9 @@ impl SandboxManager {
         self.require_settled(id)?;
         let sandbox = self.get(id).await?;
         self.require_vmm(&sandbox).await?;
-        sandbox.suspend().await?;
+        sandbox
+            .suspend(self.config.version(sandbox.hypervisor))
+            .await?;
         self.resync_public(&sandbox).await;
         self.usernets.detach(id, false);
         // The VM is stopped, so nothing is touching the volumes; a suspended
@@ -10443,6 +10472,11 @@ impl SandboxManager {
         }
         let wanted = policy.resources.clone().unwrap_or_default();
         let hypervisor = manifest.hypervisor()?;
+        self.require_restorable(
+            &format!("snapshot {snapshot_id}"),
+            hypervisor,
+            &manifest.hypervisor_version,
+        )?;
         // The vCPUs its VM booted able to take are in the snapshot's own
         // state, which says nothing of them here, so none are added.
         let from = RestoredShape {
@@ -11495,6 +11529,19 @@ impl SandboxManager {
                 "sandbox {id} is waiting for the orchestrator to confirm this node still holds \
                  it; try again shortly"
             )));
+        }
+        if sandbox.is_suspended() {
+            let written = sandbox
+                .base_record
+                .lock()
+                .unwrap()
+                .hypervisor_version
+                .clone();
+            self.require_restorable(
+                &format!("sandbox {id}'s memory"),
+                sandbox.hypervisor,
+                &written,
+            )?;
         }
         let saved = sandbox.base_record.lock().unwrap().kernel.clone();
         crate::kernels::require_saved(&sandbox.workdir, saved.as_ref()).await?;
@@ -13136,21 +13183,19 @@ impl SandboxManager {
                 }
             }
         }
-        if manifest.arch != std::env::consts::ARCH
-            || (!boots
-                && !burrow_common::hypervisor::restores_under(
-                    &manifest.hypervisor_version,
-                    self.config.version(hypervisor),
-                ))
-        {
+        if manifest.arch != std::env::consts::ARCH {
             return Err(Status::failed_precondition(format!(
-                "sandbox {id} was stored on {} under {hypervisor} {} and cannot restore on this \
-                 node ({} under {hypervisor} {})",
+                "sandbox {id} was stored on {} and cannot restore on this {} node",
                 manifest.arch,
-                manifest.hypervisor_version,
                 std::env::consts::ARCH,
-                self.config.version(hypervisor)
             )));
+        }
+        if !boots {
+            self.require_restorable(
+                &format!("sandbox {id}'s stored memory"),
+                hypervisor,
+                &manifest.hypervisor_version,
+            )?;
         }
         if !self
             .inspection_ca_for(&record.policy.clone().unwrap_or_default())
@@ -14376,6 +14421,34 @@ pub(crate) mod tests {
         );
     }
 
+    /// Memory another VMM build saved is refused by name, and memory 0.1.0
+    /// suspended without a version restores as stock Firecracker wrote it.
+    #[tokio::test]
+    async fn memory_restores_only_under_the_build_that_wrote_it() {
+        let mut manager = manager().await;
+        manager.config.firecracker_version = "v1.16.1-burrow.2+4567cdef".into();
+        let fc = Hypervisor::Firecracker;
+        assert!(
+            manager
+                .require_restorable("it", fc, "v1.16.1-burrow.2+4567cdef")
+                .is_ok()
+        );
+        assert!(manager.require_restorable("it", fc, "").is_ok());
+        let err = manager
+            .require_restorable("sandbox sbx_1's memory", fc, "v1.16.1-burrow.1+0123abcd")
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message()
+                .contains("firecracker v1.16.1-burrow.1+0123abcd")
+                && err
+                    .message()
+                    .contains("firecracker v1.16.1-burrow.2+4567cdef"),
+            "{}",
+            err.message()
+        );
+    }
+
     /// Creates still in flight hold their CPU, so a node refuses the one
     /// that would overfill it before any of them registers, and reports them
     /// as committed meanwhile.
@@ -15000,8 +15073,8 @@ pub(crate) mod tests {
                 object_store: None,
                 store_vault: None,
                 data_keys: crate::keys::DataKeys::for_tests(),
-                firecracker_version: String::new(),
-                cloud_hypervisor_version: String::new(),
+                firecracker_version: "v1.16.1-burrow.1+0123abcd".into(),
+                cloud_hypervisor_version: "v54.1.0-burrow.6+0123abcd".into(),
                 guest_upgrades: Vec::new(),
                 event_delivery: Default::default(),
                 disk: crate::diskcap::DiskPolicy {
@@ -16351,7 +16424,7 @@ pub(crate) mod tests {
 
         let mut suspending = tokio::spawn({
             let sandbox = sandbox.clone();
-            async move { sandbox.suspend().await }
+            async move { sandbox.suspend("").await }
         });
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut suspending)

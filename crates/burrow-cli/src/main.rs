@@ -6692,6 +6692,10 @@ fn nodes_json(nodes: &[api::Node]) -> String {
                     err => err.into(),
                 },
                 "hypervisors": info.hypervisors,
+                "hypervisor_versions": info
+                    .hypervisor_versions
+                    .iter()
+                    .collect::<std::collections::BTreeMap<_, _>>(),
                 "nested_virt_supported": info.is_nested_virt_supported,
                 "kernels": kernels,
                 "labels": pairs_json(&info.labels),
@@ -7245,6 +7249,22 @@ mod tests {
         assert_eq!(json[0]["kernels"][0]["kvm"], true);
         assert_eq!(json[0]["kernels"][1]["kvm"], false);
         assert_eq!(json[1]["nested_virt_supported"], false);
+    }
+
+    #[test]
+    fn node_ls_json_names_each_hypervisors_version() {
+        use burrow_proto::common::v1::NodeStatus;
+        let mut node = node("node-a", NodeStatus::default());
+        node.info.as_mut().unwrap().hypervisor_versions = [(
+            "firecracker".to_string(),
+            "v1.16.1-burrow.1+3f9a1c2e".to_string(),
+        )]
+        .into();
+        let json: serde_json::Value = serde_json::from_str(&super::nodes_json(&[node])).unwrap();
+        assert_eq!(
+            json[0]["hypervisor_versions"]["firecracker"],
+            "v1.16.1-burrow.1+3f9a1c2e"
+        );
     }
 
     /// A node whose object-store collector cannot finish a pass says so in

@@ -604,8 +604,9 @@ message Sandbox {
   // Whether this suspended sandbox's state is in the object store as of its
   // latest suspend, which is what lets it resume on another node.
   bool is_durable = 20;
-  // What the saved state needs to be restored on, while it is durable: its
-  // cpu architecture and the version of `hypervisor` that wrote it.
+  // What the saved state needs to be restored on: while it is durable, its
+  // cpu architecture, and the version of `hypervisor` that wrote it, from its
+  // latest suspend or memory checkpoint.
   string arch = 21;
   string hypervisor_version = 29;
   // The CPU its saved memory was written on, while it has some: its latest
@@ -904,9 +905,12 @@ message NodeInfo {
   // Hypervisors this node can run, e.g. ["firecracker", "cloud-hypervisor"].
   // A sandbox is only placed on a node offering the one it asks for.
   repeated string hypervisors = 13;
-  // Each offered hypervisor's version, e.g. {"firecracker": "v1.16.1",
-  // "cloud-hypervisor": "v54.0"}. Saved state restores only under the version
-  // that wrote it, so placement compares against the one the state needs.
+  // Each offered hypervisor's version, e.g. {"firecracker":
+  // "v1.16.1-burrow.1+3f9a1c2e", "cloud-hypervisor":
+  // "v54.1.0-burrow.6+8d04b7e1"}: the upstream release, the number of patches
+  // in Burrow's series and a digest of them. Saved state restores only under
+  // the version that wrote it, so placement compares against the one the
+  // state needs.
   map<string, string> hypervisor_versions = 14;
   // SHA-256 of the root this node's TLS inspection leaves chain to, in hex:
   // the fleet root, or the node's own authority when it has none.

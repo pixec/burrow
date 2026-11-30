@@ -742,7 +742,9 @@ impl ServeArgs {
 }
 
 /// The last word of what `<vmm> --version` prints on its first line, e.g.
-/// `v1.16.1` from Firecracker and `v54.0` from Cloud Hypervisor.
+/// `v1.16.1-burrow.1+3f9a1c2e` from Burrow's Firecracker and
+/// `v54.1.0-burrow.6+8d04b7e1` from its Cloud Hypervisor: the upstream release,
+/// the number of patches in Burrow's series and a digest of them.
 ///
 /// Recorded on snapshots and reported to the orchestrator, because a snapshot
 /// only restores under the VMM that wrote it, and placement of one fetched
@@ -2049,6 +2051,19 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 
     let firecracker_version = vmm_version(&args.firecracker).await;
     let cloud_hypervisor_version = vmm_version(&args.cloud_hypervisor).await;
+    crate::warm::set_vmm_versions(
+        [
+            (
+                burrow_vmm::Hypervisor::Firecracker,
+                firecracker_version.clone(),
+            ),
+            (
+                burrow_vmm::Hypervisor::CloudHypervisor,
+                cloud_hypervisor_version.clone(),
+            ),
+        ]
+        .into(),
+    );
     let hypervisors = offered_hypervisors(&args)?;
     #[cfg(target_os = "macos")]
     let vz_version = burrow_vmm::vz::host_version();

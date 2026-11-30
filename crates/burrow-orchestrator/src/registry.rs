@@ -1857,13 +1857,13 @@ mod tests {
     }
 
     /// A snapshot fetched from the object store only restores under the
-    /// Firecracker and architecture that wrote it, or Burrow's build of that
-    /// release, so placement of one is limited to nodes that match, whatever
-    /// their capacity.
+    /// Firecracker and architecture that wrote it, or a stock 0.1.0 one under
+    /// Burrow's build of that release, so placement of one is limited to nodes
+    /// that match, whatever their capacity.
     #[test]
     fn a_snapshot_is_placed_only_on_a_node_that_can_restore_it() {
         let registry = registry(&[("a", status(&[], &[], 9999)), ("b", status(&[], &[], 1000))]);
-        for (id, version) in [("a", "v1.15.0"), ("b", "v1.16.1+burrow")] {
+        for (id, version) in [("a", "v1.15.0"), ("b", "v1.16.1-burrow.1+0123abcd")] {
             registry.heartbeat(
                 id,
                 status(&[], &[], if id == "a" { 9999 } else { 1000 }),
@@ -1887,7 +1887,7 @@ mod tests {
         };
         assert_eq!(registry.place_for(&want).unwrap(), "b");
         let burrow = Placement {
-            hypervisor_version: "v1.16.1+burrow".into(),
+            hypervisor_version: "v1.16.1-burrow.1+0123abcd".into(),
             ..want.clone()
         };
         assert_eq!(registry.place_for(&burrow).unwrap(), "b");

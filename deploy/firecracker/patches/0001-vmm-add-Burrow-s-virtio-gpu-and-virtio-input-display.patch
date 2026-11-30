@@ -213,9 +213,9 @@ index 39c989c..a5b471b 100644
      concat!(env!("CARGO_PKG_VERSION"), "+fuzzing")
  } else {
 -    env!("CARGO_PKG_VERSION")
-+    // Burrow's display device changes the snapshot format, so a build with it
-+    // never claims to restore what a stock build wrote, or the reverse.
-+    concat!(env!("CARGO_PKG_VERSION"), "+burrow")
++    // Names the patch series this build carries (deploy/firecracker/build.sh):
++    // a snapshot restores only under the build that wrote it.
++    concat!(env!("CARGO_PKG_VERSION"), "-", env!("FC_EXTRA_VERSION"))
  };
  const MMDS_CONTENT_ARG: &str = "metadata";
  

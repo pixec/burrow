@@ -119,6 +119,18 @@ fn agent() -> Option<&'static Agents> {
     AGENTS.get()
 }
 
+/// The version of the VMM that took a warm snapshot. One taken by another
+/// build than the node runs is stale: it may not restore, and is rebuilt.
+const VMM_VERSION_FILE: &str = "vmm_version";
+
+/// What each VMM on the node reports, set once at startup.
+static VMM_VERSIONS: std::sync::OnceLock<std::collections::HashMap<Hypervisor, String>> =
+    std::sync::OnceLock::new();
+
+pub fn set_vmm_versions(versions: std::collections::HashMap<Hypervisor, String>) {
+    let _ = VMM_VERSIONS.set(versions);
+}
+
 /// The digest of the agent this node ships for `guest_os`, empty for none.
 pub fn shipped_agent(guest_os: burrow_vmm::GuestOs) -> String {
     agent()
@@ -451,6 +463,13 @@ fn read_warm_now(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
     let hypervisor: Hypervisor = read(HYPERVISOR_FILE)?.trim().parse().ok()?;
     if !is_current_format(&read("format")?) {
+        return None;
+    }
+    if let Some(running) = VMM_VERSIONS
+        .get()
+        .and_then(|versions| versions.get(&hypervisor))
+        && read(VMM_VERSION_FILE)?.trim() != running
+    {
         return None;
     }
     let guest_os = burrow_vmm::GuestOs::from_record(read(GUEST_OS_FILE)?.trim())?;
@@ -960,6 +979,9 @@ pub async fn build_warm_snapshot(
             tokio::fs::write(dir.join(AGENT_FILE), built_with)
                 .await
                 .map_err(|err| Status::internal(format!("recording warm agent: {err}")))?;
+            tokio::fs::write(dir.join(VMM_VERSION_FILE), config.version(hypervisor))
+                .await
+                .map_err(|err| Status::internal(format!("recording warm vmm version: {err}")))?;
             tokio::fs::write(dir.join(GUEST_OS_FILE), guest_os.as_str())
                 .await
                 .map_err(|err| Status::internal(format!("recording warm guest: {err}")))?;

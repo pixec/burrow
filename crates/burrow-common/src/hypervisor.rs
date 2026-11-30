@@ -36,11 +36,11 @@ impl Hypervisor {
 }
 
 /// Whether a VMM reporting version `running` restores a snapshot that one
-/// reporting `written` took. Burrow's Firecracker, `<release>+burrow`, lays a
-/// snapshot without a display out as the stock `<release>` does, and a stock
-/// release never took one with a display.
+/// reporting `written` took. Burrow builds each VMM from an upstream release
+/// with its own patch series, `<release>-burrow.<patches>+<digest>`, and
+/// only the build that wrote a snapshot is known to read it back.
 pub fn restores_under(written: &str, running: &str) -> bool {
-    written == running || running.strip_suffix("+burrow") == Some(written)
+    written == running || crate::migrate_0_1::restores_under(written, running)
 }
 
 /// Host page tables over guest memory, per GiB of guest: KVM's stage-2
@@ -284,12 +284,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn burrows_firecracker_restores_its_release_and_not_the_reverse() {
-        assert!(restores_under("v1.16.1", "v1.16.1"));
-        assert!(restores_under("v1.16.1", "v1.16.1+burrow"));
-        assert!(restores_under("v1.16.1+burrow", "v1.16.1+burrow"));
-        assert!(!restores_under("v1.16.1+burrow", "v1.16.1"));
-        assert!(!restores_under("v1.15.0", "v1.16.1+burrow"));
+    fn only_the_build_that_wrote_a_snapshot_restores_it() {
+        let built = "v54.1.0-burrow.6+0123abcd";
+        assert!(restores_under(built, built));
+        assert!(!restores_under(built, "v54.1.0-burrow.6+4567cdef"));
+        assert!(!restores_under(built, "v54.1.0-burrow.7+0123abcd"));
+        assert!(!restores_under("v54.1.0", built));
     }
 
     #[test]
