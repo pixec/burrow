@@ -1715,9 +1715,9 @@ impl UserNets {
             let burrow_vmm::Backend::Vz(config) = &mut spec.backend else {
                 return Ok(());
             };
-            if spec.devices.net.is_none() {
+            let Some(net) = &spec.devices.net else {
                 return Ok(());
-            }
+            };
             let mut inner = self.inner.lock().unwrap();
             let node = inner
                 .node
@@ -1762,6 +1762,7 @@ impl UserNets {
                 watched,
                 node,
                 meter,
+                net.bandwidth,
             )
             .map_err(|err| Status::internal(format!("network stack: {err}")))?;
             config.network = burrow_vmm::vz::Network::Datagram(std::sync::Arc::new(guest));
@@ -1841,6 +1842,17 @@ impl UserNets {
         let _ = (proxy, rules);
     }
 
+    /// Holds a running sandbox's stack to new bandwidth limits at once; the
+    /// next VM's stack takes them from its spec.
+    pub fn set_bandwidth(&self, sandbox_id: &str, bandwidth: burrow_common::bandwidth::Bandwidth) {
+        #[cfg(target_os = "macos")]
+        if let Some(link) = self.inner.lock().unwrap().links.get(sandbox_id) {
+            link.handle.set_bandwidth(bandwidth);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (sandbox_id, bandwidth);
+    }
+
     /// Drops a sandbox's stack, as its VM stops; `forget` drops its policy
     /// too, as the sandbox goes.
     pub fn detach(&self, sandbox_id: &str, forget: bool) {
@@ -1868,6 +1880,30 @@ impl UserNets {
             .meters
             .get(sandbox_id)
             .map(|meter| meter.traffic());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = sandbox_id;
+            None
+        }
+    }
+
+    /// Times a sandbox's bandwidth limits held its traffic back while this
+    /// daemon has run, or `None` for a sandbox with no userspace stack.
+    pub fn throttled(&self, sandbox_id: &str) -> Option<burrow_vmm::Throttled> {
+        #[cfg(target_os = "macos")]
+        return self
+            .inner
+            .lock()
+            .unwrap()
+            .meters
+            .get(sandbox_id)
+            .map(|meter| {
+                let throttled = meter.throttled();
+                burrow_vmm::Throttled {
+                    egress: throttled.egress,
+                    ingress: throttled.ingress,
+                }
+            });
         #[cfg(not(target_os = "macos"))]
         {
             let _ = sandbox_id;

@@ -46,7 +46,6 @@ impl HypervisorExt for Hypervisor {
                 guest_oses: &[GuestOs::Linux],
                 is_warm_pool_supported: true,
                 is_tap_networked: true,
-                is_bandwidth_limited: true,
                 is_live_bandwidth_supported: true,
                 is_live_disk_growth_supported: true,
                 is_vcpu_hotplug_supported: false,
@@ -76,7 +75,6 @@ impl HypervisorExt for Hypervisor {
                 is_tap_networked: true,
                 // A limiter's config is read when the NIC is created, and
                 // the API offers no way to change it after.
-                is_bandwidth_limited: true,
                 is_live_bandwidth_supported: false,
                 is_live_disk_growth_supported: true,
                 // arm64 KVM creates every vCPU before the VM first runs, and
@@ -100,8 +98,9 @@ impl HypervisorExt for Hypervisor {
                 // restores into only one running machine at a time.
                 is_warm_pool_supported: false,
                 is_tap_networked: false,
-                is_bandwidth_limited: false,
-                is_live_bandwidth_supported: false,
+                // The node's userspace stack on the other end of the NIC's
+                // socket pair holds the buckets.
+                is_live_bandwidth_supported: true,
                 is_live_disk_growth_supported: false,
                 is_vcpu_hotplug_supported: false,
                 // A running machine's memory can only be ballooned below what
@@ -159,12 +158,9 @@ pub struct Capabilities {
     /// The guest's NIC is a host tap, which the node's firewall polices. A
     /// backend without one has no network until it is given its own.
     pub is_tap_networked: bool,
-    /// The guest's NIC takes a token bucket on each direction
-    /// ([`crate::NetSpec::bandwidth`]).
-    pub is_bandwidth_limited: bool,
-    /// A running guest's NIC can be given new buckets
-    /// ([`crate::Vm::set_bandwidth`]). Without it a change waits for the VM's
-    /// next start or restore.
+    /// A running guest's NIC can be given new buckets, with
+    /// [`crate::Vm::set_bandwidth`] or, for vz, in the node's stack. Without
+    /// it a change waits for the VM's next start or restore.
     pub is_live_bandwidth_supported: bool,
     /// A running guest can be told its disk grew ([`crate::Vm::resize_disk`]), and
     /// grow the filesystem on it. Without it a disk grows only while its
@@ -217,15 +213,6 @@ impl Capabilities {
             if !burrow_display::is_valid_mode(display.width, display.height) {
                 return refuse("give a guest a display of that size");
             }
-        }
-        if !self.is_bandwidth_limited
-            && spec
-                .devices
-                .net
-                .as_ref()
-                .is_some_and(|net| !net.bandwidth.is_unlimited())
-        {
-            return refuse("limit a guest's network bandwidth");
         }
         if let Some(restore) = restore
             && !self.is_lazy_memory_supported

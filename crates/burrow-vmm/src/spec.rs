@@ -57,7 +57,8 @@ pub struct NetSpec {
     pub guest_mac: Option<String>,
     /// Token buckets on the NIC, egress on what the guest transmits and
     /// ingress on what it receives. A restore applies them over whatever the
-    /// snapshot was taken with.
+    /// snapshot was taken with. The vz backend leaves them to the node's
+    /// stack on the other end of its datagram NIC.
     pub bandwidth: burrow_common::bandwidth::Bandwidth,
 }
 

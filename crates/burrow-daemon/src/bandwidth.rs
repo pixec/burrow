@@ -2,7 +2,6 @@
 
 use burrow_common::bandwidth::{Bandwidth, Limit, NodeLimit, Request};
 use burrow_proto::common::v1 as common;
-use burrow_vmm::{Hypervisor, HypervisorExt};
 use tonic::Status;
 
 /// `burrowd --sandbox-egress-*` and `--sandbox-ingress-*`.
@@ -19,24 +18,16 @@ impl NodeBandwidth {
     }
 
     /// The limits a new sandbox runs with: what `requested` asks, and the
-    /// node's defaults for what it leaves out. A hypervisor whose NIC has no
-    /// limiter takes none, and refuses one asked for.
+    /// node's defaults for what it leaves out.
     pub fn resolve(
         &self,
         requested: Option<&common::BandwidthPolicy>,
-        hypervisor: Hypervisor,
-    ) -> Result<Option<common::BandwidthPolicy>, Status> {
-        if !hypervisor.capabilities().is_bandwidth_limited {
-            return match requested.is_some_and(|policy| !is_empty(policy)) {
-                true => Err(unlimitable()),
-                false => Ok(None),
-            };
-        }
+    ) -> Result<common::BandwidthPolicy, Status> {
         let base = Bandwidth {
             egress: self.egress.base(),
             ingress: self.ingress.base(),
         };
-        self.apply(requested, base).map(Some)
+        self.apply(requested, base)
     }
 
     /// `requested` over a sandbox's current limits, for an update.
@@ -44,11 +35,7 @@ impl NodeBandwidth {
         &self,
         requested: &common::BandwidthPolicy,
         current: Bandwidth,
-        hypervisor: Hypervisor,
     ) -> Result<common::BandwidthPolicy, Status> {
-        if !hypervisor.capabilities().is_bandwidth_limited {
-            return Err(unlimitable());
-        }
         self.apply(Some(requested), current)
     }
 
@@ -78,19 +65,6 @@ impl NodeBandwidth {
             (Err(reason), _) | (_, Err(reason)) => Err(Status::invalid_argument(reason)),
         }
     }
-}
-
-fn unlimitable() -> Status {
-    Status::failed_precondition(
-        "a macOS sandbox's network has no rate limiter; leave bandwidth unset",
-    )
-}
-
-fn is_empty(policy: &common::BandwidthPolicy) -> bool {
-    [&policy.egress, &policy.ingress]
-        .into_iter()
-        .flatten()
-        .all(|limit| limit.bytes_per_sec.is_none() && limit.burst_bytes.is_none())
 }
 
 fn limit(limit: Option<&common::BandwidthLimit>) -> Limit {
@@ -160,21 +134,12 @@ mod tests {
 
     #[test]
     fn a_create_records_what_it_resolved_to() {
-        let resolved = node()
-            .resolve(None, Hypervisor::Firecracker)
-            .unwrap()
-            .unwrap();
+        let resolved = node().resolve(None).unwrap();
         let egress = resolved.egress.unwrap();
         assert_eq!(egress.bytes_per_sec, Some(10 * MB));
         assert_eq!(egress.burst_bytes, Some(5 * MB));
         assert_eq!(resolved.ingress.unwrap().bytes_per_sec, Some(0));
-        let resolved = node()
-            .resolve(
-                Some(&asked(None, Some(2 * MB))),
-                Hypervisor::CloudHypervisor,
-            )
-            .unwrap()
-            .unwrap();
+        let resolved = node().resolve(Some(&asked(None, Some(2 * MB)))).unwrap();
         assert_eq!(resolved.egress.unwrap().bytes_per_sec, Some(10 * MB));
         assert_eq!(resolved.ingress.unwrap().bytes_per_sec, Some(2 * MB));
     }
@@ -182,34 +147,20 @@ mod tests {
     #[test]
     fn a_rate_above_the_maximum_is_refused() {
         let err = node()
-            .resolve(Some(&asked(Some(200 * MB), None)), Hypervisor::Firecracker)
+            .resolve(Some(&asked(Some(200 * MB), None)))
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(err.message().contains("maximum"), "{}", err.message());
     }
 
     #[test]
-    fn a_mac_takes_no_limit_and_refuses_one() {
-        assert_eq!(node().resolve(None, Hypervisor::Vz).unwrap(), None);
-        let err = node()
-            .resolve(Some(&asked(Some(MB), None)), Hypervisor::Vz)
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-        assert!(
-            node()
-                .update(&asked(Some(MB), None), Bandwidth::default(), Hypervisor::Vz)
-                .is_err()
-        );
-    }
-
-    #[test]
     fn an_update_keeps_the_direction_it_does_not_name() {
         let current = of(Some(&common::Policy {
-            bandwidth: node().resolve(None, Hypervisor::Firecracker).unwrap(),
+            bandwidth: Some(node().resolve(None).unwrap()),
             ..Default::default()
         }));
         let updated = node()
-            .update(&asked(None, Some(3 * MB)), current, Hypervisor::Firecracker)
+            .update(&asked(None, Some(3 * MB)), current)
             .unwrap();
         assert_eq!(updated.egress.unwrap().bytes_per_sec, Some(10 * MB));
         assert_eq!(updated.ingress.unwrap().burst_bytes, Some(1_500_000));

@@ -854,9 +854,9 @@ enum ConfigCommand {
     },
     /// Change a sandbox's network bandwidth limits. A flag you leave out is
     /// left as it is, except that a rate without a burst takes the default
-    /// burst for that rate. A running Firecracker sandbox takes the change at
-    /// once; a running Cloud Hypervisor sandbox when its VM next starts or
-    /// resumes. Above the node's maximum is refused.
+    /// burst for that rate. A running Firecracker or macOS sandbox takes the
+    /// change at once; a running Cloud Hypervisor sandbox when its VM next
+    /// starts or resumes. Above the node's maximum is refused.
     Bandwidth {
         id: String,
         #[command(flatten)]

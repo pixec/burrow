@@ -1927,9 +1927,14 @@ impl RunningSandbox {
             .advance(vm.cpu_usage_usec(), None);
     }
 
-    /// Folds this VM's limiter counts into the sandbox's totals.
-    async fn absorb_throttled(&self, vm: &Vm) {
-        if let Some(raw) = vm.net_throttled().await {
+    /// Folds the limiter counts into the sandbox's totals: its userspace
+    /// stack's where it has one, otherwise this VM's own.
+    async fn absorb_throttled(&self, vm: &Vm, stack: Option<burrow_vmm::Throttled>) {
+        let raw = match stack {
+            Some(raw) => Some(raw),
+            None => vm.net_throttled().await,
+        };
+        if let Some(raw) = raw {
             self.usage.lock().unwrap().advance_throttled(raw);
         }
     }
@@ -4802,7 +4807,9 @@ impl SandboxManager {
                 && let Some(vm) = slot.as_ref()
             {
                 sandbox.absorb_cpu(vm);
-                sandbox.absorb_throttled(vm).await;
+                sandbox
+                    .absorb_throttled(vm, self.usernets.throttled(sandbox.id()))
+                    .await;
             }
             sandbox.ensure_feed();
         }
@@ -6642,16 +6649,17 @@ impl SandboxManager {
         self.require_settled(sandbox_id)?;
         let sandbox = self.get(sandbox_id).await?;
         let current = crate::bandwidth::of(sandbox.base_record.lock().unwrap().policy.as_ref());
-        let resolved = self
-            .config
-            .bandwidth
-            .update(&requested, current, sandbox.hypervisor)?;
+        let resolved = self.config.bandwidth.update(&requested, current)?;
         let next = crate::bandwidth::limits(Some(&resolved));
         if next == current {
             return Ok((sandbox.record(), ResourceChange::Unchanged, String::new()));
         }
         let mut slot = sandbox.vm.lock().await;
         let (change, reason) = match slot.as_mut() {
+            Some(_) if sandbox.hypervisor == Hypervisor::Vz => {
+                self.usernets.set_bandwidth(sandbox_id, next);
+                (ResourceChange::Live, String::new())
+            }
             Some(vm) if vm.capabilities().is_live_bandwidth_supported => {
                 vm.set_bandwidth(&next).await.map_err(|err| {
                     Status::internal(format!("the VMM refused the new limits: {err}"))
@@ -9078,12 +9086,7 @@ impl SandboxManager {
         let mut policy = policy;
         let resources = policy.resources.clone().unwrap_or_default();
         let machine = self.image_environment(&template).await.machine();
-        if let Ok((hypervisor, _)) = machine {
-            policy.bandwidth = self
-                .config
-                .bandwidth
-                .resolve(policy.bandwidth.as_ref(), hypervisor)?;
-        }
+        policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
         if let Ok((Hypervisor::Vz, _)) = machine
             && has_host_limits(&resources)
         {
@@ -10348,10 +10351,7 @@ impl SandboxManager {
     ) -> Result<common::Sandbox, Status> {
         let manifest = self.snapshots.manifest_for_restore(snapshot_id).await?;
         let mut policy = policy;
-        policy.bandwidth = self
-            .config
-            .bandwidth
-            .resolve(policy.bandwidth.as_ref(), manifest.hypervisor()?)?;
+        policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
         if manifest.is_disk_only {
             return self
                 .create_from_disk_snapshot(id, &manifest, policy, tags, node_id, name, request_id)
@@ -10636,10 +10636,7 @@ impl SandboxManager {
             ));
         }
         let (mut policy, wanted, tags) = Self::fork_policy(source, policy);
-        policy.bandwidth = self
-            .config
-            .bandwidth
-            .resolve(policy.bandwidth.as_ref(), source.hypervisor)?;
+        policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
         if let Some(wanted) = &wanted {
             plan_reshape("a fork", &source.restored_shape(), wanted)?;
         }
@@ -10847,10 +10844,7 @@ impl SandboxManager {
             ));
         }
         let (mut policy, wanted, tags) = Self::fork_policy(source, policy);
-        policy.bandwidth = self
-            .config
-            .bandwidth
-            .resolve(policy.bandwidth.as_ref(), source.hypervisor)?;
+        policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
         // The child restores at the source's shape, which Firecracker takes
         // from the snapshot, and is changed once it runs. Whatever cannot
         // change then is refused here, before the source is paused.

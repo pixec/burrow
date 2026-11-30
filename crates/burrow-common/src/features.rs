@@ -14,11 +14,12 @@ pub const BANDWIDTH: &str = "bandwidth";
 pub const ALL: &[&str] = &[INGRESS, PUBLIC_IPS, BANDWIDTH];
 
 /// What a node on this platform enforces. A macOS node's sandboxes sit behind
-/// a userspace stack with no route a public address could arrive on and no
-/// rate limiter, so it names none of these and is refused all three.
+/// a userspace stack with no route a public address could arrive on, so it
+/// names neither ingress nor public addresses and is refused both. The same
+/// stack limits their bandwidth.
 pub fn enforced() -> Vec<&'static str> {
     ALL.iter()
         .copied()
-        .filter(|_| cfg!(target_os = "linux"))
+        .filter(|feature| cfg!(target_os = "linux") || !matches!(*feature, INGRESS | PUBLIC_IPS))
         .collect()
 }

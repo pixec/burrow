@@ -15,7 +15,8 @@ class Usage:
     rx_bytes: int = 0
     tx_bytes: int = 0
     # Times the bandwidth limit held back what the sandbox sent and received.
-    # Firecracker counts them; under Cloud Hypervisor they stay 0.
+    # Firecracker and macOS nodes count them; under Cloud Hypervisor they
+    # stay 0.
     egress_throttled: int = 0
     ingress_throttled: int = 0
 
@@ -46,7 +47,7 @@ class BandwidthPolicy:
 @dataclass
 class BandwidthUpdate:
     """What `Sandbox.update_bandwidth` did: "live" on a running Firecracker
-    sandbox, "next_boot" on one that is not running, "pending" on a running
+    or macOS sandbox, "next_boot" on one that is not running, "pending" on a running
     Cloud Hypervisor sandbox, which takes the limits when its VM next starts
     or resumes, or "unchanged"."""
 

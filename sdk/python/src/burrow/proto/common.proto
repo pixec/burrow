@@ -544,8 +544,8 @@ message Sandbox {
   uint64 rx_bytes = 12;
   uint64 tx_bytes = 13;
   // Times the sandbox's bandwidth limit held back its traffic, sending and
-  // receiving, accumulated the same way. Firecracker counts them; under
-  // Cloud Hypervisor they stay 0.
+  // receiving, accumulated the same way. Firecracker and macOS nodes count
+  // them; under Cloud Hypervisor they stay 0.
   uint64 egress_throttled = 50;
   uint64 ingress_throttled = 51;
   // The VM is running but its guest agent has not answered yet, or never did.

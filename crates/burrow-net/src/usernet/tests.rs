@@ -5,6 +5,7 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use burrow_common::bandwidth::Limit;
 use burrow_proxy::policy::NetworkMode;
 use burrow_proxy::{AuditLog, EgressEvent, SandboxPolicy};
 use smoltcp::phy::ChecksumCapabilities;
@@ -110,6 +111,11 @@ impl Guest {
         Self::attach_to(&node, audit, net(), policy)
     }
 
+    async fn attach_limited(policy: Policy, bandwidth: Bandwidth) -> Self {
+        let (node, audit) = test_node().await;
+        Self::attach_with(&node, audit, net(), policy, bandwidth)
+    }
+
     /// A guest on `node`, alongside whatever else is attached to it.
     fn attach_to(
         node: &Arc<Node>,
@@ -117,12 +123,33 @@ impl Guest {
         net: SandboxNet,
         policy: Policy,
     ) -> Self {
+        Self::attach_with(node, audit, net, policy, Bandwidth::default())
+    }
+
+    fn attach_with(
+        node: &Arc<Node>,
+        audit: Arc<Mutex<Vec<EgressEvent>>>,
+        net: SandboxNet,
+        policy: Policy,
+        bandwidth: Bandwidth,
+    ) -> Self {
         let (link, theirs) = UnixDatagram::pair().unwrap();
+        // The guest's end as the node sizes it.
+        let sock = socket2::SockRef::from(&link);
+        sock.set_send_buffer_size(1 << 20).unwrap();
+        sock.set_recv_buffer_size(4 << 20).unwrap();
         let theirs = OwnedFd::from(theirs.into_std().unwrap());
         let (tx, rx) = watch::channel(policy);
         let meter = Arc::new(Meter::default());
-        let handle =
-            UserNet::attach(theirs, net, rx, Arc::clone(node), Arc::clone(&meter)).unwrap();
+        let handle = UserNet::attach(
+            theirs,
+            net,
+            rx,
+            Arc::clone(node),
+            Arc::clone(&meter),
+            bandwidth,
+        )
+        .unwrap();
         Self {
             net,
             link,
@@ -1629,4 +1656,125 @@ async fn the_unspecified_address_is_the_node() {
             .await
             .is_err()
     );
+}
+
+/// Each rate with the smallest burst it may have, 64 KiB at these rates.
+fn limited(egress: u64, ingress: u64) -> Bandwidth {
+    let limit = |bytes_per_sec| Limit {
+        bytes_per_sec,
+        burst_bytes: match bytes_per_sec {
+            0 => 0,
+            rate => burrow_common::bandwidth::min_burst(rate),
+        },
+    };
+    Bandwidth {
+        egress: limit(egress),
+        ingress: limit(ingress),
+    }
+}
+
+/// Pings the gateway `count` times at once with 1000 bytes each, and counts
+/// the replies, with how long the last took to arrive.
+async fn ping_burst(guest: &mut Guest, count: u16) -> (usize, Duration) {
+    let data = [0x5a; 1000];
+    let start = tokio::time::Instant::now();
+    for seq_no in 0..count {
+        let echo = Icmpv4Repr::EchoRequest {
+            ident: 9,
+            seq_no,
+            data: &data,
+        };
+        let mut body = vec![0u8; echo.buffer_len()];
+        echo.emit(
+            &mut Icmpv4Packet::new_unchecked(&mut body[..]),
+            &ChecksumCapabilities::default(),
+        );
+        guest.send_ip(GUEST, GATEWAY, IpProtocol::Icmp, &body).await;
+    }
+    let mut replies = 0;
+    let mut last = start;
+    while guest.recv_ip(IpProtocol::Icmp, QUIET).await.is_some() {
+        replies += 1;
+        last = tokio::time::Instant::now();
+    }
+    (replies, last - start)
+}
+
+#[tokio::test]
+async fn egress_past_the_burst_waits_for_the_rate() {
+    let mut guest = Guest::attach_limited(
+        policy(NetworkMode::None, &[], &[], &[]),
+        limited(200_000, 0),
+    )
+    .await;
+    // 100 frames of 1042 bytes: the first 64 KiB at once, the remaining
+    // 38 KB at 200 KB/s, and none of it lost.
+    let (replies, took) = ping_burst(&mut guest, 100).await;
+    assert_eq!(replies, 100);
+    assert!(took >= Duration::from_millis(150), "{took:?}");
+    assert!(took < Duration::from_millis(600), "{took:?}");
+    let throttled = guest.meter.throttled();
+    assert!(throttled.egress >= 1, "{throttled:?}");
+    assert_eq!(throttled.ingress, 0);
+
+    guest.handle.set_bandwidth(Bandwidth::default());
+    let (replies, took) = ping_burst(&mut guest, 100).await;
+    assert_eq!(replies, 100);
+    assert!(took < Duration::from_millis(100), "{took:?}");
+}
+
+#[tokio::test]
+async fn ingress_past_the_burst_is_held_then_dropped() {
+    let mut guest = Guest::attach_limited(
+        policy(NetworkMode::None, &[], &[], &[]),
+        limited(0, 200_000),
+    )
+    .await;
+    // 200 replies of 1042 bytes: 64 KiB pass at once, another 64 KiB (a
+    // fifth of a second at the rate, raised to the smallest burst) waits,
+    // and the rest is dropped.
+    let (replies, took) = ping_burst(&mut guest, 200).await;
+    assert!((115..=135).contains(&replies), "{replies}");
+    assert!(took >= Duration::from_millis(250), "{took:?}");
+    let throttled = guest.meter.throttled();
+    assert!(throttled.ingress >= 1, "{throttled:?}");
+    assert_eq!(throttled.egress, 0);
+}
+
+#[tokio::test]
+async fn a_tcp_download_runs_at_the_limit_and_takes_a_live_change() {
+    const HALF: usize = 300_000;
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = server.accept().await.unwrap();
+        let data: Vec<u8> = (0..2 * HALF).map(|i| (i % 251) as u8).collect();
+        stream.write_all(&data).await.unwrap();
+        let _ = stream.read(&mut [0u8; 1]).await;
+    });
+    let mut guest = Guest::attach_limited(
+        policy(NetworkMode::Open, &[], &[], &[]),
+        limited(0, 250_000),
+    )
+    .await;
+    guest.route(remote(9), at);
+    let mut tcp = guest.connect(40000, remote(9)).await;
+
+    // 64 KiB at once and the rest at 250 KB/s: about 0.94 s, with nothing
+    // lost and nothing reset.
+    let start = tokio::time::Instant::now();
+    let mut data = guest.read(&mut tcp, HALF).await;
+    let limited = start.elapsed();
+    assert!(limited >= Duration::from_millis(800), "{limited:?}");
+    assert!(limited < Duration::from_millis(1500), "{limited:?}");
+    assert!(guest.meter.throttled().ingress >= 1);
+
+    guest.handle.set_bandwidth(Bandwidth::default());
+    let start = tokio::time::Instant::now();
+    let rest = 2 * HALF - data.len();
+    data.extend(guest.read(&mut tcp, rest).await);
+    let unlimited = start.elapsed();
+    assert!(unlimited < limited / 3, "{unlimited:?} against {limited:?}");
+    assert_eq!(data.len(), 2 * HALF);
+    assert!(data.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
 }

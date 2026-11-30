@@ -446,7 +446,7 @@ export interface UpdateBandwidthOptions extends CallOptions, BandwidthOptions {}
 
 /**
  * What {@link Sandbox.updateBandwidth} did: `live` on a running Firecracker
- * sandbox, `next_boot` on one that is not running, `pending` on a running
+ * or macOS sandbox, `next_boot` on one that is not running, `pending` on a running
  * Cloud Hypervisor sandbox, which takes the limits when its VM next starts or
  * resumes, or `unchanged`.
  */
@@ -473,7 +473,8 @@ export interface Usage {
   txBytes: number;
   /**
    * Times the bandwidth limit held back what the sandbox sent and received.
-   * Firecracker counts them; under Cloud Hypervisor they stay 0.
+   * Firecracker and macOS nodes count them; under Cloud Hypervisor they stay
+   * 0.
    */
   egressThrottled: number;
   ingressThrottled: number;

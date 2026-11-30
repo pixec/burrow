@@ -973,16 +973,15 @@ message ResourceOutcome {
 
 // Changes a sandbox's bandwidth limits. An absent field is left as it is,
 // except that a rate given without a burst takes the default burst for that
-// rate. A value above the node's maximum is refused, and so is any limit on a
-// macOS sandbox, whose NIC has no limiter.
+// rate. A value above the node's maximum is refused.
 message UpdateBandwidthRequest {
   string sandbox_id = 1;
   burrow.common.v1.BandwidthLimit egress = 2;
   burrow.common.v1.BandwidthLimit ingress = 3;
 }
 
-// `change` is LIVE for a running Firecracker sandbox, NEXT_BOOT for one that
-// is not running, and PENDING for a running Cloud Hypervisor sandbox, whose
+// `change` is LIVE for a running Firecracker or macOS sandbox, NEXT_BOOT for
+// one that is not running, and PENDING for a running Cloud Hypervisor sandbox, whose
 // VMM cannot change a limit while it runs: `sandbox.policy.bandwidth` holds
 // the new limits from now on, and its VM takes them when it next starts or
 // resumes. `reason` says so.

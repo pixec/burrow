@@ -23,6 +23,9 @@
 //! none | open | allowlist <domain>... [cidr=<a.b.c.d/n>]... [port=<n>]... [deny=<a.b.c.d/n>]...
 //! ```
 //!
+//! or the link's bandwidth, unlimited at first, by writing
+//! `bandwidth <egress-rate> <ingress-rate>` (`20mbit`, `0` for unlimited).
+//!
 //! Every audit record is printed as a JSON line, and written to
 //! `<dir>/egress.jsonl`. Ctrl-C stops the guest.
 
@@ -40,6 +43,7 @@ mod macos {
     use std::path::Path;
     use std::sync::Arc;
 
+    use burrow_common::bandwidth::{Bandwidth, Limit, default_burst, parse_bytes};
     use burrow_net::usernet::{Node, Policy, SandboxNet, UserNet};
     use burrow_proxy::policy::NetworkMode;
     use burrow_proxy::{AuditLog, EgressEvent, SandboxPolicy};
@@ -116,7 +120,14 @@ mod macos {
             router: Arc::default(),
         });
         let (policy_tx, policy_rx) = watch::channel(parse_policy("none")?);
-        let handle = UserNet::attach(host_end, net, policy_rx, node, Arc::default())?;
+        let handle = UserNet::attach(
+            host_end,
+            net,
+            policy_rx,
+            node,
+            Arc::default(),
+            Bandwidth::default(),
+        )?;
         handle.publish(
             tokio::net::TcpListener::bind(("127.0.0.1", ssh_port)).await?,
             22,
@@ -169,11 +180,16 @@ mod macos {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
                     while let Some(line) = lines.next_line().await? {
-                        let reply = match parse_policy(&line) {
-                            Ok(policy) => {
+                        let reply = match line.strip_prefix("bandwidth ") {
+                            Some(rates) => parse_bandwidth(rates).map(|bandwidth| {
+                                handle.set_bandwidth(bandwidth);
+                            }),
+                            None => parse_policy(&line).map(|policy| {
                                 policy_tx.send_replace(policy);
-                                format!("ok {line}\n")
-                            }
+                            }),
+                        };
+                        let reply = match reply {
+                            Ok(()) => format!("ok {line}\n"),
                             Err(err) => format!("err {err}\n"),
                         };
                         print!("policy: {reply}");
@@ -220,6 +236,21 @@ mod macos {
             &[],
             &[],
         ))
+    }
+
+    fn parse_bandwidth(rates: &str) -> Result<Bandwidth> {
+        let limit = |rate: Option<&str>| -> Result<Limit> {
+            let bytes_per_sec = parse_bytes(rate.ok_or("bandwidth <egress-rate> <ingress-rate>")?)?;
+            Ok(Limit {
+                bytes_per_sec,
+                burst_bytes: default_burst(bytes_per_sec),
+            })
+        };
+        let mut rates = rates.split_whitespace();
+        Ok(Bandwidth {
+            egress: limit(rates.next())?,
+            ingress: limit(rates.next())?,
+        })
     }
 
     /// The MAC the `vz` driver derives from the machine identifier.

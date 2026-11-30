@@ -103,7 +103,10 @@
 //!   the node mesh with the node's WireGuard key, and [`Mesh::configure`]
 //!   takes the same peer list a Linux node's `burrow-wg` is given.
 //! - One [`Meter`] per sandbox, kept across its VMs, counts the bytes the
-//!   guest's NIC carries; read it into the sandbox's totals on every sample.
+//!   guest's NIC carries and the times its limits held traffic back; read it
+//!   into the sandbox's totals on every sample.
+//! - The sandbox's [`Bandwidth`] goes to [`UserNet::attach`], and
+//!   [`Handle::set_bandwidth`] changes it on the running stack.
 //! - Drop the [`Handle`] when the VM stops. Nothing of the stack is saved in
 //!   a VM snapshot: attach a fresh one on restore. The guest keeps its lease,
 //!   since the address is the same, and its open connections are reset.
@@ -121,6 +124,7 @@
 //!   unanswered. Denied either way, but unaudited.
 
 mod conn;
+mod limiter;
 mod router;
 mod stack;
 mod udp;
@@ -135,6 +139,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use burrow_common::bandwidth::Bandwidth;
 use burrow_proxy::directory::Directory;
 use burrow_proxy::inspect::Authority;
 use burrow_proxy::{AuditLog, DeniedAddresses, EgressEvent, Proxy, Resolutions, Resolver};
@@ -239,10 +244,22 @@ pub struct Node {
 /// is counted before the stack decides anything about it, so traffic the
 /// policy then drops still counts, and every frame written back to the guest
 /// is counted as it is delivered. ARP and other non-IP frames are not.
+///
+/// It also counts the times each direction's bandwidth limit began holding
+/// traffic back.
 #[derive(Debug, Default)]
 pub struct Meter {
     rx: AtomicU64,
     tx: AtomicU64,
+    egress_throttled: AtomicU64,
+    ingress_throttled: AtomicU64,
+}
+
+/// Times a sandbox's bandwidth limits held its traffic back.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Throttled {
+    pub egress: u64,
+    pub ingress: u64,
 }
 
 impl Meter {
@@ -251,6 +268,21 @@ impl Meter {
             rx_bytes: self.rx.load(Ordering::Relaxed),
             tx_bytes: self.tx.load(Ordering::Relaxed),
         }
+    }
+
+    pub fn throttled(&self) -> Throttled {
+        Throttled {
+            egress: self.egress_throttled.load(Ordering::Relaxed),
+            ingress: self.ingress_throttled.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn throttle(&self, is_egress: bool) {
+        let counter = match is_egress {
+            true => &self.egress_throttled,
+            false => &self.ingress_throttled,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn sent(&self, frame: &[u8]) {
@@ -275,17 +307,18 @@ pub struct UserNet;
 
 impl UserNet {
     /// Starts serving the guest on `fd`, the daemon's end of the socket pair
-    /// whose other end is the guest's NIC. Must be called inside a tokio
-    /// runtime. Everything stops when the returned handle is dropped; what
-    /// the link carried keeps adding up in `meter`.
+    /// whose other end is the guest's NIC, held to `bandwidth`. Must be called
+    /// inside a tokio runtime. Everything stops when the returned handle is
+    /// dropped; what the link carried keeps adding up in `meter`.
     pub fn attach(
         fd: OwnedFd,
         net: SandboxNet,
         policy: watch::Receiver<Policy>,
         node: Arc<Node>,
         meter: Arc<Meter>,
+        bandwidth: Bandwidth,
     ) -> std::io::Result<Handle> {
-        stack::attach(fd, net, policy, node, meter)
+        stack::attach(fd, net, policy, node, meter, bandwidth)
     }
 }
 

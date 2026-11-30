@@ -12,14 +12,16 @@ use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
-    EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint,
+    ETHERNET_HEADER_LEN, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint,
     IpProtocol, Ipv4Packet, TcpPacket, UdpPacket,
 };
+use burrow_common::bandwidth::Bandwidth;
 use tokio::net::{TcpListener, UnixDatagram};
 use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use super::conn::{self, GuestConn};
+use super::limiter::Limiter;
 use super::{Flow, Meter, Node, Policy, SandboxNet, Services, udp, wire};
 use crate::policy::{self, NodeDenials, Transport, Verdict};
 
@@ -50,6 +52,7 @@ struct Queues {
     rx: VecDeque<Vec<u8>>,
     tx: Vec<Vec<u8>>,
     mtu: usize,
+    limiter: Limiter,
 }
 
 struct RxToken(Vec<u8>);
@@ -60,13 +63,17 @@ impl phy::RxToken for RxToken {
     }
 }
 
-struct TxToken<'a>(&'a mut Vec<Vec<u8>>);
+struct TxToken<'a> {
+    tx: &'a mut Vec<Vec<u8>>,
+    limiter: &'a mut Limiter,
+}
 
 impl phy::TxToken for TxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut buf = vec![0u8; len];
         let r = f(&mut buf);
-        self.0.push(buf);
+        self.tx.push(buf);
+        self.limiter.delivered(ETHERNET_HEADER_LEN + len);
         r
     }
 }
@@ -75,13 +82,24 @@ impl Device for Queues {
     type RxToken<'a> = RxToken;
     type TxToken<'a> = TxToken<'a>;
 
+    /// A reply to a received packet is never held back: smoltcp sends one
+    /// only for a reset or a challenge ACK.
     fn receive(&mut self, _: SmolInstant) -> Option<(RxToken, TxToken<'_>)> {
         let packet = self.rx.pop_front()?;
-        Some((RxToken(packet), TxToken(&mut self.tx)))
+        Some((
+            RxToken(packet),
+            TxToken {
+                tx: &mut self.tx,
+                limiter: &mut self.limiter,
+            },
+        ))
     }
 
     fn transmit(&mut self, _: SmolInstant) -> Option<TxToken<'_>> {
-        Some(TxToken(&mut self.tx))
+        self.limiter.may_deliver(Instant::now()).then_some(TxToken {
+            tx: &mut self.tx,
+            limiter: &mut self.limiter,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -417,10 +435,21 @@ impl Shared {
     }
 
     /// Polls smoltcp, decides the flows whose SYNs just arrived, and returns
-    /// every frame ready for the guest with how long smoltcp can wait.
-    fn poll(self: &Arc<Self>) -> (Vec<Vec<u8>>, Option<Duration>) {
+    /// every frame the ingress limit lets go to the guest, how long the
+    /// driver can wait, and whether the limit held anything back.
+    fn poll(self: &Arc<Self>) -> (Vec<Vec<u8>>, Option<Duration>, bool) {
         let mut inner = self.lock();
         let inner = &mut *inner;
+        // Frames built outside smoltcp go first, so a flow saturating the
+        // limit cannot starve ARP, DNS and the rest.
+        let mut out = Vec::new();
+        let frames = std::mem::take(&mut inner.frames);
+        let routed = std::mem::take(&mut *self.routed.lock().unwrap());
+        inner
+            .device
+            .limiter
+            .deliver(frames.into_iter().chain(routed), Instant::now(), &mut out);
+
         let now = self.now();
         inner.iface.poll(now, &mut inner.device, &mut inner.sockets);
 
@@ -444,16 +473,26 @@ impl Shared {
         });
         udp::expire(inner, Instant::now());
 
-        let mut out = std::mem::take(&mut inner.frames);
-        out.append(&mut self.routed.lock().unwrap());
         for packet in inner.device.tx.drain(..) {
             out.push(wire::ethernet(&self.net, EthernetProtocol::Ipv4, &packet));
         }
-        let delay = inner
+        let mut delay = inner
             .iface
             .poll_delay(now, &inner.sockets)
             .map(|d| Duration::from_micros(d.total_micros()));
-        (out, delay)
+        let limiter = &mut inner.device.limiter;
+        let is_held = limiter.has_held();
+        let wait = limiter.ingress_wait();
+        if let Some(wait) = wait {
+            // smoltcp asks to be polled at once while it has a frame it may
+            // not send, which would only spin until the bucket refills; held
+            // frames are due when it does, whatever smoltcp's timers say.
+            delay = Some(match (delay, is_held) {
+                (Some(delay), false) => delay.max(wait),
+                _ => wait,
+            });
+        }
+        (out, delay, wait.is_some())
     }
 
     /// Decides one new TCP flow and starts whatever carries it.
@@ -656,6 +695,16 @@ impl Handle {
         self.shared.lock().is_leased
     }
 
+    /// Holds the link to new limits from now on.
+    pub fn set_bandwidth(&self, bandwidth: Bandwidth) {
+        self.shared
+            .lock()
+            .device
+            .limiter
+            .set(bandwidth, Instant::now());
+        self.shared.wake.notify_one();
+    }
+
     /// Opens a TCP connection to `port` in the guest, from the gateway.
     pub async fn connect(&self, port: u16) -> std::io::Result<GuestConn> {
         self.shared.connect(port).await
@@ -706,6 +755,7 @@ pub(super) fn attach(
     policy: watch::Receiver<Policy>,
     node: Arc<Node>,
     meter: Arc<Meter>,
+    bandwidth: Bandwidth,
 ) -> std::io::Result<Handle> {
     let socket = std::os::unix::net::UnixDatagram::from(fd);
     socket.set_nonblocking(true)?;
@@ -722,6 +772,7 @@ pub(super) fn attach(
         rx: VecDeque::new(),
         tx: Vec::new(),
         mtu: usize::from(net.mtu),
+        limiter: Limiter::new(bandwidth, epoch),
     };
     let mut config = Config::new(HardwareAddress::Ip);
     config.random_seed = u64::from(std::process::id()) ^ epoch.elapsed().as_nanos() as u64;
@@ -803,20 +854,28 @@ async fn watch_policy(
 
 /// Moves frames between the socket pair and the stack until either end
 /// goes away.
+///
+/// While the egress limit is spent nothing more is read from the guest, and
+/// its frames wait in the socket pair until the bucket refills.
 async fn drive(shared: Arc<Shared>, socket: UnixDatagram, meter: Arc<Meter>) {
     let mut buf = vec![0u8; 65536];
+    let (mut was_egress_held, mut was_ingress_held) = (false, false);
     loop {
-        {
+        let egress_wait = {
             let mut inner = shared.lock();
             if inner.is_closed {
                 return;
             }
             for _ in 0..RX_BATCH {
+                if !inner.device.limiter.is_egress_ready(Instant::now()) {
+                    break;
+                }
                 match socket.try_recv(&mut buf) {
                     // The guest's end closed: the machine is gone.
                     Ok(0) => return,
                     Ok(n) => {
                         meter.sent(&buf[..n]);
+                        inner.device.limiter.sent(n);
                         shared.ingest(&mut inner, &buf[..n]);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -826,8 +885,9 @@ async fn drive(shared: Arc<Shared>, socket: UnixDatagram, meter: Arc<Meter>) {
                     }
                 }
             }
-        }
-        let (out, delay) = shared.poll();
+            inner.device.limiter.egress_wait()
+        };
+        let (out, delay, is_ingress_held) = shared.poll();
         for frame in out {
             match send(&socket, &frame).await {
                 Ok(true) => meter.delivered(&frame),
@@ -835,16 +895,30 @@ async fn drive(shared: Arc<Shared>, socket: UnixDatagram, meter: Arc<Meter>) {
                 Err(_) => return,
             }
         }
+        if egress_wait.is_some() && !was_egress_held {
+            meter.throttle(true);
+        }
+        if is_ingress_held && !was_ingress_held {
+            meter.throttle(false);
+        }
+        (was_egress_held, was_ingress_held) = (egress_wait.is_some(), is_ingress_held);
         // Never zero: a socket whose SYN-ACK is held back asks to be polled
         // now on every pass until its flow is decided, and spinning on that
         // would starve the very task deciding it.
         let delay = delay
             .unwrap_or(Duration::from_secs(1))
+            .min(egress_wait.unwrap_or(Duration::MAX))
             .max(Duration::from_millis(1));
-        tokio::select! {
-            ready = socket.readable() => if ready.is_err() { return },
-            _ = shared.wake.notified() => {}
-            _ = tokio::time::sleep(delay) => {}
+        match egress_wait {
+            None => tokio::select! {
+                ready = socket.readable() => if ready.is_err() { return },
+                _ = shared.wake.notified() => {}
+                _ = tokio::time::sleep(delay) => {}
+            },
+            Some(_) => tokio::select! {
+                _ = shared.wake.notified() => {}
+                _ = tokio::time::sleep(delay) => {}
+            },
         }
     }
 }
