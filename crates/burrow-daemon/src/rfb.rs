@@ -78,7 +78,7 @@ const JPEG_QUALITY: [(u8, bool); 10] = [
 /// Tight's limits on one rectangle.
 const TIGHT_MAX_WIDTH: u32 = 2048;
 const TIGHT_MAX_PIXELS: u32 = 65536;
-/// Damage rectangles kept apart before they are merged into their bounds.
+/// Damage rectangles kept apart before the closest of them merge.
 const MAX_DIRTY: usize = 32;
 /// The largest piece of a server message sent at once, well inside any
 /// gRPC client's default message limit.
@@ -1292,8 +1292,8 @@ mod tests {
         for i in 0..MAX_DIRTY as u32 {
             dirty.add(Rect::new(200 + i * 2, 0, 1, 1));
         }
-        assert_eq!(dirty.0.len(), 1);
-        assert_eq!(dirty.take(150, 150), [Rect::new(0, 0, 150, 100)]);
+        assert_eq!(dirty.0.len(), MAX_DIRTY);
+        assert_eq!(dirty.take(150, 150), [Rect::new(0, 0, 100, 100)]);
         assert!(dirty.is_empty());
     }
 

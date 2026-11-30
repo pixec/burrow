@@ -68,6 +68,10 @@ impl Rect {
         self.width == 0 || self.height == 0
     }
 
+    pub fn area(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+
     /// Whether the rectangle lies inside a `width` x `height` area, without
     /// overflow.
     pub fn fits(&self, width: u32, height: u32) -> bool {
@@ -106,16 +110,31 @@ impl Rect {
 }
 
 /// Adds `rect` to the damage in `rects`, kept apart from the rest unless one
-/// holds the other, and merged into their bounds past `max`.
+/// holds the other. Past `max`, the two whose bounds add the least area
+/// merge, so damage spread over many small places stays small.
 pub fn add_damage(rects: &mut Vec<Rect>, rect: Rect, max: usize) {
     if rect.is_empty() || rects.iter().any(|held| held.union(&rect) == *held) {
         return;
     }
     rects.retain(|held| rect.union(held) != rect);
     rects.push(rect);
-    if rects.len() > max {
-        let bounds = rects.iter().skip(1).fold(rects[0], |a, b| a.union(b));
-        *rects = vec![bounds];
+    while rects.len() > max.max(1) {
+        let mut pair = (0, 1);
+        let mut least = u64::MAX;
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let added = rects[i]
+                    .union(&rects[j])
+                    .area()
+                    .saturating_sub(rects[i].area() + rects[j].area());
+                if added < least {
+                    (pair, least) = ((i, j), added);
+                }
+            }
+        }
+        let merged = rects[pair.0].union(&rects[pair.1]);
+        rects.retain(|held| merged.union(held) != merged);
+        rects.push(merged);
     }
 }
 
@@ -147,7 +166,23 @@ mod tests {
         for i in 0..4 {
             add_damage(&mut rects, Rect::new(200 + i * 2, 0, 1, 1), 4);
         }
-        assert_eq!(rects, [Rect::new(0, 0, 207, 100)]);
+        assert_eq!(
+            rects,
+            [
+                Rect::new(0, 0, 100, 100),
+                Rect::new(204, 0, 1, 1),
+                Rect::new(206, 0, 1, 1),
+                Rect::new(200, 0, 3, 1),
+            ]
+        );
+
+        // Lines changed in two columns far apart merge within their column.
+        let mut lines = Vec::new();
+        for i in 0..40 {
+            add_damage(&mut lines, Rect::new(i % 2 * 500, i * 18, 8, 10), 16);
+        }
+        assert_eq!(lines.len(), 16);
+        assert!(lines.iter().map(Rect::area).sum::<u64>() < 2 * 8 * 720);
     }
 
     #[test]
