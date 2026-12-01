@@ -74,6 +74,9 @@ async fn connect_timed(
             async move {
                 let stream = guest.connect(AGENT_PORT).await?;
                 *recorder.lock().unwrap() = Some(std::time::Instant::now());
+                tokio::time::timeout(timeout, greeted(&stream))
+                    .await
+                    .map_err(std::io::Error::from)??;
                 Ok::<_, burrow_vmm::Error>(TokioIo::new(stream))
             }
         }))
@@ -85,6 +88,47 @@ async fn connect_timed(
             .max_encoding_message_size(burrow_proto::MAX_MESSAGE_BYTES),
         at,
     ))
+}
+
+/// Waits for the agent to speak first, as an HTTP/2 server does with its
+/// settings the moment it accepts.
+///
+/// A connection the guest closes before then never reached the agent: a
+/// guest restored moments ago drops every connection made before it has
+/// reset its vsock, without a word, and a call sent on one is cut off. Such
+/// a connection fails here instead, and is dialled again.
+async fn greeted(stream: &tokio::net::UnixStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    loop {
+        stream.readable().await?;
+        let peeked = stream.try_io(tokio::io::Interest::READABLE, || {
+            let mut byte = 0u8;
+            // SAFETY: a one-byte peek into `byte` on a socket the stream owns.
+            let n = unsafe {
+                libc::recv(
+                    stream.as_raw_fd(),
+                    (&raw mut byte).cast(),
+                    1,
+                    libc::MSG_PEEK,
+                )
+            };
+            match n {
+                n if n < 0 => Err(std::io::Error::last_os_error()),
+                n => Ok(n),
+            }
+        });
+        match peeked {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "the guest closed the connection before its agent answered",
+                ));
+            }
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// A [`connect_when_ready`] already under way, on a task of its own.
