@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pixec-burrow"
-version = "0.1.0"
+version = "0.2.1"
 description = "Python client for Burrow, self-hosted microVM sandboxes for running untrusted code"
 readme = "README.md"
 license = "MIT"

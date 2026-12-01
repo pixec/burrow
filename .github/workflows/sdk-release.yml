@@ -4,8 +4,9 @@
 #
 #   git tag v0.1.0 && git push origin v0.1.0
 #
-# The tag must match the version in sdk/python/pyproject.toml and
-# sdk/typescript/package.json.
+# The tag is the version: a release stamps it into sdk/python/pyproject.toml
+# and sdk/typescript/package.json before building, as release.yml does for
+# the crates, so neither file needs editing for a release.
 #
 # A manual run with `dev` set publishes a prerelease of the commit it runs on:
 # npm gets <version>-dev.<UTC minute>.g<short hash> under the `next` dist-tag,
@@ -48,11 +49,16 @@ jobs:
         with:
           python-version: "3.10"
 
-      - name: Version matches the tag
+      - name: Set the version from the tag
         if: env.RELEASE == 'true'
         run: |
-          version=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
-          test "v$version" = "$GITHUB_REF_NAME" || { echo "pyproject.toml says $version, tag is $GITHUB_REF_NAME"; exit 1; }
+          v="${GITHUB_REF_NAME#v}"
+          case "$v" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "tag $GITHUB_REF_NAME is not a version" >&2; exit 1 ;;
+          esac
+          sed -i "0,/^version = \"[^\"]*\"/s//version = \"$v\"/" pyproject.toml
+          grep -m1 '^version' pyproject.toml
 
       - name: Stamp a dev version
         if: env.DEV == 'true'
@@ -117,11 +123,15 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
 
-      - name: Version matches the tag
+      - name: Set the version from the tag
         if: env.RELEASE == 'true'
         run: |
-          version=$(node -p "require('./package.json').version")
-          test "v$version" = "$GITHUB_REF_NAME" || { echo "package.json says $version, tag is $GITHUB_REF_NAME"; exit 1; }
+          v="${GITHUB_REF_NAME#v}"
+          case "$v" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "tag $GITHUB_REF_NAME is not a version" >&2; exit 1 ;;
+          esac
+          npm version "$v" --no-git-tag-version --allow-same-version
 
       - name: Stamp a dev version
         if: env.DEV == 'true'
