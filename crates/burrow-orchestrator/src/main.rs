@@ -125,8 +125,9 @@ struct Args {
     #[arg(long, env = "BURROW_ORCHESTRATOR_ADVERTISE")]
     advertise: Option<String>,
     /// Seconds without a heartbeat after which a node is written off: its entry
-    /// and every placement against it are dropped, releasing the names and
-    /// capacity they held. 0 disables it. Far longer than the 15s health
+    /// is dropped, and its suspended sandboxes with state in the object store
+    /// are kept with no node, for a start to place elsewhere. The rest wait
+    /// for it, placed there. 0 disables it. Far longer than the 15s health
     /// threshold, which only means "unreachable right now".
     #[arg(long, default_value_t = 86_400, env = "BURROW_NODE_EXPIRY_SECS")]
     node_expiry_secs: u64,
@@ -990,13 +991,13 @@ const CLAIM_ORPHAN_SECS: i64 = 600;
 
 /// Writes off nodes that have been silent far longer than unhealthy.
 ///
-/// A node silent for `expiry` is presumed gone: its placements are dropped so
-/// the names and capacity they held come back, and its entry with them. If it
-/// ever comes back, it destroys whatever it still holds, since the store lists
-/// nothing for it. A suspended sandbox whose state is in the object store is
-/// kept, unplaced, for the next start to put on another node. Its open usage
-/// intervals are closed at its last heartbeat, so none of the silence is
-/// attributed to its sandboxes.
+/// A node silent for `expiry` is presumed gone, and its entry and credential
+/// are dropped. A suspended sandbox whose state is in the object store is
+/// kept, unplaced, for the next start to put on another node. Every other
+/// sandbox stays placed on it: if it comes back holding one at the same
+/// generation it keeps it, and it destroys only what was deleted or placed
+/// elsewhere since. Its open usage intervals are closed at its last
+/// heartbeat, so none of the silence is attributed to its sandboxes.
 async fn reap_dead_nodes(state: Arc<OrchestratorState>, expiry: Option<std::time::Duration>) {
     let period = expiry.map_or(REAP_INTERVAL, |expiry| REAP_INTERVAL.min(expiry));
     let mut ticker = tokio::time::interval(period);
@@ -1066,7 +1067,7 @@ async fn write_off_node(
         }
     };
     ledger::write_off_node(state, node_id).await;
-    let sandboxes::WrittenOff { dropped, unplaced } = written_off;
+    let sandboxes::WrittenOff { stayed, unplaced } = written_off;
     // Its snapshots go with it: they only ever existed on that node.
     // Its durable volumes stay, to be taken from it.
     state.snapshots.forget_node(node_id);
@@ -1082,12 +1083,13 @@ async fn write_off_node(
     }
     tracing::warn!(
         node_id,
-        placements = dropped.len(),
-        names = dropped.iter().filter(|s| !s.name.is_empty()).count(),
+        stayed = stayed.len(),
+        first_stayed = stayed.first().map(|s| s.id.as_str()),
         unplaced = unplaced.len(),
         volumes,
-        "node has been silent past its expiry; forgetting it and every \
-         placement recorded against it, except those the object store can bring back"
+        "node has been silent past its expiry; forgetting it. What the object store \
+         can bring back is kept with no node; the rest stays placed on it, unreachable \
+         until it returns or is deleted"
     );
     true
 }

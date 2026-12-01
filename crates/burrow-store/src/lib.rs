@@ -381,7 +381,8 @@ pub enum Reconciled {
 pub struct NodeReconciled {
     /// Rows no node held that the node holds at their generation, placed
     /// back on it: nothing has placed them since it held them, so its copy
-    /// is current. A node written off and back keeps what it still has.
+    /// is current. A node written off and back keeps what it still has, and
+    /// each is restated from its report in the same transaction.
     pub replaced: Vec<PlacementRow>,
     /// What the node holds that no row lists for it at that generation.
     pub destroy: Vec<(String, i64)>,
@@ -406,7 +407,8 @@ pub enum VolumeRemoval {
 }
 
 /// A placement whose node no longer holds it, and the record it was kept
-/// with when it was kept unplaced.
+/// with when it was kept unplaced. `None` is a row deleted, or in a
+/// write-off, one left on its node.
 #[derive(Debug)]
 pub struct Lost {
     pub row: PlacementRow,
@@ -1799,7 +1801,8 @@ impl Store {
                 sqlx::query(fill).bind(&listing).execute(&mut *tx).await?;
 
                 let replaced: Vec<PlacementRaw> = sqlx::query_as(AssertSqlSafe(format!(
-                    "UPDATE placements SET node_id=$1, missed=0, version=placements.version + 1
+                    "UPDATE placements SET node_id=$1, missed=0, report_hash=0,
+                        version=placements.version + 1
                      FROM reported r
                      WHERE placements.node_id='' AND r.id = placements.id
                        AND r.generation = placements.generation
@@ -2309,9 +2312,11 @@ impl Store {
     /// Removes a node silent since before `before_ms`, for the leader of
     /// `epoch` only, and settles every placement on it in the same
     /// transaction: `lose` gives the record of one the object store can
-    /// bring back, which is kept with no node, and `None` for one it cannot,
-    /// which is deleted with its claims. `None` when the node has been heard
-    /// from since, or a later leader has taken over.
+    /// bring back, which is kept with no node, and `None` for one only the
+    /// node holds, which stays placed on it for its return. Every placement
+    /// comes back, one that stayed with `unplaced` as `None`. `None`
+    /// when the node has been heard from since, or a later leader has taken
+    /// over.
     pub async fn write_off_node(
         &self,
         id: &str,
@@ -2346,7 +2351,7 @@ impl Store {
                 let mut lost = Vec::with_capacity(rows.len());
                 for row in rows.into_iter().map(placement_row) {
                     let unplaced = lose(&row);
-                    if settle_lost!(tx, &row, unplaced.as_deref()) {
+                    if unplaced.is_none() || settle_lost!(tx, &row, unplaced.as_deref()) {
                         lost.push(Lost { row, unplaced });
                     }
                 }
@@ -4049,7 +4054,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lost.len(), 1);
-        assert!(store.get_placement("a").await.unwrap().is_none());
+        let stayed = store.get_placement("a").await.unwrap().unwrap();
+        assert_eq!((stayed.node_id.as_str(), stayed.generation), ("n1", 1));
         assert!(store.list_nodes().await.unwrap().is_empty());
     }
 

@@ -10,7 +10,9 @@
 //! one placed here again. A delete is the row's absence, so it needs no
 //! tombstone and no reachable node. A sandbox kept unplaced when its node was
 //! written off goes back to that node if it returns still holding it at the
-//! same generation, since nothing has placed it since.
+//! same generation, since nothing has placed it since. One the object store
+//! cannot bring back stays placed on the written-off node, and so is kept by
+//! it on its return unless deleted meanwhile.
 //!
 //! The registry caches the rows for reads and routing, and catches up with
 //! other replicas' writes once a second. Decisions are taken in the store.
@@ -329,7 +331,8 @@ fn with_held_usage(cache: &Cache, id: &str, mut entry: Placed) -> Placed {
 /// What writing off a node did with the sandboxes placed on it.
 #[derive(Debug, Default)]
 pub struct WrittenOff {
-    pub dropped: Vec<common::Sandbox>,
+    /// Sandboxes only that node holds, left placed on it for its return.
+    pub stayed: Vec<common::Sandbox>,
     pub unplaced: Vec<common::Sandbox>,
 }
 
@@ -946,6 +949,11 @@ impl SandboxRegistry {
     /// not carry its own, and whose CPU, which wrote the saved memory, on
     /// every one. One holding public addresses is kept unplaced too, but only
     /// its own node can take it back: the addresses reach nowhere else.
+    ///
+    /// Any other sandbox exists only on the node, so it stays placed there,
+    /// unreachable, with its name: a node that returns holding it at that
+    /// generation keeps it and is handed its data key, and a delete in the
+    /// meantime has the node destroy it when it is heard from.
     pub async fn write_off(
         &self,
         node_id: &str,
@@ -967,16 +975,16 @@ impl SandboxRegistry {
         let mut out = WrittenOff::default();
         let mut cache = self.cache.lock().unwrap();
         for lost in lost {
-            let kept = lost.unplaced.as_deref().and_then(decode);
-            let entry = kept.clone().map(|sandbox| Placed {
-                sandbox,
+            let Some(kept) = lost.unplaced.as_deref().and_then(decode) else {
+                out.stayed.extend(decode(&lost.row.record));
+                continue;
+            };
+            let entry = Placed {
+                sandbox: kept.clone(),
                 generation: lost.row.generation,
-            });
-            self.cached(&mut cache, &lost.row.id, entry);
-            match kept {
-                Some(sandbox) => out.unplaced.push(sandbox),
-                None => out.dropped.extend(decode(&lost.row.record)),
-            }
+            };
+            self.cached(&mut cache, &lost.row.id, Some(entry));
+            out.unplaced.push(kept);
         }
         Ok(Some(out))
     }
@@ -1089,6 +1097,24 @@ impl SandboxRegistry {
                 });
             self.cached(&mut cache, &gone.row.id, entry);
             lost.push(gone.row.id);
+        }
+        // The store's placement wins over a copy at another generation, even
+        // one that ran on past the state the placement was taken up from.
+        for (id, generation) in &applied.destroy {
+            let (Some(current), Some(copy)) = (cache.get(id), by_id.get(id.as_str())) else {
+                continue;
+            };
+            tracing::warn!(
+                sandbox = id,
+                node_id,
+                copy_generation = generation,
+                copy_state = copy.state,
+                copy_checkpoint_at_unix_ms = copy.checkpoint_at_unix_ms,
+                placed_on = current.sandbox.node_id,
+                placed_generation = current.generation,
+                placed_state = current.sandbox.state,
+                "node holds a copy at another generation than the store places; destroying its copy"
+            );
         }
         // Usage moves on every beat; the replica the node beats to answers
         // with the latest without writing it each time.
@@ -1647,6 +1673,161 @@ mod tests {
         assert!(out.destroy.is_empty());
         assert_eq!(out.replaced, ["sbx_a"]);
         assert_eq!(registry.node_of("sbx_a").as_deref(), Some("n1"));
+    }
+
+    async fn settled(registry: &SandboxRegistry, sandbox: common::Sandbox) {
+        let mut reservation = registry.reserve(&sandbox.id, "").await.unwrap();
+        registry
+            .write_ahead(&mut reservation, sandbox.clone())
+            .await
+            .unwrap();
+        registry.settle(sandbox, FIRST_GENERATION).await.unwrap();
+        reservation.keep();
+    }
+
+    async fn written_off(registry: &SandboxRegistry, node: &str) -> WrittenOff {
+        let epoch = registry.store().next_leader_epoch().await.unwrap();
+        registry
+            .write_off(node, &common::NodeInfo::default(), i64::MAX, epoch)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A node written off holding a suspended sandbox it had not uploaded
+    /// yet, a running one and a stopped one used to lose all three: their
+    /// rows were deleted, its upload was refused a data key, and its return
+    /// destroyed them. They stay placed on it, and its return at the same
+    /// generation keeps them.
+    #[tokio::test]
+    async fn a_written_off_node_back_with_what_only_it_holds_keeps_it() {
+        let registry = SandboxRegistry::in_memory().await;
+        with_node(&registry, "n1").await;
+        for (id, state) in [
+            ("sbx_suspended", common::SandboxState::Suspended),
+            ("sbx_running", common::SandboxState::Running),
+            ("sbx_stopped", common::SandboxState::Stopped),
+        ] {
+            let held = common::Sandbox {
+                state: state as i32,
+                name: id.into(),
+                ..sandbox(id, "n1")
+            };
+            settled(&registry, held).await;
+        }
+        let out = written_off(&registry, "n1").await;
+        assert_eq!(out.stayed.len(), 3);
+        assert!(out.unplaced.is_empty());
+        for id in ["sbx_suspended", "sbx_running", "sbx_stopped"] {
+            let row = registry.store().get_placement(id).await.unwrap().unwrap();
+            assert_eq!((row.node_id.as_str(), row.generation), ("n1", 1));
+            assert_eq!(registry.id_by_name(id).as_deref(), Some(id));
+        }
+
+        with_node(&registry, "n1").await;
+        let held = [("sbx_suspended", 1), ("sbx_running", 1), ("sbx_stopped", 1)];
+        for seq in 1..4 {
+            let out = beat(&registry, "n1", seq, &held).await;
+            assert!(out.destroy.is_empty() && out.lost.is_empty());
+        }
+        assert_eq!(registry.node_of("sbx_suspended").as_deref(), Some("n1"));
+    }
+
+    /// What a returning node holds is destroyed only when the store has
+    /// moved on: the sandbox was deleted, or is placed at another
+    /// generation than the copy, older or newer.
+    #[tokio::test]
+    async fn a_written_off_node_loses_only_what_moved_on_without_it() {
+        let registry = SandboxRegistry::in_memory().await;
+        with_node(&registry, "n1").await;
+        for id in ["sbx_deleted", "sbx_kept", "sbx_ahead"] {
+            settled(&registry, sandbox(id, "n1")).await;
+        }
+        written_off(&registry, "n1").await;
+        registry.remove("sbx_deleted").await.unwrap();
+
+        with_node(&registry, "n1").await;
+        let out = beat(
+            &registry,
+            "n1",
+            1,
+            &[("sbx_deleted", 1), ("sbx_kept", 1), ("sbx_ahead", 2)],
+        )
+        .await;
+        assert_eq!(destroyed(&out), [("sbx_ahead", 2), ("sbx_deleted", 1)]);
+        assert_eq!(registry.node_of("sbx_kept").as_deref(), Some("n1"));
+        assert!(registry.get("sbx_deleted").is_none());
+    }
+
+    /// A running sandbox with a checkpoint is kept unplaced as what its
+    /// checkpoint restores. Started elsewhere from it, the newer placement
+    /// wins over the copy its node ran on past the checkpoint. Not started,
+    /// the copy is placed back and restated from the node's report, rather
+    /// than left as the checkpoint said.
+    #[tokio::test]
+    async fn a_checkpointed_copy_yields_to_a_newer_placement_and_is_restated_otherwise() {
+        let registry = SandboxRegistry::in_memory().await;
+        with_node(&registry, "n1").await;
+        with_node(&registry, "n2").await;
+        let checkpointed = |id: &str| common::Sandbox {
+            checkpoint_at_unix_ms: 1_787_000_000_000,
+            checkpoint_kind: common::CheckpointKind::Memory as i32,
+            ..sandbox(id, "n1")
+        };
+        settled(&registry, checkpointed("sbx_moved")).await;
+        settled(&registry, checkpointed("sbx_back")).await;
+        let out = written_off(&registry, "n1").await;
+        assert_eq!(out.unplaced.len(), 2);
+        let kept = registry.get("sbx_back").unwrap();
+        assert_eq!(kept.state, common::SandboxState::Suspended as i32);
+
+        let (current, generation) = registry.placed("sbx_moved").await.unwrap();
+        let on_n2 = registry
+            .move_to(&current, "", generation, "n2")
+            .await
+            .unwrap();
+        registry
+            .settle(
+                common::Sandbox {
+                    node_id: "n2".into(),
+                    ..checkpointed("sbx_moved")
+                },
+                on_n2,
+            )
+            .await
+            .unwrap();
+
+        with_node(&registry, "n1").await;
+        let mut held = listing(&[("sbx_moved", 1), ("sbx_back", 1)]);
+        for report in &mut held {
+            report.checkpoint_at_unix_ms = 1_787_000_000_000;
+            report.checkpoint_kind = common::CheckpointKind::Memory as i32;
+        }
+        let row = burrow_store::NodeRow {
+            id: "n1".into(),
+            last_heartbeat_ms: burrow_common::unix_now_ms(),
+            ..Default::default()
+        };
+        let out = registry
+            .reconcile(
+                row,
+                &common::NodeInfo::default(),
+                1,
+                &held,
+                Holdings::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(destroyed(&out), [("sbx_moved", 1)]);
+        assert_eq!(out.replaced, ["sbx_back"]);
+        assert_eq!(out.restated, 1);
+        assert_eq!(registry.node_of("sbx_moved").as_deref(), Some("n2"));
+        let back = registry.get("sbx_back").unwrap();
+        assert_eq!(
+            (back.node_id.as_str(), back.state),
+            ("n1", common::SandboxState::Running as i32)
+        );
+        assert!(back.state_reason.is_empty());
     }
 
     /// A create or adopt taking longer than the pending deadline is listed
