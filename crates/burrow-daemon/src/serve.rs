@@ -2011,6 +2011,7 @@ fn restrict_to_owner(path: &std::path::Path) {
 fn restrict_to_owner(_path: &std::path::Path) {}
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
+    raise_open_files_limit();
     // Before the warm policy, whose shapes are sized by it.
     crate::sandbox::set_memory_hotplug_max(args.memory_hotplug_max_mib);
     // Before anything is opened: a malformed label is a startup error, not a
@@ -2704,6 +2705,36 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Raises the soft open-files limit to the hard one. Each sandbox holds about
+/// a dozen descriptors (tap, vsock, memory, sockets), and systemd's default
+/// soft limit of 1024 would stop a node near 90 sandboxes.
+fn raise_open_files_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit and setrlimit only read and write the struct passed.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    if limit.rlim_cur < limit.rlim_max {
+        let raised = libc::rlimit {
+            rlim_cur: limit.rlim_max,
+            rlim_max: limit.rlim_max,
+        };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } != 0 {
+            tracing::warn!(
+                soft = limit.rlim_cur,
+                hard = limit.rlim_max,
+                "could not raise the open-files limit"
+            );
+            return;
+        }
+        limit = raised;
+    }
+    tracing::info!(open_files = limit.rlim_cur, "open-files limit");
 }
 
 #[cfg(test)]
