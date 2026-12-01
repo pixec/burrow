@@ -790,13 +790,7 @@ pub fn decide(
     if destination == IpAddr::V4(host) || node.is_node(destination) {
         return match transport {
             Transport::Icmp => Verdict::Host,
-            Transport::Udp
-                if destination == IpAddr::V4(host)
-                    && port == DNS_PORT
-                    && !matches!(rules.mode, Mode::None | Mode::Unspecified) =>
-            {
-                Verdict::Host
-            }
+            Transport::Udp if destination == IpAddr::V4(host) && port == DNS_PORT => Verdict::Host,
             Transport::Tcp
                 if destination == IpAddr::V4(host)
                     && port == PROXY_PORT
@@ -1175,6 +1169,14 @@ mod tests {
             outbound: Reach::Closed,
             inbound: Reach::Open,
         }];
+        // No egress but a membership: the resolver on the gateway and the
+        // peer's port 53, and nothing else on 53.
+        let mut none_with_peer = sandbox(Mode::None);
+        none_with_peer.peers = vec![Peering {
+            address: peer,
+            outbound: Reach::Ports(vec![53]),
+            inbound: Reach::Open,
+        }];
 
         let destinations = [
             public,
@@ -1193,6 +1195,7 @@ mod tests {
             (Transport::Tcp, 5432),
             (Transport::Tcp, 22),
             (Transport::Udp, 53),
+            (Transport::Tcp, 53),
             (Transport::Udp, 5432),
             (Transport::Tcp, PROXY_PORT),
             (Transport::Tcp, 25),
@@ -1220,6 +1223,7 @@ mod tests {
             broken_ports,
             open_narrowed,
             allow_pool,
+            none_with_peer,
         ] {
             let ruleset = render_with(std::slice::from_ref(&sandbox), &[CONTROL], DropLog::Off);
             let rules = rules_of(&sandbox);
@@ -1239,7 +1243,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 13 * 9 * 11);
+        assert_eq!(checked, 14 * 9 * 12);
     }
 
     /// What the rendered ruleset does with the first packet of a new flow
@@ -1828,6 +1832,33 @@ mod tests {
             ),
             Verdict::Deny("destination is this node")
         );
+    }
+
+    /// Without egress the gateway's resolver is all a sandbox reaches: over
+    /// UDP, on its own gateway, and nowhere else on port 53.
+    #[test]
+    fn no_egress_still_reaches_the_resolver_and_nothing_else() {
+        let node = NodeDenials {
+            node: vec![NODE],
+            ..Default::default()
+        };
+        for mode in [Mode::None, Mode::Unspecified] {
+            let rules = Rules::new("sbx", mode, &[], &[], Deny::default(), &[]);
+            let verdict = |to: IpAddr, transport| decide(&rules, HOST, &node, to, transport, 53);
+            assert_eq!(verdict(IpAddr::V4(HOST), Transport::Udp), Verdict::Host);
+            assert_eq!(
+                verdict(IpAddr::V4(HOST), Transport::Tcp),
+                Verdict::Deny("destination is this node")
+            );
+            assert_eq!(
+                verdict(NODE, Transport::Udp),
+                Verdict::Deny("destination is this node")
+            );
+            assert_eq!(
+                verdict(IpAddr::from([1, 1, 1, 1]), Transport::Udp),
+                Verdict::Deny("sandbox has no egress")
+            );
+        }
     }
 
     #[test]

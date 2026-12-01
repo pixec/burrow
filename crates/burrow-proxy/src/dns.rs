@@ -582,6 +582,180 @@ mod tests {
         packet
     }
 
+    const MEMBER: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 6);
+    const PEER: Ipv4Addr = Ipv4Addr::new(10, 99, 4, 6);
+    const LONER: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 10);
+
+    /// A resolver serving `mode` to a member of `team` and to a sandbox on no
+    /// network, the queries its upstream received, and its audit records.
+    async fn resolver_in(
+        mode: crate::NetworkMode,
+    ) -> (
+        Resolver,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<EgressEvent>>>,
+    ) {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = upstream.local_addr().unwrap();
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&queries);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = upstream.recv_from(&mut buf).await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = a_record_response(&buf[..n], Ipv4Addr::new(93, 184, 216, 34));
+                let _ = upstream.send_to(&reply, from).await;
+            }
+        });
+
+        let policies = PolicyTable::default();
+        policies.replace(
+            [MEMBER, LONER]
+                .into_iter()
+                .map(|ip| {
+                    let policy = crate::SandboxPolicy {
+                        sandbox_id: format!("sbx_{}", ip.octets()[3]),
+                        mode,
+                        ..crate::SandboxPolicy::allowing(&["example.com"])
+                    };
+                    (IpAddr::V4(ip), policy)
+                })
+                .collect(),
+        );
+        let directory = crate::directory::Directory::default();
+        directory.replace(
+            [(
+                "team".to_string(),
+                vec![
+                    crate::directory::Member {
+                        sandbox_id: "sbx_6".into(),
+                        alias: "api".into(),
+                        address: MEMBER,
+                    },
+                    crate::directory::Member {
+                        sandbox_id: "sbx_peer".into(),
+                        alias: "peer".into(),
+                        address: PEER,
+                    },
+                ],
+            )]
+            .into(),
+        );
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        let audit = AuditLog::new(
+            std::env::temp_dir().join(format!("burrow-dns-{}.jsonl", std::process::id())),
+            None,
+        )
+        .observed(Arc::new(move |event: &EgressEvent| {
+            seen.lock().unwrap().push(event.clone())
+        }));
+        let resolver = Resolver {
+            policies: Arc::new(policies),
+            audit,
+            upstream: address,
+            resolutions: Arc::default(),
+            directory: Arc::new(directory),
+            redirect: None,
+        };
+        (resolver, queries, events)
+    }
+
+    fn rcode(reply: &[u8]) -> u8 {
+        reply[3] & 0x0f
+    }
+
+    /// Without egress the resolver answers private network names and refuses
+    /// everything else, and no query reaches the upstream.
+    #[tokio::test]
+    async fn without_egress_only_private_network_names_are_answered() {
+        let (resolver, upstream, events) = resolver_in(crate::NetworkMode::None).await;
+        let budget = Budget::default();
+        let ask = |name: &str, from: Ipv4Addr| {
+            let query = query_for(name);
+            let resolver = &resolver;
+            let budget = &budget;
+            async move {
+                resolver
+                    .answer(&query, IpAddr::V4(from), budget)
+                    .await
+                    .expect("a reply")
+            }
+        };
+
+        let answer = ask("peer.team.internal", MEMBER).await;
+        assert_eq!(rcode(&answer), RCODE_NOERROR);
+        assert_eq!(&answer[answer.len() - 4..], &PEER.octets());
+
+        for name in ["example.com", "c2VjcmV0.exfil.example", ""] {
+            assert_eq!(rcode(&ask(name, MEMBER).await), RCODE_REFUSED, "{name:?}");
+        }
+        let mut aaaa = query_for("example.com");
+        let qtype = aaaa.len() - 4;
+        aaaa[qtype + 1] = QTYPE_AAAA as u8;
+        let reply = resolver
+            .answer(&aaaa, IpAddr::V4(MEMBER), &budget)
+            .await
+            .unwrap();
+        assert_eq!(rcode(&reply), RCODE_REFUSED);
+
+        // On no network: internal names do not exist, and the rest is refused.
+        assert_eq!(
+            rcode(&ask("peer.team.internal", LONER).await),
+            RCODE_NXDOMAIN
+        );
+        assert_eq!(rcode(&ask("example.com", LONER).await), RCODE_REFUSED);
+
+        assert_eq!(upstream.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let events = events.lock().unwrap();
+        let refused = events
+            .iter()
+            .find(|e| e.host.as_deref() == Some("example.com"))
+            .unwrap();
+        assert_eq!(refused.destination, "refused");
+        assert_eq!(refused.reason, "dns query refused: sandbox has no egress");
+        assert!(!refused.is_allowed);
+        let internal = events
+            .iter()
+            .find(|e| e.host.as_deref() == Some("peer.team.internal"))
+            .unwrap();
+        assert_eq!(
+            (internal.destination.as_str(), internal.is_allowed),
+            ("directory", true)
+        );
+    }
+
+    /// The modes with egress keep their own behaviour: allowlist forwards
+    /// only what it allows, open forwards everything.
+    #[tokio::test]
+    async fn egress_modes_forward_what_their_policy_allows() {
+        for (mode, forwarded) in [
+            (crate::NetworkMode::Allowlist, 1),
+            (crate::NetworkMode::Open, 2),
+        ] {
+            let (resolver, upstream, _) = resolver_in(mode).await;
+            let budget = Budget::default();
+            let mut codes = Vec::new();
+            for name in ["example.com", "elsewhere.example", "peer.team.internal"] {
+                let reply = resolver
+                    .answer(&query_for(name), IpAddr::V4(MEMBER), &budget)
+                    .await
+                    .unwrap();
+                codes.push(rcode(&reply));
+            }
+            let expected = match mode {
+                crate::NetworkMode::Open => [RCODE_NOERROR, RCODE_NOERROR, RCODE_NOERROR],
+                _ => [RCODE_NOERROR, RCODE_REFUSED, RCODE_NOERROR],
+            };
+            assert_eq!(codes, expected, "{mode:?}");
+            assert_eq!(
+                upstream.load(std::sync::atomic::Ordering::SeqCst),
+                forwarded,
+                "{mode:?}"
+            );
+        }
+    }
+
     #[test]
     fn reads_the_question_name() {
         assert_eq!(

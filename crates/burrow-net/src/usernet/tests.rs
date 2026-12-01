@@ -948,14 +948,56 @@ async fn dns_answers_only_what_the_policy_allows() {
         .audited(|e| e.host.as_deref() == Some("denied.test") && !e.is_allowed)
         .await;
 
-    // In mode none the resolver is not reachable at all, as on Linux.
+    // In mode none the resolver answers, as on Linux, but forwards nothing.
     guest
         .policy
-        .send_replace(policy(NetworkMode::None, &[], &[], &[]));
+        .send_replace(policy(NetworkMode::None, &["allowed.test"], &[], &[]));
     guest
         .send_udp(client, (GATEWAY, 53), &dns_query("allowed.test"))
         .await;
-    assert!(guest.recv(QUIET).await.is_none());
+    let (_, _, refused) = guest.recv_udp(WAIT).await.expect("a refusal");
+    assert_eq!(refused[3] & 0x0f, 5, "REFUSED");
+    guest
+        .audited(|e| {
+            e.reason == "dns query refused: sandbox has no egress" && e.destination == "refused"
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn without_egress_internal_names_still_resolve() {
+    use burrow_proxy::directory::Member;
+    let (alpha, mut beta, _, node) = trio(NetworkMode::None).await;
+    let (a, b) = (alpha.net.guest_ip, beta.net.guest_ip);
+    node.directory.replace(
+        [(
+            "team".to_string(),
+            vec![
+                Member {
+                    sandbox_id: "sbx_a".into(),
+                    alias: "api".into(),
+                    address: a,
+                },
+                Member {
+                    sandbox_id: "sbx_b".into(),
+                    alias: "worker".into(),
+                    address: b,
+                },
+            ],
+        )]
+        .into(),
+    );
+    let resolver = beta.net.dns_ip;
+    beta.send_udp((b, 5353), (resolver, 53), &dns_query("api.team.internal"))
+        .await;
+    let (_, _, answer) = beta.recv_udp(WAIT).await.expect("an answer");
+    assert_eq!(answer[3] & 0x0f, 0, "NOERROR");
+    assert_eq!(&answer[answer.len() - 4..], &a.octets());
+
+    beta.send_udp((b, 5353), (resolver, 53), &dns_query("example.com"))
+        .await;
+    let (_, _, refused) = beta.recv_udp(WAIT).await.expect("a refusal");
+    assert_eq!(refused[3] & 0x0f, 5, "REFUSED");
 }
 
 #[tokio::test]

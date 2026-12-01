@@ -955,21 +955,18 @@ fn render_host_input(out: &mut String, sandboxes: &[SandboxRules], log: DropLog)
 fn tohost_rules(out: &mut String, sandbox: &SandboxRules, verb: &str) {
     let (guest, host) = (sandbox.guest_ip, sandbox.host_ip);
 
-    // The resolver is burrow's own and records every lookup, so modes with
-    // *some* egress reach it. `none` does not: a name is arbitrary
-    // attacker-chosen bytes leaving the sandbox, so a resolver is an exfil
-    // channel like any other.
+    // The resolver is burrow's own and records every lookup, so every mode
+    // reaches it. Without egress it answers private network names and
+    // forwards nothing, so no name leaves the node.
     //
     // UDP only: the resolver binds a UDP socket and nothing else, so a
     // TCP/53 accept is a hole pointed at whatever might later listen on
     // the gateway's port 53. Nothing needs the TCP fallback, because the
     // resolver never truncates (see `burrow-proxy`'s `dns` module).
-    if sandbox.mode != Mode::None {
-        let _ = writeln!(
-            out,
-            "{verb} rule inet {FILTER_TABLE} tohost ip saddr {guest} ip daddr {host} udp dport {DNS_PORT} accept"
-        );
-    }
+    let _ = writeln!(
+        out,
+        "{verb} rule inet {FILTER_TABLE} tohost ip saddr {guest} ip daddr {host} udp dport {DNS_PORT} accept"
+    );
 
     // The proxy only serves sandboxes whose policy routes through it.
     //
@@ -2676,15 +2673,21 @@ mod tests {
         assert!(!render(&[sandbox(Mode::None)]).contains("burrow_nat6 prerouting ip6 saddr"));
     }
 
+    /// The resolver answers a `none` sandbox's private network names and
+    /// forwards nothing for it, so it is the one thing that sandbox reaches.
     #[test]
-    fn a_networkless_sandbox_cannot_even_resolve() {
-        // A lookup carries attacker-chosen bytes off the host, so leaving the
-        // resolver reachable would make `none` mode a working exfil channel
-        // rather than no traffic at all.
+    fn a_networkless_sandbox_reaches_only_the_resolver() {
         let ruleset = render(&[sandbox(Mode::None)]);
-        assert!(!ruleset.contains(&format!(
-            "tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 udp dport {DNS_PORT} accept"
-        )));
+        let accepts: Vec<&str> = ruleset
+            .lines()
+            .filter(|line| line.contains("saddr 10.99.0.6 ") && line.ends_with(" accept"))
+            .collect();
+        assert_eq!(
+            accepts,
+            [format!(
+                "add rule inet burrow tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 udp dport {DNS_PORT} accept"
+            )]
+        );
     }
 
     /// The resolver binds UDP and nothing else, so a TCP/53 accept is a hole

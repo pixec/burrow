@@ -78,12 +78,10 @@
 //! those and records nothing, so these are extra rather than different.
 //! [`AuditLog::observed`] shows every record to a callback too.
 //!
-//! Two consequences of following the ruleset rather than the egress docs' prose,
-//! both of which the Linux path has too: in `none` mode the resolver is not
-//! reachable at all, `.internal` names included, because `tohost` admits
-//! UDP/53 only for modes with egress; and in allowlist mode TCP 80/443 goes to
-//! the proxy even when an `allow_cidrs` entry covers the destination, because
-//! the NAT redirect runs before the filter that would accept it.
+//! One consequence of following the ruleset rather than the egress docs' prose,
+//! which the Linux path has too: in allowlist mode TCP 80/443 goes to the
+//! proxy even when an `allow_cidrs` entry covers the destination, because the
+//! NAT redirect runs before the filter that would accept it.
 //!
 //! # Wiring it into a node
 //!
