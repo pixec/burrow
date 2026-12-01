@@ -509,6 +509,8 @@ message SandboxStateReport {
   // placement is not lost however long it takes; nothing else in the report
   // describes it yet.
   bool is_in_flight = 14;
+  // The record's `display`, which a viewer's resize changes on the node.
+  burrow.common.v1.Display display = 18;
 }
 
 message HeartbeatResponse {

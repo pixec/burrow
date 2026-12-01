@@ -9139,6 +9139,7 @@ impl SandboxManager {
                 checkpoint_at_unix_ms: record.checkpoint_at_unix_ms,
                 checkpoint_kind: record.checkpoint_kind,
                 activation: record.activation,
+                display: record.display,
                 generation,
                 is_in_flight: false,
             };

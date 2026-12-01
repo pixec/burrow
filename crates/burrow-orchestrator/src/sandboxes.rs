@@ -143,6 +143,7 @@ pub fn report_hash(report: &nodepb::SandboxStateReport) -> i64 {
         checkpoint_at_unix_ms: report.checkpoint_at_unix_ms,
         checkpoint_kind: report.checkpoint_kind,
         activation: report.activation.clone(),
+        display: report.display,
         ..Default::default()
     };
     // FNV-1a: stable across builds, unlike the standard library's hasher.
@@ -164,6 +165,7 @@ pub fn record_hash(sandbox: &common::Sandbox) -> i64 {
         checkpoint_at_unix_ms: sandbox.checkpoint_at_unix_ms,
         checkpoint_kind: sandbox.checkpoint_kind,
         activation: sandbox.activation.clone(),
+        display: sandbox.display,
         ..Default::default()
     })
 }
@@ -175,6 +177,7 @@ fn restated(mut sandbox: common::Sandbox, report: &nodepb::SandboxStateReport) -
     sandbox.checkpoint_at_unix_ms = report.checkpoint_at_unix_ms;
     sandbox.checkpoint_kind = report.checkpoint_kind;
     sandbox.activation = report.activation.clone();
+    sandbox.display = report.display;
     sandbox.is_agent_unconfirmed = report.is_agent_unconfirmed;
     sandbox
 }
@@ -2057,6 +2060,43 @@ mod tests {
                 .mark_releasing(&sandbox("sbx_a", "n1"), 2)
                 .await
                 .is_err()
+        );
+    }
+
+    /// A display a viewer resized on the node is taken from its listing, so
+    /// the record the API reads shows the size the guest has.
+    #[tokio::test]
+    async fn a_display_resized_on_its_node_is_restated() {
+        let registry = SandboxRegistry::in_memory().await;
+        with_node(&registry, "n1").await;
+        created(&registry, "sbx_a", "n1").await;
+        let mut resized = listing(&[("sbx_a", 1)]);
+        resized[0].display = Some(common::Display {
+            width: 1280,
+            height: 800,
+        });
+        let row = burrow_store::NodeRow {
+            id: "n1".into(),
+            last_heartbeat_ms: burrow_common::unix_now_ms(),
+            ..Default::default()
+        };
+        let out = registry
+            .reconcile(
+                row,
+                &common::NodeInfo::default(),
+                1,
+                &resized,
+                Holdings::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.restated, 1);
+        assert_eq!(
+            registry.get("sbx_a").unwrap().display,
+            Some(common::Display {
+                width: 1280,
+                height: 800
+            })
         );
     }
 
