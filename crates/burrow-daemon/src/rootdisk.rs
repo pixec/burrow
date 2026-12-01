@@ -109,13 +109,21 @@ fn clone_created(source: &Path, dest: &Path, mode: u32) -> std::io::Result<Made>
                 return Ok(Made::Clone);
             }
             Err(err) if is_unclonable(&err) => {
-                tracing::warn!(
-                    source = %source.display(),
-                    dest = %dest.parent().unwrap_or(Path::new(".")).display(),
-                    %err,
-                    "this filesystem cannot clone disks, so every one is copied: put the data \
-                     directory on XFS or btrfs, with images and sandboxes on one filesystem"
-                );
+                let dir = dest.parent().unwrap_or(Path::new("."));
+                match is_cross_filesystem(pair, &err) {
+                    true => tracing::debug!(
+                        source = %source.display(),
+                        dest = %dir.display(),
+                        "copying a file from another filesystem, which cannot share its blocks"
+                    ),
+                    false => tracing::warn!(
+                        source = %source.display(),
+                        dest = %dir.display(),
+                        %err,
+                        "this filesystem cannot clone disks, so every one is copied: put the data \
+                         directory on XFS or btrfs, with images and sandboxes on one filesystem"
+                    ),
+                }
                 UNCLONABLE.lock().unwrap().push(pair);
                 let _ = std::fs::remove_file(dest);
             }
@@ -201,6 +209,13 @@ pub fn is_clone_shared(source: &Path, dir: &Path) -> bool {
     let _ = std::fs::remove_file(&probe);
     let _ = std::fs::remove_file(&copy);
     matches!(made, Ok(Made::Clone))
+}
+
+/// Whether a clone between the `(source, dest)` devices failed only because
+/// the two are different filesystems, which never share blocks, rather than
+/// because the destination's filesystem cannot clone.
+fn is_cross_filesystem(pair: (u64, u64), err: &std::io::Error) -> bool {
+    pair.0 != pair.1 || err.raw_os_error() == Some(libc::EXDEV)
 }
 
 fn is_unclonable(err: &std::io::Error) -> bool {
@@ -1019,6 +1034,18 @@ pub async fn materialise(
 
 #[cfg(test)]
 mod tests {
+    /// A file copied in from another filesystem cannot share blocks however
+    /// capable the data directory is, so only a clone within one filesystem
+    /// that fails says the filesystem cannot clone.
+    #[test]
+    fn only_a_clone_within_one_filesystem_blames_it() {
+        let exdev = std::io::Error::from_raw_os_error(libc::EXDEV);
+        let unsupported = std::io::Error::from_raw_os_error(libc::EOPNOTSUPP);
+        assert!(super::is_cross_filesystem((1, 2), &unsupported));
+        assert!(super::is_cross_filesystem((1, 1), &exdev));
+        assert!(!super::is_cross_filesystem((1, 1), &unsupported));
+    }
+
     /// A template keeps one spare: a new version of its image replaces the
     /// old one, and deleting the template drops it.
     #[tokio::test]
