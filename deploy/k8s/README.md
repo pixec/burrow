@@ -121,7 +121,7 @@ kubectl apply -f deploy/k8s/10-orchestrator.yaml
 kubectl apply -f deploy/k8s/20-node.yaml
 ```
 
-Both manifests pin `ghcr.io/pixec/...:0.1.0`. Change that to the release you
+Both manifests pin `ghcr.io/pixec/...:0.2.2`. Change that to the release you
 want before applying; they are deliberately not `:latest`, so a redeploy is
 never a silent upgrade of the control plane or a fleet-wide hypervisor bump.
 

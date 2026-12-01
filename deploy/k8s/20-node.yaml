@@ -40,7 +40,7 @@ spec:
           # Pinned, not :latest. A DaemonSet rolls onto every KVM machine at
           # once, so :latest means an unplanned fleet-wide hypervisor upgrade
           # the next time a pod restarts. Set this to the release you mean.
-          image: ghcr.io/pixec/burrow-node:0.1.0
+          image: ghcr.io/pixec/burrow-node:0.2.2
           args:
             - serve
             - --orchestrator
