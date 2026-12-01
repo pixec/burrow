@@ -2955,25 +2955,39 @@ impl Store {
             }
             query.fetch_all(pool).await
         })?;
-        Ok(rows
-            .into_iter()
-            .map(|r| UsageRow {
-                id: r.0 as u64,
-                sandbox_id: r.1,
-                node_id: r.2,
-                template: r.3,
-                metadata_json: r.4,
-                state: r.5 as i32,
-                vcpus: r.6 as u32,
-                mem_mib: r.7 as u32,
-                started_at_ms: r.8,
-                ended_at_ms: r.9,
-                cpu_usage_usec: r.10 as u64,
-                rx_bytes: r.11 as u64,
-                tx_bytes: r.12 as u64,
-                closed_by: r.13,
-            })
-            .collect())
+        Ok(rows.into_iter().map(usage_row).collect())
+    }
+
+    /// The latest ledger row of a sandbox.
+    pub async fn last_usage(&self, sandbox_id: &str) -> Result<Option<UsageRow>> {
+        let row: Option<UsageRaw> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT id, sandbox_id, node_id, template, metadata_json, state, vcpus, mem_mib,
+                    started_at, ended_at, cpu_usage_usec, rx_bytes, tx_bytes, closed_by
+             FROM usage_intervals WHERE sandbox_id=$1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(sandbox_id)
+        .fetch_optional(pool)
+        .await)?;
+        Ok(row.map(usage_row))
+    }
+}
+
+fn usage_row(r: UsageRaw) -> UsageRow {
+    UsageRow {
+        id: r.0 as u64,
+        sandbox_id: r.1,
+        node_id: r.2,
+        template: r.3,
+        metadata_json: r.4,
+        state: r.5 as i32,
+        vcpus: r.6 as u32,
+        mem_mib: r.7 as u32,
+        started_at_ms: r.8,
+        ended_at_ms: r.9,
+        cpu_usage_usec: r.10 as u64,
+        rx_bytes: r.11 as u64,
+        tx_bytes: r.12 as u64,
+        closed_by: r.13,
     }
 }
 

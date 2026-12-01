@@ -10,7 +10,9 @@
 //! Open intervals carry the latest totals a heartbeat reported. Those are
 //! what an hourly checkpoint closes an interval with, so a long one is
 //! visible before it ends, and what a node's write-off closes it with, so no
-//! time after the node went silent is attributed to anyone.
+//! time after the node went silent is attributed to anyone. A sandbox that
+//! stays on such a node, or is placed back on it, logs nothing when the node
+//! returns, so its first heartbeat after that opens its interval again.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -18,6 +20,7 @@ use std::time::Duration;
 
 use burrow_proto::api::v1 as api;
 use burrow_proto::common::v1::{EventKind, SandboxState};
+use burrow_proto::node::v1 as nodepb;
 use burrow_store::{EventRow, OpenUsageChange, OpenUsageRow, Store, UsageCommit, UsageRow};
 
 use crate::OrchestratorState;
@@ -220,6 +223,92 @@ pub fn write_off(open: &OpenUsageRow) -> UsageRow {
     close(open, open.seen_at_ms, seen(open), CLOSED_BY_WRITE_OFF)
 }
 
+/// The interval a sandbox's node reports it in again after a write-off
+/// closed its last one: from `at`, in the reported state, at the shape and
+/// with the tags it was closed at, which nothing could change without the
+/// node. `None` when the last row was closed by anything else, or the state
+/// is not counted.
+pub fn put_back(
+    last: &UsageRow,
+    node_id: &str,
+    report: &nodepb::SandboxStateReport,
+    at: i64,
+) -> Option<OpenUsageRow> {
+    if last.closed_by != CLOSED_BY_WRITE_OFF {
+        return None;
+    }
+    Some(OpenUsageRow {
+        sandbox_id: last.sandbox_id.clone(),
+        node_id: node_id.to_string(),
+        template: last.template.clone(),
+        metadata_json: last.metadata_json.clone(),
+        state: counted(report.state)?,
+        vcpus: last.vcpus,
+        mem_mib: last.mem_mib,
+        started_at_ms: at,
+        cpu_usage_usec: report.cpu_usage_usec,
+        rx_bytes: report.rx_bytes,
+        tx_bytes: report.tx_bytes,
+        seen_at_ms: at,
+        seen_cpu_usage_usec: report.cpu_usage_usec,
+        seen_rx_bytes: report.rx_bytes,
+        seen_tx_bytes: report.tx_bytes,
+    })
+}
+
+/// Opens an interval at `at` for each sandbox a heartbeat reports that the
+/// store places on the node at the reported generation, that has no open
+/// interval, and whose last one a write-off closed. Returns how many it
+/// opened. Opening is conditional on there being no open interval, so a
+/// repeated beat or an event the ledger reads meanwhile opens nothing twice.
+pub async fn meter_put_back(
+    store: &Store,
+    node_id: &str,
+    at: i64,
+    reported: &[nodepb::SandboxStateReport],
+) -> burrow_store::Result<usize> {
+    let open: HashSet<String> = store
+        .list_open_usage(Some(node_id))
+        .await?
+        .into_iter()
+        .map(|open| open.sandbox_id)
+        .collect();
+    let mut opened = 0;
+    for report in reported {
+        if report.is_in_flight
+            || open.contains(&report.sandbox_id)
+            || counted(report.state).is_none()
+        {
+            continue;
+        }
+        let placed = store.get_placement(&report.sandbox_id).await?;
+        if !placed
+            .is_some_and(|row| row.node_id == node_id && row.generation == report.generation as i64)
+        {
+            continue;
+        }
+        let Some(next) = store
+            .last_usage(&report.sandbox_id)
+            .await?
+            .and_then(|last| put_back(&last, node_id, report, at))
+        else {
+            continue;
+        };
+        opened += store
+            .commit_usage(&UsageCommit {
+                cursor: None,
+                rows: Vec::new(),
+                changes: vec![OpenUsageChange {
+                    sandbox_id: report.sandbox_id.clone(),
+                    expected: None,
+                    next: Some(next),
+                }],
+            })
+            .await? as usize;
+    }
+    Ok(opened)
+}
+
 /// Consumes one batch of a node's log after `cursor`, moving the cursor on.
 /// Returns whether there may be more.
 async fn drain_batch(store: &Store, node_id: &str, cursor: u64) -> burrow_store::Result<bool> {
@@ -335,32 +424,33 @@ async fn sweep_open(
     Ok((split, vanished))
 }
 
-/// Closes every open interval on a node being written off, after consuming
-/// whatever of its log is not in the ledger yet.
+/// Closes every open interval on a node, after consuming whatever of its
+/// log is not in the ledger yet. Returns how many it closed.
+async fn close_node(store: &Store, node_id: &str) -> burrow_store::Result<usize> {
+    drain(store, node_id).await?;
+    let mut closed = 0;
+    for open in store.list_open_usage(Some(node_id)).await? {
+        closed += store
+            .commit_usage(&UsageCommit {
+                cursor: None,
+                rows: vec![write_off(&open)],
+                changes: vec![OpenUsageChange {
+                    sandbox_id: open.sandbox_id.clone(),
+                    expected: Some(open.started_at_ms),
+                    next: None,
+                }],
+            })
+            .await? as usize;
+    }
+    Ok(closed)
+}
+
+/// Closes every open interval on a node being written off.
 pub async fn write_off_node(state: &OrchestratorState, node_id: &str) {
     let Some(store) = &state.store else {
         return;
     };
-    let result = async {
-        drain(store, node_id).await?;
-        let mut closed = 0;
-        for open in store.list_open_usage(Some(node_id)).await? {
-            closed += store
-                .commit_usage(&UsageCommit {
-                    cursor: None,
-                    rows: vec![write_off(&open)],
-                    changes: vec![OpenUsageChange {
-                        sandbox_id: open.sandbox_id.clone(),
-                        expected: Some(open.started_at_ms),
-                        next: None,
-                    }],
-                })
-                .await? as usize;
-        }
-        burrow_store::Result::Ok(closed)
-    }
-    .await;
-    match result {
+    match close_node(store, node_id).await {
         Ok(0) => {}
         Ok(closed) => tracing::warn!(
             node_id,
@@ -551,6 +641,7 @@ pub async fn query(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burrow_proto::common::v1 as common;
 
     fn event(kind: EventKind, state: SandboxState, at: i64, cpu: u64, rx: u64) -> EventRow {
         EventRow {
@@ -868,6 +959,189 @@ mod tests {
             .await
             .unwrap();
         assert!(none.sums.is_empty());
+    }
+
+    async fn placed(registry: &crate::sandboxes::SandboxRegistry, sandbox: common::Sandbox) {
+        let mut reservation = registry.reserve(&sandbox.id, "").await.unwrap();
+        registry
+            .write_ahead(&mut reservation, sandbox.clone())
+            .await
+            .unwrap();
+        registry.settle(sandbox, 1).await.unwrap();
+        reservation.keep();
+    }
+
+    fn report(id: &str, state: SandboxState, generation: u64) -> nodepb::SandboxStateReport {
+        nodepb::SandboxStateReport {
+            sandbox_id: id.into(),
+            state: state as i32,
+            generation,
+            cpu_usage_usec: 9_000,
+            rx_bytes: 80,
+            ..Default::default()
+        }
+    }
+
+    /// A write-off closes every interval on the node at its last heartbeat.
+    /// What stays on the node, or is placed back on it, is metered again
+    /// from its first heartbeat back, in the state it reports, and nothing
+    /// is opened twice or for a copy placed elsewhere since.
+    #[tokio::test]
+    async fn a_sandbox_kept_through_a_write_off_is_metered_from_its_return() {
+        use SandboxState::*;
+        let registry = crate::sandboxes::SandboxRegistry::in_memory().await;
+        let store = registry.store().as_ref();
+        let node = |id: &str| burrow_store::NodeRow {
+            id: id.into(),
+            ..Default::default()
+        };
+        store.register_node(&node("n1"), None, 8).await.unwrap();
+        store.register_node(&node("n2"), None, 8).await.unwrap();
+        let held = [
+            ("sbx_suspended", Suspended, false),
+            ("sbx_durable", Suspended, true),
+            ("sbx_running", Running, false),
+            ("sbx_stopped", Stopped, false),
+            ("sbx_moved", Suspended, true),
+        ];
+        for (i, (id, state, is_durable)) in held.into_iter().enumerate() {
+            let sandbox = common::Sandbox {
+                id: id.into(),
+                node_id: "n1".into(),
+                state: state as i32,
+                is_durable,
+                ..Default::default()
+            };
+            placed(&registry, sandbox).await;
+            let kind = match state {
+                Running => EventKind::Started,
+                _ => EventKind::Stopped,
+            };
+            let logged = EventRow {
+                node_id: "n1".into(),
+                node_seq: i as u64 + 1,
+                sandbox_id: id.into(),
+                ..event(kind, state, 1_000, 100, 0)
+            };
+            store.append_event(&logged).await.unwrap();
+        }
+        drain(store, "n1").await.unwrap();
+        let totals: Vec<_> = held
+            .iter()
+            .map(|(id, ..)| (id.to_string(), 4_000, 40, 20))
+            .collect();
+        store.observe_usage("n1", 5_000, &totals).await.unwrap();
+
+        let epoch = store.next_leader_epoch().await.unwrap();
+        let out = registry
+            .write_off("n1", &common::NodeInfo::default(), i64::MAX, epoch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((out.stayed.len(), out.unplaced.len()), (3, 2));
+        assert_eq!(close_node(store, "n1").await.unwrap(), 5);
+        assert!(store.list_open_usage(None).await.unwrap().is_empty());
+        for (id, ..) in held {
+            let last = store.last_usage(id).await.unwrap().unwrap();
+            assert_eq!(last.closed_by, CLOSED_BY_WRITE_OFF);
+            assert_eq!((last.ended_at_ms, last.cpu_usage_usec), (5_000, 3_900));
+        }
+
+        let (moved, generation) = registry.placed("sbx_moved").await.unwrap();
+        let on_n2 = registry
+            .move_to(&moved, "", generation, "n2")
+            .await
+            .unwrap();
+        let moved = common::Sandbox {
+            node_id: "n2".into(),
+            ..moved
+        };
+        registry.settle(moved, on_n2).await.unwrap();
+
+        store.register_node(&node("n1"), None, 8).await.unwrap();
+        let back = vec![
+            report("sbx_suspended", Suspended, 1),
+            report("sbx_durable", Suspended, 1),
+            // Its VM died with the node, which brings it back stopped.
+            report("sbx_running", Stopped, 1),
+            report("sbx_stopped", Stopped, 1),
+            report("sbx_moved", Suspended, 1),
+        ];
+        let row = burrow_store::NodeRow {
+            last_heartbeat_ms: burrow_common::unix_now_ms(),
+            ..node("n1")
+        };
+        let reconciled = registry
+            .reconcile(
+                row,
+                &common::NodeInfo::default(),
+                1,
+                &back,
+                crate::sandboxes::Holdings::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reconciled.replaced, ["sbx_durable"]);
+        assert_eq!(meter_put_back(store, "n1", 90_000, &back).await.unwrap(), 4);
+        for (id, state) in [
+            ("sbx_suspended", SUSPENDED),
+            ("sbx_durable", SUSPENDED),
+            ("sbx_running", STOPPED),
+            ("sbx_stopped", STOPPED),
+        ] {
+            let open = store.open_usage(id).await.unwrap().unwrap();
+            assert_eq!((open.node_id.as_str(), open.state), ("n1", state), "{id}");
+            assert_eq!((open.started_at_ms, open.cpu_usage_usec), (90_000, 9_000));
+            assert_eq!((open.vcpus, open.mem_mib), (2, 2048));
+            assert_eq!(open.metadata_json, r#"{"team":"search"}"#);
+        }
+        assert!(store.open_usage("sbx_moved").await.unwrap().is_none());
+
+        // A repeated beat, and the node's own report of a restart from
+        // before it was heard from again, open nothing more.
+        assert_eq!(
+            meter_put_back(store, "n1", 120_000, &back).await.unwrap(),
+            0
+        );
+        let recovered = EventRow {
+            node_id: "n1".into(),
+            node_seq: 6,
+            sandbox_id: "sbx_suspended".into(),
+            ..event(EventKind::Recovered, Suspended, 60_000, 9_000, 80)
+        };
+        store.append_event(&recovered).await.unwrap();
+        drain(store, "n1").await.unwrap();
+        let open = store.open_usage("sbx_suspended").await.unwrap().unwrap();
+        assert_eq!(open.started_at_ms, 90_000);
+        let rows = store
+            .list_usage(&burrow_store::UsageFilter {
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 5);
+    }
+
+    /// A sandbox the ledger has not seen yet, or whose interval closed for
+    /// any reason but a write-off, is left to the events that meter it.
+    #[test]
+    fn only_a_write_off_is_reopened() {
+        let report = report("sbx_1", SandboxState::Running, 1);
+        let closed = |closed_by: &str| UsageRow {
+            sandbox_id: "sbx_1".into(),
+            closed_by: closed_by.into(),
+            ..Default::default()
+        };
+        assert!(put_back(&closed(CLOSED_BY_WRITE_OFF), "n1", &report, 1).is_some());
+        for closed_by in [
+            "destroyed",
+            "stopped",
+            CLOSED_BY_VANISHED,
+            CLOSED_BY_CHECKPOINT,
+        ] {
+            assert!(put_back(&closed(closed_by), "n1", &report, 1).is_none());
+        }
     }
 
     #[tokio::test]

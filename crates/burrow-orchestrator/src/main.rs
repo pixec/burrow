@@ -472,11 +472,20 @@ impl NodeRegistry for NodeRegistryService {
                         )
                     })
                     .collect();
-                if let Err(err) = store
-                    .observe_usage(&req.node_id, burrow_common::unix_now_ms(), &totals)
-                    .await
-                {
+                let now = burrow_common::unix_now_ms();
+                if let Err(err) = store.observe_usage(&req.node_id, now, &totals).await {
                     tracing::warn!(node_id = req.node_id, %err, "could not record usage from a heartbeat");
+                }
+                match ledger::meter_put_back(store, &req.node_id, now, &req.sandboxes).await {
+                    Ok(0) => {}
+                    Ok(opened) => tracing::info!(
+                        node_id = req.node_id,
+                        opened,
+                        "metering again the sandboxes the node kept through its write-off"
+                    ),
+                    Err(err) => {
+                        tracing::warn!(node_id = req.node_id, %err, "could not meter the sandboxes the node kept through its write-off")
+                    }
                 }
             }
             let unnamed_snapshots: std::collections::HashSet<&str> = reconciled
@@ -997,7 +1006,8 @@ const CLAIM_ORPHAN_SECS: i64 = 600;
 /// sandbox stays placed on it: if it comes back holding one at the same
 /// generation it keeps it, and it destroys only what was deleted or placed
 /// elsewhere since. Its open usage intervals are closed at its last
-/// heartbeat, so none of the silence is attributed to its sandboxes.
+/// heartbeat, so none of the silence is attributed to its sandboxes, and
+/// those it still holds are metered again from its first heartbeat back.
 async fn reap_dead_nodes(state: Arc<OrchestratorState>, expiry: Option<std::time::Duration>) {
     let period = expiry.map_or(REAP_INTERVAL, |expiry| REAP_INTERVAL.min(expiry));
     let mut ticker = tokio::time::interval(period);

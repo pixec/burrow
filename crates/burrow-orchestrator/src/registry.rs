@@ -1016,6 +1016,7 @@ impl NodeRegistry {
     pub fn remove_node(&self, node_id: &str) {
         self.nodes.lock().unwrap().remove(node_id);
         self.pending.lock().unwrap().remove(node_id);
+        self.usage_observed.lock().unwrap().remove(node_id);
     }
 
     /// A registered node's endpoint whether or not it is answering, for
