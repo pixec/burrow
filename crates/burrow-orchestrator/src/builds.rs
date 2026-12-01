@@ -106,6 +106,11 @@ pub fn hypervisor_of(manifest: &Manifest) -> String {
     }
 }
 
+/// Whether a build boots its own kernel, rather than the node's firmware.
+pub fn boots_kernel(manifest: &Manifest) -> bool {
+    !guest_os_of(manifest).profile().boots_firmware
+}
+
 fn guest_os_of(manifest: &Manifest) -> burrow_common::hypervisor::GuestOs {
     burrow_common::hypervisor::GuestOs::from_record(
         manifest.config["guest_os"].as_str().unwrap_or_default(),
@@ -807,6 +812,23 @@ mod tests {
             hypervisor_of(&manifest(serde_json::json!({"guest_os": "windows"}))),
             "cloud-hypervisor"
         );
+    }
+
+    /// Nested virtualization asks a template's kernel for KVM only where the
+    /// build boots one: a Windows build boots the node's firmware.
+    #[test]
+    fn only_a_linux_build_boots_its_own_kernel() {
+        let manifest = |config: serde_json::Value| Manifest {
+            config,
+            ..Default::default()
+        };
+        assert!(boots_kernel(&manifest(serde_json::json!({}))));
+        assert!(boots_kernel(&manifest(
+            serde_json::json!({"hypervisor": "cloud-hypervisor"})
+        )));
+        assert!(!boots_kernel(&manifest(
+            serde_json::json!({"guest_os": "windows"})
+        )));
     }
 
     /// A template is warm only once a node holds a ready snapshot of it,

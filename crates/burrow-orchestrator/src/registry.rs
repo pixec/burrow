@@ -2939,6 +2939,20 @@ mod tests {
         assert_eq!(registry.place_for(&nested).unwrap(), "ch");
     }
 
+    /// A firmware-booted build reports no kernel, and a nested sandbox of it
+    /// still needs only a node that nests.
+    #[test]
+    fn a_nested_firmware_guest_needs_no_kernel() {
+        let registry = registry(&[]);
+        add_nested_node(&registry, "ch", status(&["w"], &[], 64_000));
+        let nested = Placement {
+            template: "w".into(),
+            is_nested_virt_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(registry.place_for(&nested).unwrap(), "ch");
+    }
+
     fn add_nested_node(registry: &NodeRegistry, id: &str, status: NodeStatus) {
         let _ = registry.register(
             NodeInfo {

@@ -565,6 +565,7 @@ impl ApiService {
             )
             .map_err(Status::invalid_argument)?;
         }
+        let is_nested = resources.as_ref().is_some_and(|r| r.is_nested_virt_enabled);
         let want = crate::registry::Placement {
             template: build.clone(),
             prefer_node: self.0.sandboxes.node_hosting_networks(&networks),
@@ -577,8 +578,11 @@ impl ApiService {
                 .map(|r| r.cpuset_cpus.clone())
                 .unwrap_or_default(),
             blkio_weight: resources.as_ref().map_or(0, |r| r.blkio_weight),
-            is_nested_virt_enabled: resources.as_ref().is_some_and(|r| r.is_nested_virt_enabled),
-            is_kvm_kernel_needed: resources.as_ref().is_some_and(|r| r.is_nested_virt_enabled),
+            is_nested_virt_enabled: is_nested,
+            is_kvm_kernel_needed: is_nested
+                && crate::builds::boots_kernel(
+                    &crate::builds::manifest(crate::builds::store(&self.0)?, &build).await?,
+                ),
             mem_mib: match resources.as_ref().map(|r| r.mem_mib).unwrap_or(0) {
                 0 => 512,
                 mem => mem as u64,

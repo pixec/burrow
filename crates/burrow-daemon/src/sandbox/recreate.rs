@@ -189,7 +189,7 @@ impl SandboxManager {
         self.require_nested_virt(hypervisor, &resources)?;
         let kernel =
             crate::kernels::in_dir(&templates_dir.join(&template), &environment.kernel).await?;
-        require_nested_kernel(&template, kernel.as_ref(), &resources)?;
+        require_nested_kernel(&template, guest_os, kernel.as_ref(), &resources)?;
         let capabilities = hypervisor.capabilities();
         if !capabilities.runs(guest_os) {
             return Err(Status::failed_precondition(format!(

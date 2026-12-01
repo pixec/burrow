@@ -9715,6 +9715,7 @@ impl SandboxManager {
             crate::kernels::in_dir(&templates_dir.join(&template), &environment.kernel).await?;
         require_nested_kernel(
             &template,
+            guest_os,
             kernel.as_ref(),
             policy.resources.as_ref().unwrap_or(&Default::default()),
         )?;
@@ -14547,14 +14548,16 @@ pub(crate) async fn remove_shredded(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Refuses nested virtualization from a template whose kernel could not
-/// give the guest a usable /dev/kvm.
+/// give the guest a usable /dev/kvm. A firmware-booted guest brings its own
+/// hypervisor, so only a kernel-booted one is judged.
 #[allow(clippy::result_large_err)]
 fn require_nested_kernel(
     template: &str,
+    guest_os: burrow_vmm::GuestOs,
     kernel: Option<&common::Kernel>,
     resources: &common::ResourcePolicy,
 ) -> Result<(), Status> {
-    if !resources.is_nested_virt_enabled {
+    if !resources.is_nested_virt_enabled || guest_os.profile().boots_firmware {
         return Ok(());
     }
     let is_kvm = kernel
@@ -15560,16 +15563,30 @@ pub(crate) mod tests {
             }),
             ..Default::default()
         };
-        assert!(require_nested_kernel("t", Some(&kernel(false)), &Default::default()).is_ok());
-        assert!(require_nested_kernel("t", Some(&kernel(true)), &nested).is_ok());
-        let err = require_nested_kernel("t", Some(&kernel(false)), &nested).unwrap_err();
+        let linux = burrow_vmm::GuestOs::Linux;
+        assert!(
+            require_nested_kernel("t", linux, Some(&kernel(false)), &Default::default()).is_ok()
+        );
+        assert!(require_nested_kernel("t", linux, Some(&kernel(true)), &nested).is_ok());
+        let err = require_nested_kernel("t", linux, Some(&kernel(false)), &nested).unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert!(
             err.message().contains("has no KVM built in"),
             "{}",
             err.message()
         );
-        assert!(require_nested_kernel("t", None, &nested).is_err());
+        assert!(require_nested_kernel("t", linux, None, &nested).is_err());
+    }
+
+    /// A Windows guest boots firmware and runs Hyper-V itself, so its
+    /// template has no kernel to judge.
+    #[test]
+    fn a_nested_windows_guest_needs_no_kernel() {
+        let nested = common::ResourcePolicy {
+            is_nested_virt_enabled: true,
+            ..Default::default()
+        };
+        assert!(require_nested_kernel("w", burrow_vmm::GuestOs::Windows, None, &nested).is_ok());
     }
 
     /// A grow on a kernel without virtio-mem is refused for that reason,

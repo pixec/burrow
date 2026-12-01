@@ -77,8 +77,10 @@ message ResourcePolicy {
   // Shows the guest the host's virtualization extensions, so it has a
   // /dev/kvm and can run VMs of its own (QEMU, Firecracker, the Android
   // emulator). Cloud Hypervisor on x86_64 only, placed only on nodes that
-  // report `is_nested_virt_supported`, and only from a template whose kernel
-  // has KVM built in (`KernelCapabilities.is_kvm_built_in`). Fixed at create and kept by snapshots. Such a sandbox always boots
+  // report `is_nested_virt_supported`, and, for a kernel-booted Linux
+  // template, only where its kernel has KVM built in
+  // (`KernelCapabilities.is_kvm_built_in`); a firmware-booted Windows
+  // template needs no kernel. Fixed at create and kept by snapshots. Such a sandbox always boots
   // cold: warm snapshots are taken without it.
   bool is_nested_virt_enabled = 11;
 }
