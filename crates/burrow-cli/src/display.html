@@ -165,10 +165,7 @@ function onMode(view) {
   layout();
   // Another viewer, or the guest, may change the mode later: this page asks
   // for its own size once per connection and when its window changes.
-  if (control && !isSized) {
-    isSized = true;
-    sendSize();
-  }
+  if (control && !isSized) sendSize();
 }
 
 function onCursor(view, data) {
@@ -249,11 +246,18 @@ function layout() {
 let resizeTimer = 0;
 function sendSize() {
   if (!control || params.get("resize") === "0") return;
+  // A hidden page, or one with no viewport yet, has no size to offer: the
+  // floor below would shrink the guest to 640x480.
+  if (document.hidden || !innerWidth || !innerHeight) return;
+  isSized = true;
   const scale = Number(params.get("scale")) || 1;
   const w = Math.min(3840, Math.max(640, Math.round(innerWidth * scale))) & ~1;
   const h = Math.min(2160, Math.max(480, Math.round(innerHeight * scale))) & ~1;
   if (w !== width || h !== height) send(0x84, [2, w], [2, h]);
 }
+document.addEventListener("visibilitychange", () => {
+  if (!isSized) sendSize();
+});
 addEventListener("resize", () => {
   layout();
   clearTimeout(resizeTimer);
