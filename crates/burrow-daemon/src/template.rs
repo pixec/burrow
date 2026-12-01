@@ -870,10 +870,10 @@ pub async fn build(
     insecure: Vec<String>,
     tx: LogTx,
 ) {
-    if request.display.is_some() && (!request.kits.is_empty() || !request.from_ipsw.is_empty()) {
+    if request.display.is_some() && !request.kits.is_empty() {
         let _ = tx
             .send(Err(Status::invalid_argument(
-                "a kit or macOS template has no display",
+                "a kit template has no display",
             )))
             .await;
         return;

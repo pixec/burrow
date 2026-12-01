@@ -69,6 +69,13 @@ nfq = "0.2"
 burrow-net = { workspace = true, features = ["usernet"] }
 # The issuer and serial trustd files a trusted root under.
 x509-parser = { workspace = true }
+# A macOS guest's display as H.264, on the Mac's hardware encoder.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDictionary", "NSValue", "NSString", "NSObject"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDictionary", "CFArray", "CFString"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMSampleBuffer", "CMBlockBuffer", "CMFormatDescription", "CMTime", "objc2-core-video"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std", "VTBase", "VTCompressionSession", "VTCompressionProperties", "VTErrors", "VTSession", "objc2-core-media", "objc2-core-video"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

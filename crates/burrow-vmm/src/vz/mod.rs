@@ -20,7 +20,9 @@
 //! and nowhere else, so it can neither move to another node nor live in the
 //! object store.
 
+mod display;
 mod install;
+mod keys;
 mod process;
 
 use std::cell::Cell;
@@ -55,6 +57,7 @@ use crate::error::{Error, Result};
 use crate::machine::Machine as _;
 use crate::{Boot, GuestOs, Hypervisor, MachineSpec, VSOCK_UDS};
 
+pub use display::run_app;
 pub use install::{InstallSpec, InstalledImage, install, root_drive};
 
 /// How every disk is attached: host caching left to the framework, and guest
@@ -63,9 +66,10 @@ const DISK_CACHING: VZDiskImageCachingMode = VZDiskImageCachingMode::Automatic;
 const DISK_SYNCHRONIZATION: VZDiskImageSynchronizationMode = VZDiskImageSynchronizationMode::Full;
 pub use crate::VZ_SAVE_FILE as SAVE_FILE;
 
-/// The display a guest is given. Headless or not, a macOS guest gets the same
-/// one, Apple's sample's: a saved state only restores into an identical device
-/// set, and WindowServer wants a display to lay the login session out on.
+/// The display device a guest is given. Shown or not, a macOS guest gets the
+/// same one, Apple's sample's: a saved state only restores into an identical
+/// device set, and WindowServer wants a display to lay the login session out
+/// on. A shown guest's resolution follows its view ([`display`]).
 const DISPLAY: (isize, isize, isize) = (1920, 1200, 80);
 
 /// What a volume's drive id starts with. Volumes are attached after the
@@ -282,14 +286,14 @@ pub fn start_options(
 /// Retaining and releasing are thread safe; messaging is not. The wrapper lets
 /// the handle travel to the queue inside a dispatched closure, and every use
 /// of [`Self::get`] happens in one.
-struct OnQueue<T>(T);
+pub(super) struct OnQueue<T>(T);
 
 // SAFETY: see above; the only access is from closures run on the queue.
 unsafe impl<T> Send for OnQueue<T> {}
 unsafe impl<T> Sync for OnQueue<T> {}
 
 impl<T> OnQueue<T> {
-    fn get(&self) -> &T {
+    pub(super) fn get(&self) -> &T {
         &self.0
     }
 }
@@ -321,6 +325,8 @@ pub struct VzVm {
     bridge: Option<JoinHandle<()>>,
     /// The service process the machine runs in, when it could be told apart.
     process: Option<process::Process>,
+    /// The machine's view, captured and served, for a machine with a display.
+    display: Option<display::Display>,
 }
 
 impl VzVm {
@@ -398,12 +404,25 @@ impl VzVm {
             true => Some(machine.serve_vsock(&spec.workdir.join(VSOCK_UDS))?),
             false => None,
         };
+        let display = match spec.devices.display {
+            Some(display) => Some(
+                display::Display::open(
+                    OnQueue(machine.0.vm.get().clone()),
+                    display,
+                    &spec.workdir.join(crate::DISPLAY_UDS),
+                    &spec.vm_id,
+                )
+                .await?,
+            ),
+            None => None,
+        };
         Ok(Self {
             machine,
             workdir: spec.workdir.clone(),
             boot_latency: Duration::ZERO,
             bridge,
             process: None,
+            display,
         })
     }
 }
@@ -423,6 +442,10 @@ impl crate::machine::Machine for VzVm {
 
     fn pid(&self) -> Option<u32> {
         self.process.map(|process| process.pid as u32)
+    }
+
+    fn display(&self) -> Option<PathBuf> {
+        Some(self.display.as_ref()?.socket().to_path_buf())
     }
 
     /// Host CPU the machine's service process has spent, in microseconds.
@@ -464,10 +487,11 @@ impl crate::machine::Machine for VzVm {
 
     /// Hard stop, with no chance for the guest to shut down, unless it has
     /// already stopped itself.
-    async fn kill(self) -> Result<()> {
+    async fn kill(mut self) -> Result<()> {
         if let Some(bridge) = &self.bridge {
             bridge.abort();
         }
+        drop(self.display.take());
         let state = self.machine.with_vm(|vm| unsafe { vm.state() }).await?;
         tracing::debug!(workdir = %self.workdir.display(), state = state.0, "stopping vz vm");
         if state != VZVirtualMachineState::Stopped && state != VZVirtualMachineState::Error {

@@ -54,6 +54,8 @@ mod template;
 mod tpm;
 mod volstore;
 mod volume;
+#[cfg(target_os = "macos")]
+mod vtenc;
 mod warm;
 
 use clap::{Parser, Subcommand};
@@ -109,6 +111,22 @@ fn main() -> anyhow::Result<()> {
     // cannot.
     burrow_vmm::cloud_hypervisor::jail::run_if_helper();
     burrow_diskread::run_if_reader();
+    // A macOS guest's display is a window, which needs AppKit on the main
+    // thread.
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("serve") {
+        burrow_vmm::vz::run_app(|| match run_daemon() {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("Error: {err:?}");
+                1
+            }
+        });
+    }
+    run_daemon()
+}
+
+fn run_daemon() -> anyhow::Result<()> {
     tokio::runtime::Runtime::new()?.block_on(daemon())
 }
 

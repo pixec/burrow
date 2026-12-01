@@ -2151,7 +2151,7 @@ enum TemplatesCommand {
         /// Give each sandbox of the template a display of this resolution,
         /// as WIDTHxHEIGHT, with a keyboard and a tablet. Defaults to the
         /// base template's.
-        #[arg(long, value_parser = parse_resolution, conflicts_with = "from_ipsw")]
+        #[arg(long, value_parser = parse_resolution)]
         display: Option<common::Display>,
     },
     /// Import an installed Windows disk as a template: a raw disk made by

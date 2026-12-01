@@ -106,7 +106,9 @@ impl HypervisorExt for Hypervisor {
                 is_memory_hotplug_supported: false,
                 is_acpi_memory_hotplug_supported: false,
                 is_nested_virt_supported: false,
-                is_display_supported: false,
+                // The framework's own view, captured, on a node in a GUI
+                // session.
+                is_display_supported: true,
             },
         }
     }

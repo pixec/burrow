@@ -227,6 +227,9 @@ pub struct MacBuild {
     /// The build machine's; `None` is the installed macOS's minimum.
     pub vcpus: Option<u32>,
     pub mem_mib: Option<u32>,
+    /// The resolution every sandbox of the template is shown at, when it is
+    /// given a display.
+    pub display: Option<crate::oci::Display>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,16 +263,17 @@ pub async fn plan(
         from => {
             let key = crate::template::key_of(from)?;
             match crate::template::read_manifest(data_dir, &key).await {
-                Some(_) => Some(
-                    crate::oci::image_environment(data_dir, &key)
-                        .await
-                        .hypervisor,
-                ),
+                Some(_) => Some(crate::oci::image_environment(data_dir, &key).await),
                 None => None,
             }
         }
     };
-    plan_with(request, base.as_deref())
+    let mut plan = plan_with(request, base.as_ref().map(|base| base.hypervisor.as_str()))?;
+    // A build on a template keeps its display unless it asks for another.
+    if let (Some(plan), Some(base)) = (plan.as_mut(), &base) {
+        plan.display = plan.display.or(base.display);
+    }
+    Ok(plan)
 }
 
 /// [`plan`], given the hypervisor the template `from` names records, or
@@ -281,6 +285,11 @@ pub fn plan_with(
 ) -> Result<Option<MacBuild>, Status> {
     let invalid = |message: String| Err(Status::invalid_argument(message));
     let machine = |value: u32| (value != 0).then_some(value);
+    let display = request
+        .display
+        .as_ref()
+        .map(crate::oci::Display::from_proto)
+        .transpose()?;
     if !request.from_ipsw.is_empty() {
         if !request.from.is_empty() || !request.from_image.is_empty() || !request.kits.is_empty() {
             return invalid(
@@ -336,6 +345,7 @@ pub fn plan_with(
             source: MacSource::Install { ipsw, disk_mib },
             vcpus: machine(request.vcpus),
             mem_mib: machine(request.mem_mib),
+            display,
         }));
     }
 
@@ -393,6 +403,7 @@ pub fn plan_with(
         },
         vcpus: machine(request.vcpus),
         mem_mib: machine(request.mem_mib),
+        display,
     }))
 }
 
@@ -446,7 +457,7 @@ pub async fn build(
         ),
     };
     let published = match built {
-        Ok(()) => publish(data_dir, &building).await,
+        Ok(()) => publish(data_dir, &building, plan.display).await,
         Err(err) => Err(err),
     };
     let (key, manifest) = match published {
@@ -507,23 +518,28 @@ async fn step(tx: &crate::template::LogTx, step: String) {
 async fn publish(
     data_dir: &Path,
     building: &Path,
+    display: Option<crate::oci::Display>,
 ) -> Result<(String, burrow_common::build::Manifest), Status> {
-    let manifest = machine_manifest(building, crate::warm::shipped_agent(GuestOs::MacOs)).await?;
+    let agent = crate::warm::shipped_agent(GuestOs::MacOs);
+    let manifest = machine_manifest(building, agent, display).await?;
     let key = crate::template::publish(data_dir, building, &manifest).await?;
     Ok((key, manifest))
 }
 
 /// The manifest of an installed machine in `dir`: its disk and the files
-/// that make it this machine, each hashed once.
+/// that make it this machine, each hashed once, and the display its
+/// sandboxes are shown at, if any.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) async fn machine_manifest(
     dir: &Path,
     agent: String,
+    display: Option<crate::oci::Display>,
 ) -> Result<burrow_common::build::Manifest, Status> {
     let failed = |err: std::io::Error| Status::internal(format!("describing the machine: {err}"));
     let environment = crate::oci::ImageEnvironment {
         hypervisor: burrow_vmm::Hypervisor::Vz.to_string(),
         guest_os: GuestOs::MacOs.as_str().to_string(),
+        display,
         ..Default::default()
     };
     let disk = dir.join(burrow_vmm::VZ_DISK_FILE);
@@ -1467,6 +1483,7 @@ mod tests {
                 },
                 vcpus: Some(4),
                 mem_mib: Some(8192),
+                display: None,
             })
         );
         // No hypervisor means vz; no machine means the image's minimum.
@@ -1485,6 +1502,7 @@ mod tests {
                 },
                 vcpus: None,
                 mem_mib: None,
+                display: None,
             }
         );
     }
@@ -1584,7 +1602,34 @@ mod tests {
                 },
                 vcpus: None,
                 mem_mib: None,
+                display: None,
             })
+        );
+        // A display is kept with the build at the resolution asked for.
+        let shown = api::BuildTemplateRequest {
+            display: Some(burrow_proto::common::v1::Display {
+                width: 1440,
+                height: 900,
+            }),
+            ..derived.clone()
+        };
+        assert_eq!(
+            plan_with(&shown, Some("vz")).unwrap().unwrap().display,
+            Some(crate::oci::Display {
+                width: 1440,
+                height: 900,
+            })
+        );
+        let tiny = api::BuildTemplateRequest {
+            display: Some(burrow_proto::common::v1::Display {
+                width: 320,
+                height: 200,
+            }),
+            ..derived.clone()
+        };
+        assert_eq!(
+            plan_with(&tiny, Some("vz")).unwrap_err().code(),
+            tonic::Code::InvalidArgument
         );
         // Naming vz is the same build; naming another hypervisor is not one.
         let named = api::BuildTemplateRequest {

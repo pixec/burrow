@@ -36,9 +36,12 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
+#[cfg(not(target_os = "macos"))]
 use std::os::fd::OwnedFd;
+#[cfg(not(target_os = "macos"))]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+#[cfg(not(target_os = "macos"))]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,7 +81,9 @@ const REFINE_AFTER: Duration = Duration::from_millis(300);
 const MIN_BITRATE: u32 = 250_000;
 const MAX_DIRTY: usize = burrow_h264::MAX_DAMAGE;
 
-/// The node's H.264 encoder helper, and how many encodes may run at once.
+/// The node's H.264 encoder, and how many encodes may run at once: the
+/// helper process on Linux, VideoToolbox in this process on a Mac.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub struct Encoders {
     program: PathBuf,
     library: PathBuf,
@@ -97,8 +102,9 @@ impl Encoders {
         }
     }
 
-    /// Starts a helper for one stream, failing with FAILED_PRECONDITION when
-    /// the node cannot encode H.264.
+    /// Starts an encoder for one stream, failing with FAILED_PRECONDITION
+    /// when the node cannot encode H.264.
+    #[cfg(not(target_os = "macos"))]
     pub async fn start(&self) -> Result<Helper, Status> {
         let unavailable = |why: String| {
             Status::failed_precondition(format!(
@@ -140,27 +146,40 @@ impl Encoders {
         channel
             .set_read_timeout(None)
             .map_err(|err| Status::internal(err.to_string()))?;
+        let mut helper = self.spawn(channel)?;
+        helper._child = Some(child);
+        Ok(helper)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn start(&self) -> Result<Helper, Status> {
+        self.spawn(crate::vtenc::Encoder::default())
+    }
+
+    /// Runs `encoder` on a thread of its own, taking the stream's jobs.
+    fn spawn(&self, encoder: impl Encode + Send + 'static) -> Result<Helper, Status> {
         let (jobs, received) = mpsc::channel(4);
         let (finished, done) = mpsc::channel(1);
         std::thread::Builder::new()
             .name("display-h264".into())
-            .spawn(move || work(channel, received, finished))
+            .spawn(move || work(encoder, received, finished))
             .map_err(|err| Status::internal(err.to_string()))?;
         Ok(Helper {
             jobs,
             done,
             permits: Arc::clone(&self.permits),
-            _child: child,
+            _child: None,
         })
     }
 }
 
-/// One stream's encoder process.
+/// One stream's encoder.
 pub struct Helper {
     jobs: mpsc::Sender<Job>,
     done: mpsc::Receiver<io::Result<Encoded>>,
     permits: Arc<Semaphore>,
-    _child: tokio::process::Child,
+    /// The helper process, on a node that runs one.
+    _child: Option<tokio::process::Child>,
 }
 
 enum Job {
@@ -175,7 +194,7 @@ pub struct Encoded {
 }
 
 impl Helper {
-    /// Hands the helper a new frame, which its next encode reads.
+    /// Hands the encoder a new frame, which its next encode reads.
     pub async fn frame(&self, frame: Arc<Frame>) -> io::Result<()> {
         self.jobs
             .send(Job::Frame(frame))
@@ -211,40 +230,67 @@ impl Helper {
     }
 }
 
+/// What turns a stream's frames into H.264.
+trait Encode {
+    fn frame(&mut self, frame: Arc<Frame>) -> io::Result<()>;
+    fn encode(&mut self, request: &Request) -> io::Result<Encoded>;
+}
+
+impl Encode for Channel {
+    fn frame(&mut self, frame: Arc<Frame>) -> io::Result<()> {
+        let mode = frame.mode();
+        let layout = Layout {
+            width: mode.width,
+            height: mode.height,
+            stride: mode.stride,
+            offset: mode.offset,
+            rgb: mode.format.rgb_offsets().map(|at| at as u8),
+        };
+        self.send_request(&Request::Frame(layout), Some(frame.fd()))
+    }
+
+    fn encode(&mut self, request: &Request) -> io::Result<Encoded> {
+        self.send_request(request, None)?;
+        match self.recv_reply()? {
+            Reply::Encoded { is_key, data } => Ok(Encoded { is_key, data }),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the encoder answered {other:?}"),
+            )),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Encode for crate::vtenc::Encoder {
+    fn frame(&mut self, frame: Arc<Frame>) -> io::Result<()> {
+        self.set_frame(frame);
+        Ok(())
+    }
+
+    fn encode(&mut self, request: &Request) -> io::Result<Encoded> {
+        let Request::Encode {
+            is_key, bitrate, ..
+        } = request
+        else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        self.encode_frame(*is_key, *bitrate)
+    }
+}
+
 fn work(
-    mut channel: Channel,
+    mut encoder: impl Encode,
     mut jobs: mpsc::Receiver<Job>,
     done: mpsc::Sender<io::Result<Encoded>>,
 ) {
     while let Some(job) = jobs.blocking_recv() {
         let result = match job {
-            Job::Frame(frame) => {
-                let mode = frame.mode();
-                let layout = Layout {
-                    width: mode.width,
-                    height: mode.height,
-                    stride: mode.stride,
-                    offset: mode.offset,
-                    rgb: mode.format.rgb_offsets().map(|at| at as u8),
-                };
-                match channel.send_request(&Request::Frame(layout), Some(frame.fd())) {
-                    Ok(()) => continue,
-                    Err(err) => Err(err),
-                }
-            }
-            Job::Encode(request, _permit) => {
-                match channel
-                    .send_request(&request, None)
-                    .and_then(|()| channel.recv_reply())
-                {
-                    Ok(Reply::Encoded { is_key, data }) => Ok(Encoded { is_key, data }),
-                    Ok(other) => Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("the encoder answered {other:?}"),
-                    )),
-                    Err(err) => Err(err),
-                }
-            }
+            Job::Frame(frame) => match encoder.frame(frame) {
+                Ok(()) => continue,
+                Err(err) => Err(err),
+            },
+            Job::Encode(request, _permit) => encoder.encode(&request),
         };
         let is_end = result.is_err();
         if done.blocking_send(result).is_err() || is_end {
