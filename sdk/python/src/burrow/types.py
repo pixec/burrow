@@ -362,6 +362,9 @@ class SandboxInfo:
     # The node kernel a boot with `kernel` chose, which its later boots run
     # in place of its template's. Empty runs its template's.
     chosen_kernel: str = ""
+    # The labels its create asked for, which every later placement of it on
+    # another node holds to. A fork carries its source's.
+    node_labels: Dict[str, str] = field(default_factory=dict)
     arch: str = ""
     guest_os: str = ""
     # The build it was created from, "sha256:<hex>".

@@ -181,6 +181,7 @@ export function toSandboxInfo(raw: any): SandboxInfo {
     hypervisorVersion: raw.hypervisorVersion ?? "",
     kernel: toKernelInfo(raw.kernel),
     chosenKernel: raw.chosenKernel ?? "",
+    nodeLabels: raw.nodeLabels ?? {},
     guestOs: raw.guestOs ?? "",
     publicIps: (raw.publicIps ?? []).map(toPublicIp),
     checkpointAt: dateOrNull(raw.checkpointAtUnixMs),

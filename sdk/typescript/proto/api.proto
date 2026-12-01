@@ -1077,15 +1077,19 @@ message ForkSandboxRequest {
   // state already is, so this cannot move it: it is a precondition, refused
   // with FAILED_PRECONDITION when the source's node does not satisfy it. That
   // is what makes "fork this, but only on our own hardware" say something
-  // rather than nothing.
+  // rather than nothing. The child keeps them, with its source's
+  // `node_labels`, as its own.
   map<string, string> node_labels = 5;
 }
 
 message MoveSandboxRequest {
   string sandbox_id = 1;
-  // The node to move to. Empty lets the orchestrator place it.
+  // The node to move to. Empty lets the orchestrator place it on a node
+  // carrying the sandbox's own `node_labels`; a node named here is taken
+  // whatever labels it carries.
   string node_id = 2;
-  // Labels the destination must carry, when no node is named.
+  // Labels the destination must carry as well, overriding the sandbox's own
+  // value for a key both name, for this move only.
   map<string, string> node_labels = 3;
   // Clears the sandbox's `cpuset_cpus` for the move, since pinning to host
   // cores rarely carries across machines. Without it, a destination that
@@ -1234,6 +1238,9 @@ message CreateSandboxRequest {
   // somewhere else. Ignored for a create from a snapshot, which is pinned to
   // the node holding it; a constraint the snapshot's node does not satisfy is
   // refused rather than dropped.
+  //
+  // Kept as the sandbox's `node_labels`, which every later placement of it
+  // holds to in the same way.
   map<string, string> node_labels = 7;
   // Inputs for a Kit template: arg values and environment overrides. A
   // template imported from Kits is provisioned the way their descriptors

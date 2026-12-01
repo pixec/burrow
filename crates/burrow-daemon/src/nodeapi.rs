@@ -611,7 +611,13 @@ impl NodeService for NodeApi {
                 name: req.name,
                 request_id: req.request_id,
             };
-            let sandbox = self.create_kit(request, &recorded).await?;
+            let mut sandbox = self.create_kit(request, &recorded).await?;
+            if !req.node_labels.is_empty() {
+                sandbox = self
+                    .sandboxes
+                    .set_node_labels(&sandbox.id, req.node_labels)
+                    .await?;
+            }
             return Ok(Response::new(redact_secrets(sandbox)));
         }
         // A create from a snapshot restores rather than boots, and takes its
@@ -652,6 +658,13 @@ impl NodeService for NodeApi {
                 )
                 .await?
         };
+        if !req.node_labels.is_empty() {
+            sandbox.node_labels = self
+                .sandboxes
+                .set_node_labels(&sandbox.id, req.node_labels)
+                .await?
+                .node_labels;
+        }
         let windows_only = match is_remote_desktop_enabled || activation.is_some() {
             true => self.require_windows(&sandbox.id).await,
             false => Ok(()),
@@ -1329,7 +1342,13 @@ impl NodeService for NodeApi {
             validate_policy(policy)?;
             self.sandboxes.require_checkpointable(policy)?;
         }
-        let sandbox = self
+        let inherited = self
+            .sandboxes
+            .get(&req.sandbox_id)
+            .await?
+            .record()
+            .node_labels;
+        let mut sandbox = self
             .sandboxes
             .fork(
                 &req.sandbox_id,
@@ -1339,6 +1358,14 @@ impl NodeService for NodeApi {
                 req.name,
             )
             .await?;
+        let mut node_labels = inherited;
+        node_labels.extend(req.node_labels);
+        if !node_labels.is_empty() {
+            sandbox = self
+                .sandboxes
+                .set_node_labels(&sandbox.id, node_labels)
+                .await?;
+        }
         Ok(Response::new(redact_secrets(sandbox)))
     }
 

@@ -223,6 +223,8 @@ message NodeCreateRequest {
   string build_digest = 13;
   // A resolution for the display in place of the template's.
   burrow.common.v1.Display display_resolution = 14;
+  // Recorded as the sandbox's `node_labels`.
+  map<string, string> node_labels = 15;
 }
 
 message NodeActivation {
@@ -344,6 +346,8 @@ message NodeForkRequest {
   burrow.common.v1.Policy policy = 3;
   // Name for the child, recorded on its sandbox record.
   string name = 4;
+  // Labels the child carries on top of its source's `node_labels`.
+  map<string, string> node_labels = 5;
 }
 
 message NodeDeleteResponse {}

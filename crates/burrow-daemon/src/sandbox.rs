@@ -6672,6 +6672,18 @@ impl SandboxManager {
         Ok(sandbox.record())
     }
 
+    /// Records the labels every placement of a sandbox holds to.
+    pub async fn set_node_labels(
+        &self,
+        id: &str,
+        node_labels: HashMap<String, String>,
+    ) -> Result<common::Sandbox, Status> {
+        let sandbox = self.get(id).await?;
+        sandbox.base_record.lock().unwrap().node_labels = node_labels;
+        self.persist(&sandbox).await;
+        Ok(sandbox.record())
+    }
+
     /// Has a Windows guest that carries an activation activate, installing
     /// `product_key` first when one is given, and records how it went. Off
     /// this task: activation against a KMS host that does not answer takes
@@ -13578,6 +13590,7 @@ impl SandboxManager {
             base.kit_selection = record.kit_selection.clone();
             base.access_revoked_at_ms = record.access_revoked_at_ms;
             base.chosen_kernel = record.chosen_kernel.clone();
+            base.node_labels = record.node_labels.clone();
         }
         *sandbox.usage.lock().unwrap() = Usage {
             cpu_usec: record.cpu_usage_usec.max(manifest.cpu_usage_usec),

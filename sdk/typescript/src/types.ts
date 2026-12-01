@@ -680,6 +680,11 @@ export interface SandboxInfo {
    * place of its template's. Empty runs its template's.
    */
   chosenKernel: string;
+  /**
+   * The labels its create asked for, which every later placement of it on
+   * another node holds to. A fork carries its source's.
+   */
+  nodeLabels: Record<string, string>;
   /** `linux`, `windows` or `macos`, from its template. */
   guestOs: string;
   /**

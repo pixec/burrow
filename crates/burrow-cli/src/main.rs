@@ -5969,6 +5969,15 @@ fn print_config(sandbox: &common::Sandbox) {
     if !sandbox.chosen_kernel.is_empty() {
         field("chosen kernel", &sandbox.chosen_kernel);
     }
+    if !sandbox.node_labels.is_empty() {
+        let mut labels: Vec<String> = sandbox
+            .node_labels
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        labels.sort();
+        field("node labels", &labels.join(","));
+    }
     field("created", &rfc3339_from_unix_ms(sandbox.created_at_unix_ms));
     if !sandbox.guest_ip.is_empty() {
         field("address", &sandbox.guest_ip);
@@ -7073,6 +7082,7 @@ fn sandbox_json(sandbox: &common::Sandbox) -> String {
             "digest": kernel.digest,
         })),
         "chosen_kernel": sandbox.chosen_kernel,
+        "node_labels": pairs_json(&sandbox.node_labels),
         "created_at": rfc3339_from_unix_ms(sandbox.created_at_unix_ms),
         "address": sandbox.guest_ip,
         "usage": {

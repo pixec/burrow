@@ -680,6 +680,11 @@ message Sandbox {
   // without one, until a boot names another or asks for its build's. Empty
   // runs its build's.
   string chosen_kernel = 53;
+  // The labels its create asked for, which every later placement of it, on
+  // a start or resume once its node is gone, a move without a node named,
+  // or a move for want of CPU, holds to as its create did. A fork carries
+  // its source's, together with any the fork asked for.
+  map<string, string> node_labels = 54;
 }
 
 // A display's resolution in pixels, from 640x480 to 3840x2160.

@@ -343,6 +343,9 @@ impl ApiService {
                 "attach public IPs to a sandbox created from a snapshot once it exists",
             ));
         }
+        // The caller's own, which every later placement holds to. An address
+        // pins the sandbox and an activation's labels follow it anyway.
+        let node_labels = req.node_labels.clone();
         req.node_labels.extend(ip_labels);
         let activation = self
             .activation_for(
@@ -502,6 +505,7 @@ impl ApiService {
                     is_remote_desktop_enabled: req.is_remote_desktop_enabled,
                     activation,
                     display_resolution: req.display_resolution,
+                    node_labels: node_labels.clone(),
                 })
                 .await;
             let (mut sandbox, reserved) = answered(created, reserved)?;
@@ -719,6 +723,7 @@ impl ApiService {
                 is_remote_desktop_enabled: req.is_remote_desktop_enabled,
                 activation,
                 display_resolution: req.display_resolution,
+                node_labels,
             })
             .await;
         let (mut sandbox, reserved) = answered(created, reserved)?;
@@ -1809,7 +1814,6 @@ impl ApiService {
         node_labels: HashMap<String, String>,
     ) -> Result<common::Sandbox, Status> {
         let node_id = &self.pinned_target(&sandbox.id, node_id).await?;
-        let want = self.adoption_placement(&sandbox, node_labels);
         let subject = format!("sandbox {}", sandbox.id);
         let root = sandbox.inspection_root_fingerprint.clone();
         let mounts = sandbox
@@ -1828,6 +1832,15 @@ impl ApiService {
             (_, wanted) => wanted.to_string(),
         };
         let node_id = node_id.as_str();
+        let want = self.adoption_placement(
+            &sandbox,
+            adoption_labels(
+                &sandbox,
+                node_labels,
+                !node_id.is_empty(),
+                &self.0.byol_node_labels,
+            ),
+        );
         let (target, placed) = if node_id.is_empty() {
             let excluded = self.other_roots(&subject, &root, None)?;
             let target = self
@@ -2080,7 +2093,13 @@ impl ApiService {
         let subject = format!("sandbox {id}");
         let root = current.inspection_root_fingerprint.clone();
         let placed = if node_id.is_empty() {
-            let want = self.adoption_placement(&current, node_labels.clone());
+            let labels = adoption_labels(
+                &current,
+                node_labels.clone(),
+                false,
+                &self.0.byol_node_labels,
+            );
+            let want = self.adoption_placement(&current, labels);
             let mut excluded = self.other_roots(&subject, &root, Some(&source))?;
             excluded.insert(source.clone());
             let target = self
@@ -2094,7 +2113,13 @@ impl ApiService {
         } else {
             // Checked here, before the source lets go: the adoption below
             // would refuse the same node only once nothing held the sandbox.
-            let want = self.adoption_placement(&current, node_labels.clone());
+            let labels = adoption_labels(
+                &current,
+                node_labels.clone(),
+                true,
+                &self.0.byol_node_labels,
+            );
+            let want = self.adoption_placement(&current, labels);
             self.require_restorer(node_id, &id, &want)?;
             self.require_labels(node_id, &want.node_labels)?;
             self.require_inspection_root(node_id, &subject, &root)?;
@@ -2229,17 +2254,13 @@ impl ApiService {
         }
     }
 
-    /// What a node needs to take up `sandbox` from the object store.
+    /// What a node carrying `node_labels` needs to take up `sandbox` from
+    /// the object store.
     fn adoption_placement(
         &self,
         sandbox: &common::Sandbox,
-        mut node_labels: HashMap<String, String>,
+        node_labels: HashMap<String, String>,
     ) -> crate::registry::Placement {
-        // A guest activated with the caller's license stays on the hardware
-        // that license covers, wherever it goes.
-        if sandbox.activation.is_some() {
-            node_labels.extend(self.0.byol_node_labels.clone());
-        }
         let resources = sandbox
             .policy
             .as_ref()
@@ -3106,6 +3127,7 @@ impl Burrow for ApiService {
                 child_id: child_id.clone(),
                 policy: req.policy,
                 name: req.name,
+                node_labels: req.node_labels,
             })
             .await;
         let (sandbox, reserved) = answered(forked, reserved)?;
@@ -4771,6 +4793,27 @@ impl MoveFailure {
 /// A gate for each sandbox a refused resume or start is moving.
 pub type Relocating = std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 
+/// The labels a node taking up `sandbox` must carry: those `requested`,
+/// over its own unless a node is named, which is taken whatever labels it
+/// carries, and `byol` for a guest activated with the caller's license,
+/// which stays on the hardware that license covers wherever it goes.
+fn adoption_labels(
+    sandbox: &common::Sandbox,
+    requested: HashMap<String, String>,
+    is_node_named: bool,
+    byol: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut labels = match is_node_named {
+        true => HashMap::new(),
+        false => sandbox.node_labels.clone(),
+    };
+    labels.extend(requested);
+    if sandbox.activation.is_some() {
+        labels.extend(byol.clone());
+    }
+    labels
+}
+
 /// The call that woke a sleeping sandbox.
 #[derive(Clone)]
 enum Wake {
@@ -5620,6 +5663,98 @@ pub(crate) mod tests {
             err.message().contains("io.weight for blkio_weight 500"),
             "{err}"
         );
+    }
+
+    /// A sandbox's own labels hold wherever it is placed again, under those
+    /// a request adds, but not on a node named outright; a BYOL guest's hold
+    /// everywhere.
+    #[test]
+    fn a_sandbox_is_placed_again_under_its_own_labels() {
+        let pairs = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let byol = pairs(&[("licence", "byol")]);
+        let mut sandbox = common::Sandbox {
+            node_labels: pairs(&[("rack", "b7"), ("tier", "dedicated")]),
+            ..Default::default()
+        };
+        assert_eq!(
+            adoption_labels(&sandbox, HashMap::new(), false, &byol),
+            sandbox.node_labels
+        );
+        assert_eq!(
+            adoption_labels(
+                &sandbox,
+                pairs(&[("rack", "c1"), ("gpu", "a10")]),
+                false,
+                &byol
+            ),
+            pairs(&[("rack", "c1"), ("tier", "dedicated"), ("gpu", "a10")])
+        );
+        assert_eq!(
+            adoption_labels(&sandbox, pairs(&[("gpu", "a10")]), true, &byol),
+            pairs(&[("gpu", "a10")])
+        );
+        sandbox.activation = Some(Default::default());
+        assert_eq!(adoption_labels(&sandbox, HashMap::new(), true, &byol), byol);
+    }
+
+    /// A move that places a sandbox holds it to the labels its create asked
+    /// for, and a move naming a node does not.
+    #[tokio::test]
+    async fn a_move_without_a_node_keeps_to_the_sandboxs_labels() {
+        let api = replica(crate::sandboxes::SandboxRegistry::in_memory().await);
+        for (id, rack) in [("node1", "b7"), ("node2", "a1")] {
+            api.0
+                .nodes
+                .register(
+                    common::NodeInfo {
+                        id: id.into(),
+                        address: "127.0.0.1:1".into(),
+                        total_vcpus: 8,
+                        hypervisors: vec!["firecracker".into()],
+                        labels: [("rack".to_string(), rack.to_string())].into(),
+                        ..Default::default()
+                    },
+                    String::new(),
+                    String::new(),
+                    None,
+                )
+                .unwrap();
+        }
+        api.0
+            .sandboxes
+            .put(common::Sandbox {
+                id: "sbx_a".into(),
+                node_id: "node1".into(),
+                state: common::SandboxState::Running as i32,
+                hypervisor: "firecracker".into(),
+                node_labels: [("rack".to_string(), "b7".to_string())].into(),
+                ..Default::default()
+            })
+            .await;
+        let move_to = |node: &str| api::MoveSandboxRequest {
+            sandbox_id: "sbx_a".into(),
+            node_id: node.into(),
+            ..Default::default()
+        };
+        let err = api
+            .move_sandbox(Request::new(move_to("")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+        assert!(err.message().contains("rack=b7"), "{err}");
+
+        // Past the checks, the move goes on to ask the source to let go, which
+        // this fleet's unreachable nodes cannot answer.
+        let err = api
+            .move_sandbox(Request::new(move_to("node2")))
+            .await
+            .unwrap_err();
+        assert_ne!(err.code(), tonic::Code::FailedPrecondition, "{err}");
     }
 
     fn unreachable_client(node_id: &str) -> NodeClient {
