@@ -201,7 +201,7 @@ pub async fn kill(api: &NodeApi, sandbox_id: &str, command_id: &str) {
     }
 }
 
-fn revoked() -> Status {
+pub(crate) fn revoked() -> Status {
     Status::unauthenticated("this access token was revoked")
 }
 
@@ -285,6 +285,36 @@ fn screenshot(
     let (png, width, height) =
         crate::display::screenshot(frame, region).map_err(Status::invalid_argument)?;
     Ok(api::ScreenshotResponse { png, width, height })
+}
+
+/// The size of the screen `viewer` shows, once it shows one.
+async fn screen_size(
+    viewer: &mut crate::display::Viewer,
+    sandbox_id: &str,
+) -> Result<(u32, u32), Status> {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut frame = viewer.frame.clone();
+    loop {
+        if let Some(frame) = &frame {
+            return Ok((frame.mode().width, frame.mode().height));
+        }
+        match tokio::time::timeout_at(deadline, viewer.events.recv()).await {
+            Err(_) => {
+                return Err(Status::failed_precondition(format!(
+                    "{sandbox_id} shows nothing"
+                )));
+            }
+            Ok(Ok(crate::display::Event::Frame(new))) => frame = new,
+            Ok(Ok(_) | Err(RecvError::Lagged(_))) => {}
+            Ok(Err(RecvError::Closed)) => {
+                return Err(Status::unavailable(format!(
+                    "{sandbox_id}'s display went away"
+                )));
+            }
+        }
+    }
 }
 
 impl AccessApi {
@@ -628,6 +658,34 @@ impl Access for AccessApi {
         }))
     }
 
+    async fn input(
+        &self,
+        req: Request<api::InputRequest>,
+    ) -> Result<Response<api::InputResponse>, Status> {
+        let claims = self.claims(&req)?;
+        let req = req.into_inner();
+        let held = self
+            .admit(&claims, &req.sandbox_id, OP_DISPLAY_CONTROL)
+            .await?;
+        let action = req
+            .action
+            .ok_or_else(|| Status::invalid_argument("Input needs an action"))?;
+        let mut viewer = self.viewer(&req.sandbox_id).await?;
+        let size = match crate::input::has_point(&action) {
+            true => screen_size(&mut viewer, &req.sandbox_id).await?,
+            false => (0, 0),
+        };
+        let steps = crate::input::plan(&action, size).map_err(Status::invalid_argument)?;
+        // Spawned, so a caller that goes away leaves no key held down.
+        tokio::spawn(async move {
+            let ended = held.session.ended.clone();
+            crate::input::run(&viewer, steps, &ended).await
+        })
+        .await
+        .map_err(|err| Status::internal(err.to_string()))??;
+        Ok(Response::new(api::InputResponse {}))
+    }
+
     async fn start_recording(
         &self,
         req: Request<api::StartRecordingRequest>,
@@ -795,6 +853,12 @@ mod tests {
             _: Request<api::WaitForSettleRequest>,
         ) -> Result<Response<api::WaitForSettleResponse>, Status> {
             Err(Status::unimplemented("wait_for_settle"))
+        }
+        async fn input(
+            &self,
+            _: Request<api::InputRequest>,
+        ) -> Result<Response<api::InputResponse>, Status> {
+            Err(Status::unimplemented("input"))
         }
         async fn start_recording(
             &self,

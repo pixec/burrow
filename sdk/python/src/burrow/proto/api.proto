@@ -220,6 +220,15 @@ service Access {
   // with a screenshot if asked; DEADLINE_EXCEEDED once `timeout_ms` passes
   // first. Needs "display:view" or "display:control".
   rpc WaitForSettle(WaitForSettleRequest) returns (WaitForSettleResponse);
+  // Drives the display's keyboard and tablet with one action: a pointer
+  // move, a click, a button press or release, a drag, a scroll, typed text
+  // or a key chord. The events are the ones a VNC client's input becomes, so
+  // nothing in the guest takes part. Coordinates are pixels of the current
+  // resolution, as in a screenshot, and INVALID_ARGUMENT outside it. Answers
+  // once every event has reached the device, before the guest has drawn
+  // anything in reply, so a caller that acts on the screen follows with
+  // WaitForSettle. Needs "display:control".
+  rpc Input(InputRequest) returns (InputResponse);
   // Records the display as H.264 into an MP4 file in the sandbox, until
   // StopRecording, the sandbox stopping, or the token's revocation. The file
   // is fragmented MP4, so it plays up to its last fragment even when the
@@ -270,6 +279,94 @@ message WaitForSettleResponse {
   // Set when the request asked for it.
   ScreenshotResponse screenshot = 2;
 }
+
+// A point on the display, in pixels from its top left corner.
+message DisplayPoint {
+  uint32 x = 1;
+  uint32 y = 2;
+}
+
+enum PointerButton {
+  // The left button.
+  POINTER_BUTTON_UNSPECIFIED = 0;
+  POINTER_BUTTON_LEFT = 1;
+  POINTER_BUTTON_MIDDLE = 2;
+  POINTER_BUTTON_RIGHT = 3;
+}
+
+message InputRequest {
+  string sandbox_id = 1;
+  oneof action {
+    // Moves the pointer.
+    DisplayPoint move = 2;
+    InputClick click = 3;
+    InputButton button = 4;
+    InputDrag drag = 5;
+    InputScroll scroll = 6;
+    InputText text = 7;
+    InputKeys keys = 8;
+  }
+}
+
+message InputClick {
+  // Where the pointer moves first; unset clicks where it is.
+  DisplayPoint at = 1;
+  PointerButton button = 2;
+  // Clicks in a row: 2 for a double click. 0 selects 1; at most 3.
+  uint32 count = 3;
+}
+
+// Presses or releases one button and leaves it so, for a drag made of
+// several calls.
+message InputButton {
+  // Where the pointer moves first; unset acts where it is.
+  DisplayPoint at = 1;
+  PointerButton button = 2;
+  // Pressed when set, released otherwise.
+  bool is_pressed = 3;
+}
+
+// Presses a button at `start`, moves to `end` through a few points between,
+// and releases it there.
+message InputDrag {
+  DisplayPoint start = 1;
+  DisplayPoint end = 2;
+  PointerButton button = 3;
+}
+
+message InputScroll {
+  // Where the pointer moves first; unset scrolls where it is.
+  DisplayPoint at = 1;
+  // Wheel steps: a positive `dx` scrolls right and a positive `dy` down. At
+  // most 100 either way.
+  int32 dx = 2;
+  int32 dy = 3;
+}
+
+message InputText {
+  // Typed as on a US keyboard: printable ASCII, with a newline as Enter and a
+  // tab as Tab. Any other character is refused, by name, before anything is
+  // typed. At most 10000 characters.
+  string text = 1;
+  // Pause after each character; at most 1000.
+  uint32 delay_ms = 2;
+}
+
+message InputKeys {
+  // Keys joined by "+", pressed in order and released in reverse: "ctrl+c",
+  // "ctrl+alt+delete", "shift+tab", "enter", "f5". Names are modifiers
+  // (ctrl, alt, shift, super, and left or right forms such as "rctrl"), keys
+  // by name (enter, tab, escape, backspace, delete, insert, home, end,
+  // pageup, pagedown, up, down, left, right, space, f1 to f24, capslock,
+  // numlock, scrolllock, printscreen, pause, menu, volumeup, volumedown,
+  // mute), and single characters as typed on a US keyboard, a shifted one
+  // adding Shift. Case does not matter.
+  string keys = 1;
+  // How long the keys are held before they are released; at most 10000.
+  uint32 hold_ms = 2;
+}
+
+message InputResponse {}
 
 message StartRecordingRequest {
   string sandbox_id = 1;

@@ -3504,6 +3504,11 @@ class AccessStub:
                 request_serializer=api__pb2.WaitForSettleRequest.SerializeToString,
                 response_deserializer=api__pb2.WaitForSettleResponse.FromString,
                 _registered_method=True)
+        self.Input = channel.unary_unary(
+                '/burrow.api.v1.Access/Input',
+                request_serializer=api__pb2.InputRequest.SerializeToString,
+                response_deserializer=api__pb2.InputResponse.FromString,
+                _registered_method=True)
         self.StartRecording = channel.unary_unary(
                 '/burrow.api.v1.Access/StartRecording',
                 request_serializer=api__pb2.StartRecordingRequest.SerializeToString,
@@ -3588,6 +3593,20 @@ class AccessServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Input(self, request, context):
+        """Drives the display's keyboard and tablet with one action: a pointer
+        move, a click, a button press or release, a drag, a scroll, typed text
+        or a key chord. The events are the ones a VNC client's input becomes, so
+        nothing in the guest takes part. Coordinates are pixels of the current
+        resolution, as in a screenshot, and INVALID_ARGUMENT outside it. Answers
+        once every event has reached the device, before the guest has drawn
+        anything in reply, so a caller that acts on the screen follows with
+        WaitForSettle. Needs "display:control".
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def StartRecording(self, request, context):
         """Records the display as H.264 into an MP4 file in the sandbox, until
         StopRecording, the sandbox stopping, or the token's revocation. The file
@@ -3644,6 +3663,11 @@ def add_AccessServicer_to_server(servicer, server):
                     servicer.WaitForSettle,
                     request_deserializer=api__pb2.WaitForSettleRequest.FromString,
                     response_serializer=api__pb2.WaitForSettleResponse.SerializeToString,
+            ),
+            'Input': grpc.unary_unary_rpc_method_handler(
+                    servicer.Input,
+                    request_deserializer=api__pb2.InputRequest.FromString,
+                    response_serializer=api__pb2.InputResponse.SerializeToString,
             ),
             'StartRecording': grpc.unary_unary_rpc_method_handler(
                     servicer.StartRecording,
@@ -3849,6 +3873,33 @@ class Access:
             '/burrow.api.v1.Access/WaitForSettle',
             api__pb2.WaitForSettleRequest.SerializeToString,
             api__pb2.WaitForSettleResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Input(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Access/Input',
+            api__pb2.InputRequest.SerializeToString,
+            api__pb2.InputResponse.FromString,
             options,
             channel_credentials,
             insecure,

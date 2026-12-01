@@ -85,6 +85,12 @@ import type {
   RecordingSummary,
   Screenshot,
   ScreenshotOptions,
+  ButtonOptions,
+  ClickOptions,
+  PointerButton,
+  PressKeysOptions,
+  ScrollOptions,
+  TypeTextOptions,
   WaitForSettleOptions,
   ExposePortOptions,
   ForkOptions,
@@ -1622,6 +1628,112 @@ export class Sandbox {
   }
 
   /**
+   * Moves the pointer to pixel (x, y), in the coordinates of a screenshot.
+   * Every input method uses a `display:control` token and resolves once its
+   * events reach the display, before the guest redraws: follow it with
+   * {@link waitForSettle} to see the result.
+   *
+   * ```ts
+   * await sandbox.click(640, 400);
+   * await sandbox.typeText("hello\n");
+   * const shot = await sandbox.waitForSettle({ screenshot: true });
+   * ```
+   */
+  async moveTo(x: number, y: number, options: CallOptions = {}): Promise<void> {
+    await this.input({ move: { x, y } }, options);
+  }
+
+  /** Clicks a button, after moving to (x, y) when given. */
+  async click(x?: number, y?: number, options: ClickOptions = {}): Promise<void> {
+    await this.input(
+      { click: { at: point(x, y), button: buttonOf(options.button), count: options.count ?? 1 } },
+      options,
+    );
+  }
+
+  /** Presses a button and leaves it held, after moving to (x, y) when given. */
+  async mouseDown(x?: number, y?: number, options: ButtonOptions = {}): Promise<void> {
+    await this.input(
+      { button: { at: point(x, y), button: buttonOf(options.button), isPressed: true } },
+      options,
+    );
+  }
+
+  /** Releases a button, after moving to (x, y) when given. */
+  async mouseUp(x?: number, y?: number, options: ButtonOptions = {}): Promise<void> {
+    await this.input(
+      { button: { at: point(x, y), button: buttonOf(options.button), isPressed: false } },
+      options,
+    );
+  }
+
+  /**
+   * Presses a button at the start, moves to the end through a few points
+   * between, and releases it there.
+   */
+  async drag(
+    startX: number,
+    startY: number,
+    endX: number,
+    endY: number,
+    options: ButtonOptions = {},
+  ): Promise<void> {
+    await this.input(
+      {
+        drag: {
+          start: { x: startX, y: startY },
+          end: { x: endX, y: endY },
+          button: buttonOf(options.button),
+        },
+      },
+      options,
+    );
+  }
+
+  /** Turns the wheel, after moving to (x, y) when given. */
+  async scroll(x?: number, y?: number, options: ScrollOptions = {}): Promise<void> {
+    await this.input(
+      { scroll: { at: point(x, y), dx: options.dx ?? 0, dy: options.dy ?? 0 } },
+      options,
+    );
+  }
+
+  /**
+   * Types text as on a US keyboard: printable ASCII, newlines and tabs. Text
+   * with any other character is rejected with `invalid_argument` naming it,
+   * and nothing is typed.
+   */
+  async typeText(text: string, options: TypeTextOptions = {}): Promise<void> {
+    const delayMs = options.delayMs ?? 0;
+    await this.input(
+      { text: { text, delayMs } },
+      { ...options, timeoutMs: options.timeoutMs ?? text.length * delayMs + 30_000 },
+    );
+  }
+
+  /**
+   * Presses keys together and releases them in reverse: `"ctrl+c"`,
+   * `"ctrl+alt+delete"`, `"shift+tab"`, `"enter"`, `"f5"`.
+   */
+  async pressKeys(keys: string, options: PressKeysOptions = {}): Promise<void> {
+    const holdMs = options.holdMs ?? 0;
+    await this.input(
+      { keys: { keys, holdMs } },
+      { ...options, timeoutMs: options.timeoutMs ?? holdMs + 30_000 },
+    );
+  }
+
+  private async input(action: Record<string, unknown>, options: CallOptions): Promise<void> {
+    this.assertLive();
+    await this.display(["display:control"]).unary<any, any>(
+      "Input",
+      { sandboxId: this.id, ...action },
+      options.timeoutMs,
+      options.signal,
+    );
+  }
+
+  /**
    * Starts recording the display as H.264 into an MP4 file in the sandbox.
    * It runs until {@link stopRecording}, and the file is written as the
    * token's user, so the token carries `display:view` and `files:write`.
@@ -2226,6 +2338,25 @@ export class Sandbox {
   async [Symbol.asyncDispose](): Promise<void> {
     await this.delete();
   }
+}
+
+function point(x?: number, y?: number): { x: number; y: number } | undefined {
+  if (x === undefined && y === undefined) return undefined;
+  if (x === undefined || y === undefined) throw new TypeError("a point needs both x and y");
+  return { x, y };
+}
+
+const BUTTONS: Record<PointerButton, string> = {
+  left: "POINTER_BUTTON_LEFT",
+  middle: "POINTER_BUTTON_MIDDLE",
+  right: "POINTER_BUTTON_RIGHT",
+};
+
+function buttonOf(button: PointerButton = "left"): string {
+  if (!Object.prototype.hasOwnProperty.call(BUTTONS, button)) {
+    throw new TypeError(`button is left, middle or right, not ${JSON.stringify(button)}`);
+  }
+  return BUTTONS[button];
 }
 
 function toScreenshot(raw: any): Screenshot {

@@ -29,7 +29,7 @@ use burrow_display::client::Frame;
 use burrow_display::gpu::{CursorImage, Format};
 use burrow_display::input::{
     ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_ABS, EV_KEY, EV_REL, InputEvent, REL_HWHEEL,
-    REL_WHEEL, TABLET_MAX,
+    REL_WHEEL, tablet_axis,
 };
 use flate2::{Compress, Compression, FlushCompress};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -747,13 +747,9 @@ impl Session {
         if !self.may_input() {
             return;
         }
-        let scale = |at: u16, size: u32| {
-            let at = u32::from(at).min(size.saturating_sub(1));
-            (u64::from(at) * TABLET_MAX as u64 / u64::from(size.saturating_sub(1).max(1))) as i32
-        };
         let mut events = vec![
-            InputEvent::new(EV_ABS, ABS_X, scale(x, self.size.0)),
-            InputEvent::new(EV_ABS, ABS_Y, scale(y, self.size.1)),
+            InputEvent::new(EV_ABS, ABS_X, tablet_axis(x.into(), self.size.0)),
+            InputEvent::new(EV_ABS, ABS_Y, tablet_axis(y.into(), self.size.1)),
         ];
         let changed = buttons ^ self.buttons;
         for (bit, code) in [(0, BTN_LEFT), (1, BTN_MIDDLE), (2, BTN_RIGHT)] {
@@ -1157,44 +1153,8 @@ fn deflate(stream: &mut Compress, data: &[u8]) -> Vec<u8> {
 /// The evdev key for an X keysym, on a US layout. Shifted symbols map to the
 /// key that types them, with the client's own Shift event doing the rest.
 fn keysym_to_key(keysym: u32) -> Option<u16> {
-    const ROW: &[(u8, u8, u16)] = &[
-        (b'1', b'!', 2),
-        (b'2', b'@', 3),
-        (b'3', b'#', 4),
-        (b'4', b'$', 5),
-        (b'5', b'%', 6),
-        (b'6', b'^', 7),
-        (b'7', b'&', 8),
-        (b'8', b'*', 9),
-        (b'9', b'(', 10),
-        (b'0', b')', 11),
-        (b'-', b'_', 12),
-        (b'=', b'+', 13),
-        (b'[', b'{', 26),
-        (b']', b'}', 27),
-        (b';', b':', 39),
-        (b'\'', b'"', 40),
-        (b'`', b'~', 41),
-        (b'\\', b'|', 43),
-        (b',', b'<', 51),
-        (b'.', b'>', 52),
-        (b'/', b'?', 53),
-        (b' ', b' ', 57),
-    ];
-    const LETTERS: &[u8; 26] = b"qwertyuiopasdfghjklzxcvbnm";
-    const LETTER_KEYS: [u16; 26] = [
-        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 30, 31, 32, 33, 34, 35, 36, 37, 38, 44, 45, 46, 47,
-        48, 49, 50,
-    ];
     if let Ok(c) = u8::try_from(keysym) {
-        let lower = c.to_ascii_lowercase();
-        if let Some(i) = LETTERS.iter().position(|l| *l == lower) {
-            return Some(LETTER_KEYS[i]);
-        }
-        return ROW
-            .iter()
-            .find(|(plain, shifted, _)| *plain == c || *shifted == c)
-            .map(|(_, _, key)| *key);
+        return crate::input::ascii_key(c).map(|(key, _)| key);
     }
     Some(match keysym {
         0xff08 => 14,

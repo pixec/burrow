@@ -45,6 +45,13 @@ const CFG_ABS_INFO: u8 = 0x12;
 const BUS_VIRTUAL: u16 = 0x06;
 const STATE_VERSION: u32 = 1;
 
+/// The tablet position of pixel `at` along an axis `size` pixels long: the
+/// first pixel is 0 and the last [`TABLET_MAX`].
+pub fn tablet_axis(at: u32, size: u32) -> i32 {
+    let at = at.min(size.saturating_sub(1));
+    (u64::from(at) * TABLET_MAX as u64 / u64::from(size.saturating_sub(1).max(1))) as i32
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Keyboard,
@@ -310,6 +317,15 @@ mod tests {
         );
         assert!(select(&mut tablet, CFG_ABS_INFO, 5).is_empty());
         assert!(select(&mut tablet, 0x7f, 0).is_empty());
+    }
+
+    #[test]
+    fn the_tablet_spans_the_frame() {
+        assert_eq!(tablet_axis(0, 1280), 0);
+        assert_eq!(tablet_axis(640, 1280), 16396);
+        assert_eq!(tablet_axis(1279, 1280), TABLET_MAX);
+        assert_eq!(tablet_axis(5000, 1280), TABLET_MAX);
+        assert_eq!(tablet_axis(0, 0), 0);
     }
 
     #[test]

@@ -606,6 +606,15 @@ enum Command {
         #[arg(long, value_parser = parse_region, requires = "out")]
         region: Option<api::DisplayRegion>,
     },
+    /// Click, drag, scroll and type on a sandbox's screen. Coordinates are
+    /// pixels of the current resolution, as in a screenshot. Each command
+    /// returns once its events reach the display, before the guest redraws,
+    /// so `burrow settle` is the way to wait for the result.
+    Input {
+        id: String,
+        #[command(subcommand)]
+        action: InputCommand,
+    },
     /// Record a sandbox's screen to an MP4 file inside the sandbox.
     #[command(subcommand)]
     Record(RecordCommand),
@@ -2423,6 +2432,144 @@ enum RecordCommand {
     Stop { id: String, recording_id: String },
 }
 
+#[derive(Subcommand)]
+enum InputCommand {
+    /// Move the pointer.
+    Move { x: u32, y: u32 },
+    /// Click, after moving to X Y when given.
+    Click {
+        x: Option<u32>,
+        #[arg(requires = "x")]
+        y: Option<u32>,
+        #[arg(long, value_enum, default_value_t = Button::Left)]
+        button: Button,
+        /// Clicks in a row: 2 for a double click, at most 3.
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+    },
+    /// Press a button and leave it held, after moving to X Y when given.
+    Down {
+        x: Option<u32>,
+        #[arg(requires = "x")]
+        y: Option<u32>,
+        #[arg(long, value_enum, default_value_t = Button::Left)]
+        button: Button,
+    },
+    /// Release a button, after moving to X Y when given.
+    Up {
+        x: Option<u32>,
+        #[arg(requires = "x")]
+        y: Option<u32>,
+        #[arg(long, value_enum, default_value_t = Button::Left)]
+        button: Button,
+    },
+    /// Press a button at X1 Y1, move to X2 Y2 and release it there.
+    Drag {
+        x1: u32,
+        y1: u32,
+        x2: u32,
+        y2: u32,
+        #[arg(long, value_enum, default_value_t = Button::Left)]
+        button: Button,
+    },
+    /// Turn the wheel, after moving to X Y when given. A positive --dy
+    /// scrolls down and a positive --dx right, in wheel steps.
+    Scroll {
+        x: Option<u32>,
+        #[arg(requires = "x")]
+        y: Option<u32>,
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        dx: i32,
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        dy: i32,
+    },
+    /// Type text as on a US keyboard: printable ASCII, newlines and tabs.
+    Type {
+        text: String,
+        /// Pause after each character.
+        #[arg(long, default_value_t = 0)]
+        delay_ms: u32,
+    },
+    /// Press keys together and release them, such as ctrl+c,
+    /// ctrl+alt+delete, shift+tab, enter or f5.
+    Keys {
+        keys: String,
+        /// How long the keys are held.
+        #[arg(long, default_value_t = 0)]
+        hold_ms: u32,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+impl From<Button> for api::PointerButton {
+    fn from(button: Button) -> Self {
+        match button {
+            Button::Left => api::PointerButton::Left,
+            Button::Middle => api::PointerButton::Middle,
+            Button::Right => api::PointerButton::Right,
+        }
+    }
+}
+
+impl InputCommand {
+    fn action(self) -> api::input_request::Action {
+        use api::input_request::Action;
+        let at = |x: Option<u32>, y: Option<u32>| {
+            x.map(|x| api::DisplayPoint {
+                x,
+                y: y.unwrap_or_default(),
+            })
+        };
+        match self {
+            InputCommand::Move { x, y } => Action::Move(api::DisplayPoint { x, y }),
+            InputCommand::Click {
+                x,
+                y,
+                button,
+                count,
+            } => Action::Click(api::InputClick {
+                at: at(x, y),
+                button: api::PointerButton::from(button).into(),
+                count,
+            }),
+            InputCommand::Down { x, y, button } | InputCommand::Up { x, y, button } => {
+                let is_pressed = matches!(self, InputCommand::Down { .. });
+                Action::Button(api::InputButton {
+                    at: at(x, y),
+                    button: api::PointerButton::from(button).into(),
+                    is_pressed,
+                })
+            }
+            InputCommand::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                button,
+            } => Action::Drag(api::InputDrag {
+                start: Some(api::DisplayPoint { x: x1, y: y1 }),
+                end: Some(api::DisplayPoint { x: x2, y: y2 }),
+                button: api::PointerButton::from(button).into(),
+            }),
+            InputCommand::Scroll { x, y, dx, dy } => Action::Scroll(api::InputScroll {
+                at: at(x, y),
+                dx,
+                dy,
+            }),
+            InputCommand::Type { text, delay_ms } => {
+                Action::Text(api::InputText { text, delay_ms })
+            }
+            InputCommand::Keys { keys, hold_ms } => Action::Keys(api::InputKeys { keys, hold_ms }),
+        }
+    }
+}
+
 /// A display region as `x,y,width,height`.
 fn parse_region(text: &str) -> Result<api::DisplayRegion, String> {
     let parts: Vec<u32> = text
@@ -3121,6 +3268,15 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => println!("settled after {} ms", settled.waited_ms),
             }
+        }
+        Command::Input { id, action } => {
+            let (mut access, sandbox_id) = direct(&client, &id, &["display:control"]).await?;
+            access
+                .input(api::InputRequest {
+                    sandbox_id,
+                    action: Some(action.action()),
+                })
+                .await?;
         }
         Command::Record(RecordCommand::Start {
             id,

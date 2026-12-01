@@ -1115,6 +1115,93 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         )
         return _to_screenshot(settled.screenshot) if settled.HasField("screenshot") else None
 
+    def move_to(self, x: int, y: int) -> None:
+        """Moves the pointer to pixel (x, y), in the coordinates of a
+        screenshot. Every input method uses a "display:control" token and
+        returns once its events reach the display, before the guest redraws:
+        follow it with `wait_for_settle` to see the result.
+
+        ```python
+        sandbox.click(640, 400)
+        sandbox.type_text("hello\\n")
+        shot = sandbox.wait_for_settle(screenshot=True)
+        ```
+        """
+        self._input(move=api_pb2.DisplayPoint(x=x, y=y))
+
+    def click(
+        self,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+        *,
+        button: str = "left",
+        count: int = 1,
+    ) -> None:
+        """Clicks `button` ("left", "middle" or "right") `count` times, at most
+        3, after moving to (x, y) when given."""
+        self._input(
+            click=api_pb2.InputClick(at=_point(x, y), button=_button(button), count=count)
+        )
+
+    def mouse_down(
+        self, x: Optional[int] = None, y: Optional[int] = None, *, button: str = "left"
+    ) -> None:
+        """Presses `button` and leaves it held, after moving to (x, y) when
+        given."""
+        self._input(
+            button=api_pb2.InputButton(at=_point(x, y), button=_button(button), is_pressed=True)
+        )
+
+    def mouse_up(
+        self, x: Optional[int] = None, y: Optional[int] = None, *, button: str = "left"
+    ) -> None:
+        """Releases `button`, after moving to (x, y) when given."""
+        self._input(button=api_pb2.InputButton(at=_point(x, y), button=_button(button)))
+
+    def drag(
+        self, start_x: int, start_y: int, end_x: int, end_y: int, *, button: str = "left"
+    ) -> None:
+        """Presses `button` at the start, moves to the end through a few points
+        between, and releases it there."""
+        self._input(
+            drag=api_pb2.InputDrag(
+                start=api_pb2.DisplayPoint(x=start_x, y=start_y),
+                end=api_pb2.DisplayPoint(x=end_x, y=end_y),
+                button=_button(button),
+            )
+        )
+
+    def scroll(
+        self, x: Optional[int] = None, y: Optional[int] = None, *, dx: int = 0, dy: int = 0
+    ) -> None:
+        """Turns the wheel `dy` steps down (up when negative) and `dx` steps
+        right (left when negative), at most 100 each, after moving to (x, y)
+        when given."""
+        self._input(scroll=api_pb2.InputScroll(at=_point(x, y), dx=dx, dy=dy))
+
+    def type_text(self, text: str, *, delay_ms: int = 0) -> None:
+        """Types `text` as on a US keyboard, pausing `delay_ms` after each
+        character. It takes printable ASCII, newlines and tabs; text with any
+        other character raises `invalid_argument` naming it, and nothing is
+        typed."""
+        self._input(
+            text=api_pb2.InputText(text=text, delay_ms=delay_ms),
+            timeout=len(text) * delay_ms / 1000 + 30,
+        )
+
+    def press_keys(self, keys: str, *, hold_ms: int = 0) -> None:
+        """Presses keys together, holds them for `hold_ms`, and releases them
+        in reverse: "ctrl+c", "ctrl+alt+delete", "shift+tab", "enter", "f5"."""
+        self._input(
+            keys=api_pb2.InputKeys(keys=keys, hold_ms=hold_ms), timeout=hold_ms / 1000 + 30
+        )
+
+    def _input(self, timeout: Any = _DEFAULT, **action: Any) -> None:
+        self._assert_live()
+        self._display(("display:control",)).unary(
+            "Input", api_pb2.InputRequest(sandbox_id=self.id, **action), timeout=timeout
+        )
+
     def start_recording(
         self, *, path: str = "", max_fps: int = 0, bitrate_kbps: int = 0
     ) -> Recording:
@@ -1774,6 +1861,27 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         """Releases the connection when the `with` block ends; the sandbox
         goes on. `deleting()` is the block that destroys it."""
         self.close()
+
+
+def _point(x: Optional[int], y: Optional[int]) -> Optional[api_pb2.DisplayPoint]:
+    if x is None and y is None:
+        return None
+    if x is None or y is None:
+        raise ValueError("a point needs both x and y")
+    return api_pb2.DisplayPoint(x=x, y=y)
+
+
+_BUTTONS = {
+    "left": api_pb2.POINTER_BUTTON_LEFT,
+    "middle": api_pb2.POINTER_BUTTON_MIDDLE,
+    "right": api_pb2.POINTER_BUTTON_RIGHT,
+}
+
+
+def _button(button: str) -> int:
+    if button not in _BUTTONS:
+        raise ValueError(f"button is left, middle or right, not {button!r}")
+    return _BUTTONS[button]
 
 
 def _region(region: Optional[Tuple[int, int, int, int]]) -> Optional[api_pb2.DisplayRegion]:

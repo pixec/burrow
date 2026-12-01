@@ -48,7 +48,7 @@ use burrow_display::client::Frame;
 use burrow_display::gpu::{CursorImage, CursorPosition, Format};
 use burrow_display::input::{
     ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_ABS, EV_KEY, EV_REL, InputEvent, REL_HWHEEL,
-    REL_WHEEL, TABLET_MAX,
+    REL_WHEEL, tablet_axis,
 };
 use burrow_h264::{Channel, Layout, Reply, Request};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
@@ -565,8 +565,8 @@ impl Session {
             return;
         }
         let mut events = vec![
-            InputEvent::new(EV_ABS, ABS_X, tablet(x, self.size.0)),
-            InputEvent::new(EV_ABS, ABS_Y, tablet(y, self.size.1)),
+            InputEvent::new(EV_ABS, ABS_X, tablet_axis(x.into(), self.size.0)),
+            InputEvent::new(EV_ABS, ABS_Y, tablet_axis(y.into(), self.size.1)),
         ];
         let changed = (buttons ^ self.buttons) & 0b111;
         for (bit, code) in [(0, BTN_LEFT), (1, BTN_MIDDLE), (2, BTN_RIGHT)] {
@@ -619,11 +619,6 @@ impl Session {
             self.viewer.input(events).await;
         }
     }
-}
-
-fn tablet(at: u16, size: u32) -> i32 {
-    let at = u32::from(at).min(size.saturating_sub(1));
-    (u64::from(at) * TABLET_MAX as u64 / u64::from(size.saturating_sub(1).max(1))) as i32
 }
 
 fn cursor_at(position: CursorPosition) -> Vec<u8> {
@@ -726,13 +721,6 @@ impl Rate {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_tablet_spans_the_frame() {
-        assert_eq!(tablet(0, 1280), 0);
-        assert_eq!(tablet(1279, 1280), TABLET_MAX);
-        assert_eq!(tablet(5000, 1280), TABLET_MAX);
-    }
 
     #[test]
     fn a_cursor_goes_out_as_rgba() {

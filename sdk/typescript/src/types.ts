@@ -1263,6 +1263,38 @@ export interface WaitForSettleOptions extends CallOptions {
   region?: DisplayRegion;
 }
 
+/** A pointer button. */
+export type PointerButton = "left" | "middle" | "right";
+
+export interface ClickOptions extends CallOptions {
+  /** Omitted is the left button. */
+  button?: PointerButton;
+  /** Clicks in a row: 2 for a double click, at most 3. Omitted is 1. */
+  count?: number;
+}
+
+export interface ButtonOptions extends CallOptions {
+  /** Omitted is the left button. */
+  button?: PointerButton;
+}
+
+export interface ScrollOptions extends CallOptions {
+  /** Wheel steps right, or left when negative; at most 100. */
+  dx?: number;
+  /** Wheel steps down, or up when negative; at most 100. */
+  dy?: number;
+}
+
+export interface TypeTextOptions extends CallOptions {
+  /** Pause after each character, at most 1000. Omitted is none. */
+  delayMs?: number;
+}
+
+export interface PressKeysOptions extends CallOptions {
+  /** How long the keys are held before release, at most 10000. Omitted is none. */
+  holdMs?: number;
+}
+
 export interface RecordingOptions extends CallOptions {
   /** Where the MP4 goes in the sandbox. Omitted is /tmp/burrow-recording-<id>.mp4. */
   path?: string;

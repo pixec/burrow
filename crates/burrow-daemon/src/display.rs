@@ -17,7 +17,7 @@ use burrow_display::client::{Client, Frame, Received, Sender};
 use burrow_display::gpu::{CursorImage, CursorPosition, Mode};
 use burrow_display::input::InputEvent;
 use burrow_display::wire::{DeviceMessage, HostMessage};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// What a display's frames and input go through.
 pub trait FrameSource {
@@ -185,7 +185,8 @@ pub enum Event {
 }
 
 enum Command {
-    Input(Vec<InputEvent>),
+    /// With a sender, answered once the events are written to the device.
+    Input(Vec<InputEvent>, Option<oneshot::Sender<()>>),
     Resize(u32, u32),
 }
 
@@ -206,7 +207,18 @@ type Resized = Box<dyn Fn(u32, u32) -> futures::future::BoxFuture<'static, ()> +
 
 impl Viewer {
     pub async fn input(&self, events: Vec<InputEvent>) {
-        let _ = self.commands.send(Command::Input(events)).await;
+        let _ = self.commands.send(Command::Input(events, None)).await;
+    }
+
+    /// Sends `events` and waits until they have reached the device.
+    pub async fn deliver(&self, events: Vec<InputEvent>) -> std::io::Result<()> {
+        let (sent, delivered) = oneshot::channel();
+        let ended = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        self.commands
+            .send(Command::Input(events, Some(sent)))
+            .await
+            .map_err(|_| ended())?;
+        delivered.await.map_err(|_| ended())
     }
 
     pub async fn resize(&self, width: u32, height: u32) {
@@ -328,7 +340,13 @@ async fn relay(
             command = commands.recv() => {
                 let sent = match command {
                     None => break,
-                    Some(Command::Input(events)) => source.input(events).await,
+                    Some(Command::Input(events, delivered)) => {
+                        let sent = source.input(events).await;
+                        if let (Ok(()), Some(delivered)) = (&sent, delivered) {
+                            let _ = delivered.send(());
+                        }
+                        sent
+                    }
                     Some(Command::Resize(width, height)) => source.resize(width, height).await,
                 };
                 if let Err(err) = sent {

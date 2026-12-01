@@ -25,6 +25,7 @@ mod edge;
 mod fsync;
 mod guestconn;
 mod h264;
+mod input;
 mod ipsw;
 mod journal;
 mod keep;
