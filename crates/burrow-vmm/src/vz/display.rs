@@ -72,7 +72,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long capture may deliver nothing, not even word that nothing
 /// changed, before it is started again.
 const STALL: Duration = Duration::from_secs(3);
-const FRAMES_PER_SECOND: i32 = 30;
+const FRAMES_PER_SECOND: i32 = 60;
 /// Rows compared and reported together, and the most rectangles one damage
 /// notice carries.
 const BAND: u32 = 16;

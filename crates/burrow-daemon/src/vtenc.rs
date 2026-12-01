@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::io;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use burrow_display::Rect;
 use burrow_display::client::Frame;
@@ -44,7 +45,8 @@ pub struct Encoder {
     frame: Option<Arc<Frame>>,
     session: Option<Session>,
     bitrate: u32,
-    count: i64,
+    /// When the first frame was encoded, which timestamps count from.
+    epoch: Option<Instant>,
 }
 
 impl Encoder {
@@ -82,8 +84,8 @@ impl Encoder {
             )?;
             self.bitrate = bitrate;
         }
-        self.count += 1;
-        session.encode(&frame, is_key, self.count)
+        let at = self.epoch.get_or_insert_with(Instant::now).elapsed();
+        session.encode(&frame, is_key, at)
     }
 }
 
@@ -171,7 +173,9 @@ impl Session {
         }
     }
 
-    fn encode(&self, frame: &Frame, is_key: bool, count: i64) -> io::Result<Encoded> {
+    /// Encodes `frame` as shown `at` into the stream, which rate control
+    /// spreads the bitrate over.
+    fn encode(&self, frame: &Frame, is_key: bool, at: Duration) -> io::Result<Encoded> {
         let mut pixels: *mut objc2_core_video::CVPixelBuffer = std::ptr::null_mut();
         let status = unsafe {
             CVPixelBufferPool::create_pixel_buffer(None, &self.pool, NonNull::from(&mut pixels))
@@ -192,7 +196,7 @@ impl Session {
         let status = unsafe {
             self.raw.encode_frame(
                 &pixels,
-                CMTime::new(count, 60),
+                CMTime::new(at.as_micros() as i64, 1_000_000),
                 kCMTimeInvalid,
                 options.as_deref().map(cf),
                 std::ptr::null_mut(),
