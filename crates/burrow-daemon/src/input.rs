@@ -285,12 +285,12 @@ fn named_key(name: &str) -> Option<u16> {
     Some(match name {
         "ctrl" | "control" | "lctrl" => 29,
         "rctrl" => 97,
-        "alt" | "lalt" | "option" => 56,
-        "ralt" | "altgr" => 100,
+        "alt" | "lalt" | "option" | "opt" => 56,
+        "ralt" | "altgr" | "roption" | "ropt" => 100,
         "shift" | "lshift" => KEY_LEFTSHIFT,
         "rshift" => 54,
-        "super" | "meta" | "win" | "cmd" | "lsuper" => 125,
-        "rsuper" => 126,
+        "super" | "meta" | "win" | "cmd" | "command" | "lsuper" => 125,
+        "rsuper" | "rcmd" | "rcommand" => 126,
         "enter" | "return" => KEY_ENTER,
         "tab" => KEY_TAB,
         "escape" | "esc" => 1,
@@ -440,6 +440,9 @@ mod tests {
         assert_eq!(parse_keys("f24"), Ok(vec![194]));
         assert_eq!(parse_keys("shift+tab"), Ok(vec![42, 15]));
         assert_eq!(parse_keys("super+l"), Ok(vec![125, 38]));
+        assert_eq!(parse_keys("cmd+space"), Ok(vec![125, 57]));
+        assert_eq!(parse_keys("Command+Option+Esc"), Ok(vec![125, 56, 1]));
+        assert_eq!(parse_keys("opt+rcmd+q"), Ok(vec![56, 126, 16]));
         assert_eq!(parse_keys("ctrl+!"), Ok(vec![29, 42, 2]));
         assert_eq!(parse_keys("ctrl+shift+!"), Ok(vec![29, 42, 2]));
         assert_eq!(parse_keys("ctrl++"), Ok(vec![29, 42, 13]));
