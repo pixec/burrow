@@ -97,6 +97,7 @@ import type {
   ListOptions,
   MoveOptions,
   NetworkInput,
+  NetworkMembership,
   PasswordSet,
   PortMapping,
   PublicIp,
@@ -118,6 +119,7 @@ import type {
   UpdateBandwidthOptions,
   UpdateDiskIoOptions,
   UpdateLifetimeOptions,
+  UpdateNetworksOptions,
   Usage,
   WindowsActivation,
   SandboxStats,
@@ -1845,6 +1847,30 @@ export class Sandbox {
     return this.mutate(
       "UpdateNetworkPolicy",
       { sandboxId: this.id, network: toNetworkPolicy(wanted) },
+      options,
+    );
+  }
+
+  /**
+   * Replaces the sandbox's private network memberships.
+   *
+   * The list is the whole set, in the forms `create` takes: a network left out
+   * is left, and an empty list leaves every network. The sandbox may be
+   * running, stopped or suspended. Peers on every node take the change at
+   * once, and a connection it denies is cut at both ends.
+   *
+   * ```ts
+   * // Accept peers' connections on 8080 only, and join "ops".
+   * await sandbox.updateNetworks([{ network: "team", ingressPorts: [8080] }, "ops"]);
+   * ```
+   */
+  updateNetworks(
+    networks: ReadonlyArray<string | NetworkMembership>,
+    options: UpdateNetworksOptions = {},
+  ): Promise<SandboxInfo> {
+    return this.mutate(
+      "UpdateNetworks",
+      { sandboxId: this.id, networks: toNetworks(networks, options.alias) },
       options,
     );
   }

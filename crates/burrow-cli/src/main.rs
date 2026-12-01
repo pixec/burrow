@@ -913,6 +913,22 @@ enum ConfigCommand {
         #[command(flatten)]
         access: AccessUpdateFlags,
     },
+    /// Replace a sandbox's private network memberships, running or not.
+    ///
+    /// The list you pass is the whole set: a network left out is left, and
+    /// passing none leaves every network. Peers on every node take the change
+    /// at once, and a connection it denies is cut at both ends.
+    Networks {
+        id: String,
+        /// NAME[:OPTION,...], where an option is alias=NAME, port=PORT
+        /// (repeatable; only these ports accept peers' connections),
+        /// ingress=false or egress=false. Repeatable; replaces the whole set.
+        #[arg(long = "network")]
+        networks: Vec<String>,
+        /// Name this sandbox answers to on networks that set no alias.
+        #[arg(long)]
+        alias: Option<String>,
+    },
     /// Replace a sandbox's tags. Passing none clears them.
     Tags {
         id: String,
@@ -1243,6 +1259,9 @@ struct CreateFlags {
     #[command(flatten)]
     access: AccessFlags,
     /// Private network to join; members can address each other. Repeatable.
+    /// NAME[:OPTION,...], where an option is alias=NAME, port=PORT
+    /// (repeatable; only these ports accept peers' connections),
+    /// ingress=false or egress=false.
     #[arg(long = "network")]
     networks: Vec<String>,
     /// Name this sandbox answers to on its networks, reachable from peers
@@ -1981,6 +2000,51 @@ fn parse_pairs(
         pairs.insert(key.to_string(), value.to_string());
     }
     Ok(pairs)
+}
+
+/// `--network` values: NAME[:OPTION,...] with alias=, port=, ingress= and
+/// egress= options. `alias` names networks that set none.
+fn parse_memberships(
+    specs: &[String],
+    alias: Option<&str>,
+) -> anyhow::Result<Vec<common::NetworkMembership>> {
+    specs
+        .iter()
+        .map(|spec| {
+            let (network, options) = spec.split_once(':').unwrap_or((spec, ""));
+            if network.is_empty() {
+                anyhow::bail!("--network {spec:?} needs a network name");
+            }
+            let mut membership = common::NetworkMembership {
+                network: network.to_string(),
+                is_egress_allowed: true,
+                is_ingress_allowed: true,
+                alias: alias.unwrap_or_default().to_string(),
+                ..Default::default()
+            };
+            for option in options.split(',').filter(|option| !option.is_empty()) {
+                let is_allowed = |value: &str| match value {
+                    "true" => Ok(true),
+                    "false" => Ok(false),
+                    _ => anyhow::bail!("--network {spec:?}: {option:?} takes true or false"),
+                };
+                match option.split_once('=') {
+                    Some(("alias", value)) => membership.alias = value.to_string(),
+                    Some(("port", value)) => {
+                        membership.ingress_ports.push(value.parse().map_err(|_| {
+                            anyhow::anyhow!("--network {spec:?}: bad port {value:?}")
+                        })?)
+                    }
+                    Some(("ingress", value)) => membership.is_ingress_allowed = is_allowed(value)?,
+                    Some(("egress", value)) => membership.is_egress_allowed = is_allowed(value)?,
+                    _ => anyhow::bail!(
+                        "--network {spec:?}: {option:?} is not alias=, port=, ingress= or egress="
+                    ),
+                }
+            }
+            Ok(membership)
+        })
+        .collect()
 }
 
 #[derive(Subcommand)]
@@ -3344,6 +3408,21 @@ async fn main() -> anyhow::Result<()> {
                 },
             );
         }
+        Command::Config(ConfigCommand::Networks {
+            id,
+            networks,
+            alias,
+        }) => {
+            let sandbox = client
+                .update_networks(api::UpdateNetworksRequest {
+                    sandbox_id: id,
+                    networks: parse_memberships(&networks, alias.as_deref())?,
+                })
+                .await?
+                .into_inner();
+            let networks = sandbox.policy.unwrap_or_default().networks;
+            println!("{} is on {} private networks", sandbox.id, networks.len());
+        }
         Command::Config(ConfigCommand::Tags { id, tags }) => {
             let sandbox = client
                 .update_tags(api::UpdateTagsRequest {
@@ -4220,16 +4299,7 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
             exec: access.exec_policy(),
             fs: access.fs_policy(),
             volumes: parse_mounts(&mounts)?,
-            networks: networks
-                .into_iter()
-                .map(|network| common::NetworkMembership {
-                    network,
-                    ingress_ports: vec![],
-                    is_egress_allowed: true,
-                    is_ingress_allowed: true,
-                    alias: alias.clone().unwrap_or_default(),
-                })
-                .collect(),
+            networks: parse_memberships(&networks, alias.as_deref())?,
             is_console_verbose: verbose_console,
             bandwidth: bandwidth.policy(),
             disk_io: disk_io.policy(),
@@ -7333,6 +7403,35 @@ fn rfc3339_from_unix_ms(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_network_flag_carries_its_membership_rules() {
+        let specs = [
+            "team".to_string(),
+            "ops:alias=db,port=5432,port=8080,ingress=false,egress=false".to_string(),
+        ];
+        let memberships = super::parse_memberships(&specs, Some("web")).unwrap();
+        assert_eq!(
+            (
+                memberships[0].network.as_str(),
+                memberships[0].alias.as_str()
+            ),
+            ("team", "web")
+        );
+        assert!(memberships[0].is_ingress_allowed && memberships[0].is_egress_allowed);
+        assert!(memberships[0].ingress_ports.is_empty());
+        assert_eq!(memberships[1].alias, "db");
+        assert_eq!(memberships[1].ingress_ports, vec![5432, 8080]);
+        assert!(!memberships[1].is_ingress_allowed && !memberships[1].is_egress_allowed);
+        for bad in [
+            ":alias=x",
+            "team:port=http",
+            "team:ingress=no",
+            "team:mtu=9000",
+        ] {
+            assert!(super::parse_memberships(&[bad.to_string()], None).is_err());
+        }
+    }
+
     #[test]
     fn the_stats_table_sizes_its_columns_to_the_widest_cell() {
         let stats = api::SandboxStats {

@@ -478,6 +478,12 @@ export interface BandwidthPolicy {
   ingress: BandwidthLimit;
 }
 
+/** Options for {@link Sandbox.updateNetworks}. */
+export interface UpdateNetworksOptions extends CallOptions {
+  /** Name the sandbox answers to on networks that set no alias. */
+  alias?: string;
+}
+
 /** Options for {@link Sandbox.updateBandwidth}. */
 export interface UpdateBandwidthOptions extends CallOptions, BandwidthOptions {}
 

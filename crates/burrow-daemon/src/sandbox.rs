@@ -6219,8 +6219,7 @@ impl SandboxManager {
     /// memberships now admit less of, as an update to its own policy flushes
     /// its conntrack entries. Before the first render this run, what was in
     /// force is unknown, so every peer that is not open both ways is cut. A
-    /// flow still admitted is tracked again from its next packet in the
-    /// direction it was opened.
+    /// flow still admitted keeps its entry.
     async fn cut_narrowed_peers(&self, rules: &[firewall::SandboxRules]) {
         let mut applied = self.applied_peerings.lock().await;
         let mut pairs = Vec::new();
@@ -6230,8 +6229,18 @@ impl SandboxManager {
                     .get(&sandbox.guest_ip)
                     .map_or(&[][..], Vec::as_slice)
             });
-            for peer in burrow_net::policy::narrowed(before, &sandbox.peers) {
-                pairs.push((sandbox.guest_ip, peer));
+            for address in burrow_net::policy::narrowed(before, &sandbox.peers) {
+                let peering = sandbox
+                    .peers
+                    .iter()
+                    .find(|p| p.address == address)
+                    .cloned()
+                    .unwrap_or(burrow_net::policy::Peering {
+                        address,
+                        outbound: Default::default(),
+                        inbound: Default::default(),
+                    });
+                pairs.push((sandbox.guest_ip, peering));
             }
         }
         *applied = Some(
@@ -6241,8 +6250,8 @@ impl SandboxManager {
                 .collect(),
         );
         drop(applied);
-        for (guest, peer) in pairs {
-            firewall::flush_conntrack_between(guest, peer).await;
+        for (guest, peering) in pairs {
+            firewall::cut_flows_with(guest, &peering).await;
         }
     }
 
@@ -6605,8 +6614,46 @@ impl SandboxManager {
         }
         // The new rules govern new packets; connections opened under the old
         // policy would otherwise ride their conntrack entries past it.
-        firewall::flush_conntrack(sandbox.lease.guest_ip, sandbox.lease.guest_ip6()).await;
+        firewall::flush_conntrack_except_peers(sandbox.lease.guest_ip, sandbox.lease.guest_ip6())
+            .await;
         tracing::info!(sandbox = sandbox_id, "network policy updated");
+        Ok(sandbox.record())
+    }
+
+    /// Replaces a sandbox's private network memberships and re-renders, which
+    /// cuts the flows the new memberships deny. A failed render restores the
+    /// previous memberships.
+    pub async fn update_networks(
+        &self,
+        sandbox_id: &str,
+        networks: Vec<common::NetworkMembership>,
+    ) -> Result<common::Sandbox, Status> {
+        self.require_settled(sandbox_id)?;
+        let sandbox = self.get(sandbox_id).await?;
+        let previous = std::mem::replace(
+            &mut sandbox
+                .base_record
+                .lock()
+                .unwrap()
+                .policy
+                .get_or_insert_with(Default::default)
+                .networks,
+            networks,
+        );
+        self.persist(&sandbox).await;
+        if let Err(err) = self.sync_firewall().await {
+            sandbox
+                .base_record
+                .lock()
+                .unwrap()
+                .policy
+                .get_or_insert_with(Default::default)
+                .networks = previous;
+            self.persist(&sandbox).await;
+            let _ = self.sync_firewall().await;
+            return Err(err);
+        }
+        tracing::info!(sandbox = sandbox_id, "private network memberships updated");
         Ok(sandbox.record())
     }
 
@@ -16593,6 +16640,92 @@ pub(crate) mod tests {
         assert!(err.message().contains("firewall"), "{}", err.message());
         assert_eq!(manager.sandboxes.lock().await.len(), 0);
         assert!(!sandbox.workdir.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn team(alias: &str) -> common::NetworkMembership {
+        common::NetworkMembership {
+            network: "team".into(),
+            alias: alias.into(),
+            is_egress_allowed: true,
+            is_ingress_allowed: true,
+            ..Default::default()
+        }
+    }
+
+    /// Joining a network puts a sandbox in its peers' directory and leaving
+    /// takes it out, without the sandbox restarting.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_joined_network_resolves_and_a_left_one_does_not() {
+        let manager = manager().await;
+        let ipam = Ipam::for_node(AddressPool::default(), 0).unwrap();
+        let mut members = Vec::new();
+        for (id, networks) in [("sbx_api", vec![team("api")]), ("sbx_w", vec![])] {
+            let mut sandbox = Arc::try_unwrap(running(id)).ok().unwrap();
+            sandbox.hypervisor = Hypervisor::Vz;
+            sandbox.lease = ipam.allocate(id).unwrap();
+            sandbox.base_record.lock().unwrap().policy = Some(common::Policy {
+                networks,
+                ..Default::default()
+            });
+            let sandbox = Arc::new(sandbox);
+            manager
+                .sandboxes
+                .lock()
+                .await
+                .insert(id.to_string(), Arc::clone(&sandbox));
+            members.push(sandbox);
+        }
+        let api = members[0].lease.guest_ip;
+        let worker = members[1].lease.guest_ip;
+        manager.sync_firewall().await.unwrap();
+        assert_eq!(manager.directory.resolve(worker, "api.team.internal"), None);
+
+        let record = manager
+            .update_networks("sbx_w", vec![team("w")])
+            .await
+            .unwrap();
+        assert_eq!(record.policy.unwrap().networks, vec![team("w")]);
+        assert_eq!(
+            manager.directory.resolve(worker, "api.team.internal"),
+            Some(api)
+        );
+        assert_eq!(
+            manager.directory.resolve(api, "w.team.internal"),
+            Some(worker)
+        );
+
+        manager.update_networks("sbx_w", Vec::new()).await.unwrap();
+        assert_eq!(manager.directory.resolve(worker, "api.team.internal"), None);
+        assert_eq!(manager.directory.resolve(api, "w.team.internal"), None);
+    }
+
+    /// A membership change whose rules do not apply leaves the sandbox on the
+    /// memberships it had. macOS has no nftables, so the apply always fails
+    /// here for a tapped sandbox.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_membership_change_that_does_not_apply_is_undone() {
+        let manager = manager().await;
+        let sandbox = running("sbx_tapped");
+        sandbox.base_record.lock().unwrap().policy = Some(common::Policy {
+            networks: vec![team("before")],
+            ..Default::default()
+        });
+        manager
+            .sandboxes
+            .lock()
+            .await
+            .insert("sbx_tapped".into(), Arc::clone(&sandbox));
+        assert!(
+            manager
+                .update_networks("sbx_tapped", vec![team("after")])
+                .await
+                .is_err()
+        );
+        let networks = sandbox.record().policy.unwrap().networks;
+        assert_eq!(networks, vec![team("before")]);
     }
 
     /// A sandbox ruled ahead, its rules in force as a create's would be when

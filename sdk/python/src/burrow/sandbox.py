@@ -22,6 +22,7 @@ from ._policy import (
     to_exec_policy,
     to_fs_policy,
     to_network_policy,
+    to_networks,
     to_policy,
 )
 from ._shutil import ShutilMixin
@@ -46,6 +47,7 @@ from .types import (
     GuestGroup,
     GuestUser,
     LimitsOutcome,
+    NetworkMembership,
     NetworkPolicy,
     PasswordSet,
     PortMapping,
@@ -1378,6 +1380,31 @@ class Sandbox(ShutilMixin, SubprocessMixin):
             "UpdateNetworkPolicy",
             api_pb2.UpdateNetworkPolicyRequest(
                 sandbox_id=self.id, network=to_network_policy(network_policy(policy))
+            ),
+        )
+
+    def update_networks(
+        self,
+        networks: Sequence[Union[str, Dict[str, Any], NetworkMembership]],
+        *,
+        alias: str = "",
+    ) -> SandboxInfo:
+        """Replaces the sandbox's private network memberships.
+
+        The list is the whole set, in the forms `create` takes: a network left
+        out is left, and an empty list leaves every network. The sandbox may be
+        running, stopped or suspended. Peers on every node take the change at
+        once, and a connection it denies is cut at both ends.
+
+        ```python
+        # Accept peers' connections on 8080 only, and join "ops".
+        sandbox.update_networks([{"network": "team", "ingress_ports": [8080]}, "ops"])
+        ```
+        """
+        return self._apply(
+            "UpdateNetworks",
+            api_pb2.UpdateNetworksRequest(
+                sandbox_id=self.id, networks=to_networks(networks, alias)
             ),
         )
 

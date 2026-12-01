@@ -518,7 +518,7 @@ pub enum Reach {
 }
 
 impl Reach {
-    pub(crate) fn admits(&self, transport: Transport, port: u16) -> bool {
+    pub fn admits(&self, transport: Transport, port: u16) -> bool {
         match self {
             Reach::Closed => false,
             Reach::Ports(ports) => {

@@ -1143,6 +1143,21 @@ impl SandboxRegistry {
             .map(|p| p.sandbox.node_id.clone())
     }
 
+    /// The nodes holding members of any of `networks`, `except` one sandbox.
+    pub fn nodes_hosting_networks(
+        &self,
+        networks: &[String],
+        except: &str,
+    ) -> std::collections::BTreeSet<String> {
+        let cache = self.cache.lock().unwrap();
+        networks
+            .iter()
+            .flat_map(|network| cache.members(network))
+            .filter(|p| p.sandbox.id != except && !p.sandbox.node_id.is_empty())
+            .map(|p| p.sandbox.node_id.clone())
+            .collect()
+    }
+
     /// Guest addresses on each private network that live on *other* nodes.
     ///
     /// A node already knows its own members; what it cannot know is which
@@ -1348,6 +1363,64 @@ mod tests {
             .iter()
             .map(|d| (d.sandbox_id.as_str(), d.generation))
             .collect()
+    }
+
+    fn member(id: &str, node: &str, networks: &[&str]) -> common::Sandbox {
+        common::Sandbox {
+            guest_ip: format!("10.0.0.{}", id.len()),
+            policy: Some(common::Policy {
+                networks: networks
+                    .iter()
+                    .map(|network| common::NetworkMembership {
+                        network: network.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..sandbox(id, node)
+        }
+    }
+
+    /// A membership change reindexes the sandbox, so the nodes a change is
+    /// pushed to and the members peers are told of follow it.
+    #[tokio::test]
+    async fn a_changed_membership_moves_between_networks() {
+        let registry = SandboxRegistry::in_memory().await;
+        registry.put(member("sbx_a", "n1", &["team"])).await;
+        registry.put(member("sbx_b", "n2", &["team"])).await;
+        registry.put(member("sbx_c", "n3", &["ops"])).await;
+        let team = vec!["team".to_string()];
+        let both = vec!["team".to_string(), "ops".to_string()];
+        assert_eq!(
+            registry.nodes_hosting_networks(&both, "sbx_a"),
+            ["n2".to_string(), "n3".to_string()].into()
+        );
+        assert!(
+            registry
+                .network_members("n2")
+                .iter()
+                .any(|n| n.network == "team" && n.members[0].sandbox_id == "sbx_a")
+        );
+
+        registry.update(member("sbx_a", "n1", &["ops"])).await;
+        assert_eq!(
+            registry.nodes_hosting_networks(&team, "sbx_b"),
+            Default::default()
+        );
+        let seen_by_n3 = registry.network_members("n3");
+        assert_eq!(seen_by_n3.len(), 2);
+        assert!(
+            seen_by_n3
+                .iter()
+                .any(|n| n.network == "ops" && n.members[0].sandbox_id == "sbx_a")
+        );
+        assert!(
+            registry
+                .network_members("n2")
+                .iter()
+                .all(|n| n.network == "ops")
+        );
     }
 
     /// The row exists before the node is asked to build anything, and reads

@@ -61,6 +61,11 @@ service Burrow {
   // Replace a running sandbox's egress policy: firewall rules, proxy
   // allowlist, DNS filtering and header injection all re-render at once.
   rpc UpdateNetworkPolicy(UpdateNetworkPolicyRequest) returns (burrow.common.v1.Sandbox);
+  // Replace a sandbox's private network memberships: join, leave, and change
+  // each membership's rules at once. Running, stopped and suspended sandboxes
+  // alike; every peer on every node takes the change at once, and a flow it
+  // denies is cut on both ends.
+  rpc UpdateNetworks(UpdateNetworksRequest) returns (burrow.common.v1.Sandbox);
   // Replace a sandbox's tags wholesale.
   rpc UpdateTags(UpdateTagsRequest) returns (burrow.common.v1.Sandbox);
   // Replace a live sandbox's exec and file policies. Enforced on the node, so
@@ -844,6 +849,15 @@ message UpdateNetworkPolicyRequest {
   // The whole policy, not a patch: an omitted field is an allowance withdrawn,
   // which is what makes "lock this sandbox down" a single call.
   burrow.common.v1.NetworkPolicy network = 2;
+}
+
+// The whole list, not a patch: a network left out is left, and an empty list
+// leaves every network. Validated as at create. Refused with
+// FAILED_PRECONDITION when a network joined has members on another node and
+// no mesh carries traffic between nodes.
+message UpdateNetworksRequest {
+  string sandbox_id = 1;
+  repeated burrow.common.v1.NetworkMembership networks = 2;
 }
 
 // Replaces a live sandbox's exec and file policies.

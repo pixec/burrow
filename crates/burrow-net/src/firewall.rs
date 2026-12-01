@@ -21,6 +21,7 @@ use crate::error::{NetError, Result};
 use crate::policy::parse_cidr;
 use crate::policy::{
     Cidr, Denials, IngressProtocol, IngressRule, METADATA_CIDR, Peering, PortDenial, Reach,
+    Transport,
 };
 /// Prefix shared by every burrow tap, used for interface wildcard matches.
 pub const TAP_PREFIX: &str = "bt";
@@ -1359,23 +1360,32 @@ fn render_port_denials(
     }
 }
 
+/// A TCP connection's first packet. A peer accept admits nothing else of TCP,
+/// so a flow whose conntrack entry was cut is not taken up again mid-stream,
+/// from whichever end sends next.
+const OPENS_TCP: &str = "tcp flags & (syn | ack) == syn";
+
+/// The conntrack mark of a flow a peer accept admitted.
+const PEER_FLOW_MARK: u32 = 0x4000_0000;
+
 /// The accepts for new flows from `from` to `to` that `reach` admits.
 fn peer_accepts(out: &mut String, from: Ipv4Addr, to: Ipv4Addr, reach: &Reach) {
     let rule = format!("add rule inet {FILTER_TABLE} {ALLOW_CHAIN} ip saddr {from} ip daddr {to}");
+    let accept = format!("ct mark set {PEER_FLOW_MARK:#x} accept");
     match reach {
         Reach::Closed => {}
         Reach::Open => {
-            let _ = writeln!(out, "{rule} accept");
+            let _ = writeln!(out, "{rule} {OPENS_TCP} {accept}");
+            let _ = writeln!(out, "{rule} meta l4proto != tcp {accept}");
         }
         Reach::Ports(ports) => {
-            let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
-            for protocol in ["tcp", "udp"] {
-                let _ = writeln!(
-                    out,
-                    "{rule} {protocol} dport {{ {} }} accept",
-                    ports.join(", ")
-                );
-            }
+            let ports = ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "{rule} tcp dport {{ {ports} }} {OPENS_TCP} {accept}");
+            let _ = writeln!(out, "{rule} udp dport {{ {ports} }} {accept}");
         }
     }
 }
@@ -1768,6 +1778,17 @@ pub fn redirect_inspected(guest: Ipv4Addr, addresses: &[Ipv4Addr], secs: u64) ->
 /// A macOS node has no conntrack: its userspace stack resets the flows a new
 /// policy denies itself.
 pub async fn flush_conntrack(guest_ip: Ipv4Addr, guest_ip6: Ipv6Addr) {
+    delete_conntrack(guest_ip, guest_ip6, &[]).await;
+}
+
+/// [`flush_conntrack`] but for flows with private network peers, which an
+/// egress policy does not govern and [`cut_flows_with`] cuts on its own.
+pub async fn flush_conntrack_except_peers(guest_ip: Ipv4Addr, guest_ip6: Ipv6Addr) {
+    let unmarked = format!("0/{PEER_FLOW_MARK:#x}");
+    delete_conntrack(guest_ip, guest_ip6, &["--mark", &unmarked]).await;
+}
+
+async fn delete_conntrack(guest_ip: Ipv4Addr, guest_ip6: Ipv6Addr, filter: &[&str]) {
     if cfg!(target_os = "macos") {
         return;
     }
@@ -1782,6 +1803,7 @@ pub async fn flush_conntrack(guest_ip: Ipv4Addr, guest_ip6: Ipv6Addr) {
         for selector in ["--src", "--dst"] {
             let run = tokio::process::Command::new("conntrack")
                 .args(["-D", "-f", family, selector, &address])
+                .args(filter)
                 .output()
                 .await;
             if let Err(err) = run {
@@ -1797,34 +1819,86 @@ pub async fn flush_conntrack(guest_ip: Ipv4Addr, guest_ip6: Ipv6Addr) {
     }
 }
 
-/// Deletes the conntrack entries of flows between two sandbox addresses,
-/// opened by either.
-pub async fn flush_conntrack_between(a: Ipv4Addr, b: Ipv4Addr) {
+/// Deletes the conntrack entries of flows between a sandbox at `guest` and
+/// its peer that `peering` no longer admits, judged by the direction each was
+/// opened in. A flow still admitted keeps its entry: the peer accepts admit
+/// only a flow's first packet, so one whose entry was lost would not be taken
+/// up again mid-stream, in either direction.
+pub async fn cut_flows_with(guest: Ipv4Addr, peering: &Peering) {
     if cfg!(target_os = "macos") {
         return;
     }
-    let (a, b) = (a.to_string(), b.to_string());
-    for (source, destination) in [(&a, &b), (&b, &a)] {
-        let run = tokio::process::Command::new("conntrack")
-            .args([
-                "-D",
-                "-f",
-                "ipv4",
-                "--orig-src",
-                source,
-                "--orig-dst",
-                destination,
-            ])
+    let peer = peering.address;
+    for (from, to, reach) in [
+        (guest, peer, &peering.outbound),
+        (peer, guest, &peering.inbound),
+    ] {
+        let (from, to) = (from.to_string(), to.to_string());
+        let listed = tokio::process::Command::new("conntrack")
+            .args(["-L", "-f", "ipv4", "--orig-src", &from, "--orig-dst", &to])
             .output()
             .await;
-        if let Err(err) = run {
-            tracing::warn!(
-                %err,
-                "could not flush conntrack entries; flows between peers that a \
-                 membership no longer admits may outlive it until they idle out"
-            );
-            return;
+        let listed = match listed {
+            Ok(listed) => String::from_utf8_lossy(&listed.stdout).into_owned(),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "could not list conntrack entries; flows between peers that a \
+                     membership no longer admits may outlive it until they idle out"
+                );
+                return;
+            }
+        };
+        for flow in listed.lines().filter_map(TrackedFlow::parse) {
+            if flow.is_admitted_by(reach) {
+                continue;
+            }
+            let mut args = vec!["-D", "-f", "ipv4", "-p", flow.protocol, "--orig-src", &from];
+            args.extend(["--orig-dst", &to]);
+            if let Some((sport, dport)) = &flow.ports {
+                args.extend(["--sport", sport, "--dport", dport]);
+            }
+            let _ = tokio::process::Command::new("conntrack")
+                .args(&args)
+                .output()
+                .await;
         }
+    }
+}
+
+/// One `conntrack -L` line's protocol and original ports.
+#[derive(Debug, PartialEq)]
+struct TrackedFlow<'a> {
+    protocol: &'a str,
+    ports: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> TrackedFlow<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let protocol = line.split_whitespace().next()?;
+        let field = |name: &str| {
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+        };
+        let ports = match protocol {
+            "tcp" | "udp" => Some((field("sport")?, field("dport")?)),
+            _ => None,
+        };
+        Some(Self { protocol, ports })
+    }
+
+    fn is_admitted_by(&self, reach: &Reach) -> bool {
+        let transport = match self.protocol {
+            "tcp" => Transport::Tcp,
+            "udp" => Transport::Udp,
+            "icmp" => Transport::Icmp,
+            _ => return *reach == Reach::Open,
+        };
+        let port = self
+            .ports
+            .and_then(|(_, dport)| dport.parse().ok())
+            .unwrap_or(0);
+        reach.admits(transport, port)
     }
 }
 
@@ -2200,11 +2274,11 @@ mod tests {
         s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 4, 6)]);
         let ruleset = render(&[s]);
 
-        assert!(ruleset.contains("ip saddr 10.99.0.6 ip daddr 10.99.4.6 accept"));
+        assert!(ruleset.contains("ip saddr 10.99.0.6 ip daddr 10.99.4.6 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept"));
         // The inbound rule is what lets a connection *started* by the remote
         // peer through: it arrives over the mesh with no conntrack entry, so
         // the established rule does not cover it.
-        assert!(ruleset.contains("ip saddr 10.99.4.6 ip daddr 10.99.0.6 accept"));
+        assert!(ruleset.contains("ip saddr 10.99.4.6 ip daddr 10.99.0.6 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept"));
     }
 
     #[test]
@@ -2349,7 +2423,7 @@ mod tests {
         let ruleset = render(&[s]);
 
         let deny = "sandbox ip saddr 10.99.0.6 ip daddr 169.254.0.0/16 drop";
-        let peer_accept = "allow ip saddr 10.99.0.6 ip daddr 169.254.169.254 accept";
+        let peer_accept = "allow ip saddr 10.99.0.6 ip daddr 169.254.169.254 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept";
         assert!(
             ruleset.contains(deny),
             "missing the metadata denial:\n{ruleset}"
@@ -2372,8 +2446,8 @@ mod tests {
 
         let deny = "allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16 drop";
         for peer in [
-            "allow ip saddr 10.99.0.6 ip daddr 10.99.0.10 accept",
-            "allow ip saddr 10.99.0.6 ip daddr 10.99.4.6 accept",
+            "allow ip saddr 10.99.0.6 ip daddr 10.99.0.10 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
+            "allow ip saddr 10.99.0.6 ip daddr 10.99.4.6 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
         ] {
             assert!(ruleset.contains(peer), "missing {peer}:\n{ruleset}");
             assert!(
@@ -2641,7 +2715,33 @@ mod tests {
         let mut s = sandbox(Mode::None);
         s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
         let ruleset = render(&[s]);
-        assert!(ruleset.contains("ip saddr 10.99.0.6 ip daddr 10.99.0.10 accept"));
+        assert!(ruleset.contains("ip saddr 10.99.0.6 ip daddr 10.99.0.10 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept"));
+    }
+
+    /// A tracked flow is judged by the direction and port it was opened on,
+    /// which `conntrack -L` lists first.
+    #[test]
+    fn a_tracked_flow_is_judged_by_how_it_was_opened() {
+        let tcp = TrackedFlow::parse(
+            "tcp      6 431999 ESTABLISHED src=10.99.4.2 dst=10.99.0.6 sport=48430 dport=9090 \
+             src=10.99.0.6 dst=10.99.4.2 sport=9090 dport=48430 [ASSURED] mark=0 use=1",
+        )
+        .unwrap();
+        assert_eq!(tcp.ports, Some(("48430", "9090")));
+        assert!(!tcp.is_admitted_by(&Reach::Ports(vec![8080])));
+        assert!(tcp.is_admitted_by(&Reach::Ports(vec![8080, 9090])));
+        assert!(tcp.is_admitted_by(&Reach::Open));
+        assert!(!tcp.is_admitted_by(&Reach::Closed));
+
+        let echo = TrackedFlow::parse(
+            "icmp     1 29 src=10.99.4.2 dst=10.99.0.6 type=8 code=0 id=7 \
+             src=10.99.0.6 dst=10.99.4.2 type=0 code=0 id=7 mark=0 use=1",
+        )
+        .unwrap();
+        assert_eq!(echo.ports, None);
+        assert!(!echo.is_admitted_by(&Reach::Ports(vec![8080])));
+        assert!(echo.is_admitted_by(&Reach::Open));
+        assert_eq!(TrackedFlow::parse(""), None);
     }
 
     /// Each direction renders what the memberships admit: every flow, the
@@ -2670,10 +2770,10 @@ mod tests {
         assert_eq!(
             peer_rules,
             [
-                "add rule inet burrow allow ip saddr 10.99.0.6 ip daddr 10.99.0.10 tcp dport { 80, 8080 } accept",
-                "add rule inet burrow allow ip saddr 10.99.0.6 ip daddr 10.99.0.10 udp dport { 80, 8080 } accept",
-                "add rule inet burrow allow ip saddr 10.99.4.6 ip daddr 10.99.0.6 tcp dport { 5432 } accept",
-                "add rule inet burrow allow ip saddr 10.99.4.6 ip daddr 10.99.0.6 udp dport { 5432 } accept",
+                "add rule inet burrow allow ip saddr 10.99.0.6 ip daddr 10.99.0.10 tcp dport { 80, 8080 } tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
+                "add rule inet burrow allow ip saddr 10.99.0.6 ip daddr 10.99.0.10 udp dport { 80, 8080 } ct mark set 0x40000000 accept",
+                "add rule inet burrow allow ip saddr 10.99.4.6 ip daddr 10.99.0.6 tcp dport { 5432 } tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept",
+                "add rule inet burrow allow ip saddr 10.99.4.6 ip daddr 10.99.0.6 udp dport { 5432 } ct mark set 0x40000000 accept",
             ]
         );
         // Both are exempt from the redirect, so the firewall refuses what
@@ -2686,7 +2786,12 @@ mod tests {
         let pool = ruleset
             .find("allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16 drop")
             .unwrap();
-        assert!(ruleset.find("dport { 5432 } accept").unwrap() < pool);
+        assert!(
+            ruleset
+                .find("dport { 5432 } ct mark set 0x40000000 accept")
+                .unwrap()
+                < pool
+        );
     }
 
     #[test]
@@ -3140,7 +3245,7 @@ mod tests {
         assert!(drop < established);
         // Nothing of this sandbox's policy is rendered at all, so no accept
         // survives to be reached by a conntrack entry.
-        assert!(!rules.contains("ip saddr 10.99.0.6 ip daddr 10.99.0.10 accept"));
+        assert!(!rules.contains("ip saddr 10.99.0.6 ip daddr 10.99.0.10 "));
         assert!(!rules.contains("ip daddr 10.77.0.0/16 accept"));
     }
 

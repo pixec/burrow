@@ -298,3 +298,38 @@ def test_enabling_inspection_later_is_left_to_the_server():
         {"mode": "allowlist", "allow_domains": ["pypi.org"], "inspect_tls": True}
     )
     assert server.sent[0].is_tls_inspected
+
+
+class NetworksServer:
+    def __init__(self):
+        self.record = common_pb2.Sandbox(id="sbx_test", policy=common_pb2.Policy())
+        self.sent = []
+
+    def route(self, sandbox_id):
+        return self
+
+    def unary(self, method, request, timeout=None):
+        assert method == "UpdateNetworks"
+        self.sent.append(request)
+        del self.record.policy.networks[:]
+        self.record.policy.networks.extend(request.networks)
+        return self.record
+
+
+def test_update_networks_sends_the_whole_set_and_reads_it_back():
+    server = NetworksServer()
+    sandbox = Sandbox(server, _to_sandbox_info(server.record), False)
+    sandbox.update_networks(
+        ["ops", {"network": "team", "ingress_ports": [8080], "allow_egress": False}],
+        alias="web",
+    )
+    sent = server.sent[0]
+    assert sent.sandbox_id == "sbx_test"
+    assert [(m.network, m.alias) for m in sent.networks] == [("ops", "web"), ("team", "web")]
+    assert list(sent.networks[1].ingress_ports) == [8080]
+    assert not sent.networks[1].is_egress_allowed and sent.networks[1].is_ingress_allowed
+    assert [m.network for m in sandbox.policy.networks] == ["ops", "team"]
+
+    sandbox.update_networks([])
+    assert len(server.sent[1].networks) == 0
+    assert sandbox.policy.networks == []

@@ -147,6 +147,11 @@ class BurrowStub:
                 request_serializer=api__pb2.UpdateNetworkPolicyRequest.SerializeToString,
                 response_deserializer=common__pb2.Sandbox.FromString,
                 _registered_method=True)
+        self.UpdateNetworks = channel.unary_unary(
+                '/burrow.api.v1.Burrow/UpdateNetworks',
+                request_serializer=api__pb2.UpdateNetworksRequest.SerializeToString,
+                response_deserializer=common__pb2.Sandbox.FromString,
+                _registered_method=True)
         self.UpdateTags = channel.unary_unary(
                 '/burrow.api.v1.Burrow/UpdateTags',
                 request_serializer=api__pb2.UpdateTagsRequest.SerializeToString,
@@ -581,6 +586,16 @@ class BurrowServicer:
     def UpdateNetworkPolicy(self, request, context):
         """Replace a running sandbox's egress policy: firewall rules, proxy
         allowlist, DNS filtering and header injection all re-render at once.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def UpdateNetworks(self, request, context):
+        """Replace a sandbox's private network memberships: join, leave, and change
+        each membership's rules at once. Running, stopped and suspended sandboxes
+        alike; every peer on every node takes the change at once, and a flow it
+        denies is cut on both ends.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -1071,6 +1086,11 @@ def add_BurrowServicer_to_server(servicer, server):
             'UpdateNetworkPolicy': grpc.unary_unary_rpc_method_handler(
                     servicer.UpdateNetworkPolicy,
                     request_deserializer=api__pb2.UpdateNetworkPolicyRequest.FromString,
+                    response_serializer=common__pb2.Sandbox.SerializeToString,
+            ),
+            'UpdateNetworks': grpc.unary_unary_rpc_method_handler(
+                    servicer.UpdateNetworks,
+                    request_deserializer=api__pb2.UpdateNetworksRequest.FromString,
                     response_serializer=common__pb2.Sandbox.SerializeToString,
             ),
             'UpdateTags': grpc.unary_unary_rpc_method_handler(
@@ -1939,6 +1959,33 @@ class Burrow:
             target,
             '/burrow.api.v1.Burrow/UpdateNetworkPolicy',
             api__pb2.UpdateNetworkPolicyRequest.SerializeToString,
+            common__pb2.Sandbox.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def UpdateNetworks(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/UpdateNetworks',
+            api__pb2.UpdateNetworksRequest.SerializeToString,
             common__pb2.Sandbox.FromString,
             options,
             channel_credentials,

@@ -1481,6 +1481,37 @@ impl NodeService for NodeApi {
         Ok(Response::new(redact_secrets(sandbox)))
     }
 
+    /// Replaces a sandbox's private network memberships, validated exactly as
+    /// a create's are.
+    async fn update_networks(
+        &self,
+        req: Request<api::UpdateNetworksRequest>,
+    ) -> Result<Response<common::Sandbox>, Status> {
+        let req = req.into_inner();
+        for membership in &req.networks {
+            validate_membership(membership)?;
+        }
+        let sandbox = self
+            .sandboxes
+            .update_networks(&req.sandbox_id, req.networks)
+            .await?;
+        Ok(Response::new(redact_secrets(sandbox)))
+    }
+
+    async fn set_network_members(
+        &self,
+        req: Request<nodepb::NodeNetworkMembersRequest>,
+    ) -> Result<Response<nodepb::NodeNetworkMembersResponse>, Status> {
+        let members = req
+            .into_inner()
+            .network_members
+            .into_iter()
+            .map(|entry| (entry.network, entry.members))
+            .collect();
+        self.sandboxes.set_remote_members(members).await;
+        Ok(Response::new(nodepb::NodeNetworkMembersResponse {}))
+    }
+
     type BuildTemplateStream = BoxStream<api::BuildLog>;
 
     async fn build_template(

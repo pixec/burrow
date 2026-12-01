@@ -3703,6 +3703,68 @@ impl Burrow for ApiService {
         Ok(Response::new(sandbox))
     }
 
+    /// Replaces a sandbox's private network memberships on its node, then
+    /// pushes every affected network's members to the other nodes holding
+    /// them, so peers there re-render at once rather than on their next beat.
+    async fn update_networks(
+        &self,
+        req: Request<api::UpdateNetworksRequest>,
+    ) -> Result<Response<common::Sandbox>, Status> {
+        let mut req = req.into_inner();
+        req.sandbox_id = self.resolve(&req.sandbox_id).await;
+        let id = req.sandbox_id.clone();
+        let node_id = self.node_of(&id)?;
+        let current = self.0.sandboxes.get(&id).unwrap_or_default();
+        let held = names_of(&current.policy.unwrap_or_default().networks);
+        let wanted = names_of(&req.networks);
+        let joined: Vec<&String> = wanted.difference(&held).collect();
+        let meshed: std::collections::HashSet<String> = self
+            .0
+            .nodes
+            .mesh_peers("")
+            .into_iter()
+            .map(|peer| peer.node_id)
+            .collect();
+        for network in joined {
+            let elsewhere = self
+                .0
+                .sandboxes
+                .nodes_hosting_networks(std::slice::from_ref(network), &id);
+            if let Some(other) = unmeshed_node(&node_id, &elsewhere, &meshed) {
+                return Err(Status::failed_precondition(format!(
+                    "network {network:?} has members on node {other}, which no mesh connects \
+                     to node {node_id} holding {id}; move {id} to node {other} or enable the mesh"
+                )));
+            }
+        }
+        let mut client = self.node_for(&id).await?;
+        let sandbox = client.update_networks(req).await?.into_inner();
+        self.0.sandboxes.update(sandbox.clone()).await;
+
+        let affected: Vec<String> = held.union(&wanted).cloned().collect();
+        let mut nodes = self.0.sandboxes.nodes_hosting_networks(&affected, &id);
+        nodes.remove(&node_id);
+        futures::future::join_all(nodes.into_iter().map(|node| async move {
+            let pushed = async {
+                self.node_client(&node)
+                    .await?
+                    .set_network_members(nodepb::NodeNetworkMembersRequest {
+                        network_members: self.0.sandboxes.network_members(&node),
+                    })
+                    .await
+            };
+            if let Err(err) = pushed.await {
+                tracing::warn!(
+                    node = node,
+                    err = err.message(),
+                    "could not push a membership change; the next heartbeat carries it"
+                );
+            }
+        }))
+        .await;
+        Ok(Response::new(sandbox))
+    }
+
     type BuildTemplateStream = BoxStream<api::BuildLog>;
 
     /// Builds on one node and records the build.
@@ -4459,6 +4521,28 @@ fn build_placement(req: &api::BuildTemplateRequest) -> crate::registry::Placemen
     }
 }
 
+fn names_of(networks: &[common::NetworkMembership]) -> std::collections::BTreeSet<String> {
+    networks
+        .iter()
+        .map(|membership| membership.network.clone())
+        .filter(|network| !network.is_empty())
+        .collect()
+}
+
+/// A node among `others` that `node` cannot reach a private network peer on:
+/// without a mesh tunnel at both ends, members reach each other only on one
+/// node.
+fn unmeshed_node<'a>(
+    node: &str,
+    others: &'a std::collections::BTreeSet<String>,
+    meshed: &std::collections::HashSet<String>,
+) -> Option<&'a str> {
+    others
+        .iter()
+        .find(|other| *other != node && !(meshed.contains(node) && meshed.contains(*other)))
+        .map(String::as_str)
+}
+
 pub(crate) fn placement_status(err: crate::registry::PlacementError) -> Status {
     match err {
         crate::registry::PlacementError::NoHealthyNode
@@ -4877,6 +4961,30 @@ fn target_let_go(err: &Status) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_off_node_needs_the_mesh_at_both_ends() {
+        let set = |names: &[&str]| -> std::collections::BTreeSet<String> {
+            names.iter().map(|n| n.to_string()).collect()
+        };
+        let meshed = |names: &[&str]| -> std::collections::HashSet<String> {
+            names.iter().map(|n| n.to_string()).collect()
+        };
+        assert_eq!(unmeshed_node("a", &set(&["a"]), &meshed(&[])), None);
+        assert_eq!(
+            unmeshed_node("a", &set(&["a", "b"]), &meshed(&[])),
+            Some("b")
+        );
+        assert_eq!(unmeshed_node("a", &set(&["b"]), &meshed(&["b"])), Some("b"));
+        assert_eq!(
+            unmeshed_node("a", &set(&["b", "c"]), &meshed(&["a", "b"])),
+            Some("c")
+        );
+        assert_eq!(
+            unmeshed_node("a", &set(&["b", "c"]), &meshed(&["a", "b", "c"])),
+            None
+        );
+    }
 
     pub(crate) fn replica(sandboxes: crate::sandboxes::SandboxRegistry) -> ApiService {
         ApiService(Arc::new(OrchestratorState {

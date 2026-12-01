@@ -136,6 +136,7 @@ export type {
   StringMatch,
   UpdateAccessOptions,
   UpdateBandwidthOptions,
+  UpdateNetworksOptions,
   UpdateDiskIoOptions,
   UpdateLifetimeOptions,
   Usage,

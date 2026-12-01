@@ -95,6 +95,10 @@ service NodeService {
   // orchestrator can collect the state no row references.
   rpc ListStoredSandboxes(NodeListStoredRequest) returns (NodeListStoredResponse);
   rpc UpdateNetworkPolicy(NodeUpdateNetworkRequest) returns (burrow.common.v1.Sandbox);
+  rpc UpdateNetworks(burrow.api.v1.UpdateNetworksRequest) returns (burrow.common.v1.Sandbox);
+  // The members of every private network on other nodes, as a heartbeat
+  // carries them, pushed at once when a membership changes.
+  rpc SetNetworkMembers(NodeNetworkMembersRequest) returns (NodeNetworkMembersResponse);
   rpc UpdateTags(NodeUpdateTagsRequest) returns (burrow.common.v1.Sandbox);
   rpc UpdateAccessPolicy(NodeUpdateAccessRequest) returns (burrow.common.v1.Sandbox);
 
@@ -293,6 +297,11 @@ message NodeUpdateNetworkRequest {
   // Replaces the sandbox's network policy wholesale.
   burrow.common.v1.NetworkPolicy network = 2;
 }
+
+message NodeNetworkMembersRequest {
+  repeated NetworkMembers network_members = 1;
+}
+message NodeNetworkMembersResponse {}
 
 message NodeUpdateTagsRequest {
   string sandbox_id = 1;
