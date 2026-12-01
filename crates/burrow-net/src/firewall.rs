@@ -783,53 +783,26 @@ fn render_counted(out: &mut String, sandbox: &SandboxRules) {
 /// Every render begins with a flush, so these are the bytes since the last
 /// render, not since the sandbox was created. Accumulating them into a lasting
 /// total is the caller's job, which is what lets one total span a sandbox's
-/// several VMs.
+/// several VMs. A counter this node did not create says nothing about a
+/// sandbox and is skipped.
 pub async fn counters() -> Result<std::collections::HashMap<Ipv4Addr, Traffic>> {
-    let output = tokio::process::Command::new("nft")
-        .args(["list", "counters", "table", "inet", METER_TABLE])
-        .output()
-        .await?;
-    if !output.status.success() {
-        return Err(NetError::Command {
-            command: "nft list counters".into(),
-            status: output.status.to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
-    }
-    Ok(parse_counters(&String::from_utf8_lossy(&output.stdout)))
+    counters_in(METER_TABLE).await
 }
 
-/// Pulls `counter <name> { packets N bytes M }` out of `nft`'s listing.
-///
-/// Token-wise rather than line-wise: nft's layout has changed between releases
-/// and the pairing of a name with the `bytes` that follows it has not. Anything
-/// unrecognised is skipped, since a counter this node did not create says
-/// nothing about a sandbox.
-fn parse_counters(text: &str) -> std::collections::HashMap<Ipv4Addr, Traffic> {
+async fn counters_in(table: &str) -> Result<std::collections::HashMap<Ipv4Addr, Traffic>> {
     let mut out: std::collections::HashMap<Ipv4Addr, Traffic> = std::collections::HashMap::new();
-    let mut tokens = text.split_whitespace();
-    let mut current: Option<(Ipv4Addr, bool)> = None;
-    while let Some(token) = tokens.next() {
-        match token {
-            "counter" => current = tokens.next().and_then(parse_counter_name),
-            "bytes" => {
-                let Some((address, is_rx)) = current.take() else {
-                    continue;
-                };
-                let Some(bytes) = tokens.next().and_then(|value| value.parse::<u64>().ok()) else {
-                    continue;
-                };
-                let entry = out.entry(address).or_default();
-                if is_rx {
-                    entry.rx_bytes = bytes;
-                } else {
-                    entry.tx_bytes = bytes;
-                }
-            }
-            _ => {}
+    for (name, bytes) in crate::nfcounter::counters(table).await? {
+        let Some((address, is_rx)) = parse_counter_name(&name) else {
+            continue;
+        };
+        let entry = out.entry(address).or_default();
+        if is_rx {
+            entry.rx_bytes = bytes;
+        } else {
+            entry.tx_bytes = bytes;
         }
     }
-    out
+    Ok(out)
 }
 
 /// The inverse of [`counter_names`]: the address a counter belongs to, and
@@ -3111,29 +3084,6 @@ mod tests {
         assert_eq!(policy(&adding), policy(&render(&all)));
     }
 
-    #[test]
-    fn nft_counter_output_is_read_back_per_sandbox() {
-        let listing = "table inet burrow_meter {\n\
-             \tcounter rx_10_99_0_6 {\n\t\tpackets 12 bytes 3456\n\t}\n\
-             \tcounter tx_10_99_0_6 {\n\t\tpackets 9 bytes 780\n\t}\n\
-             \tcounter rx_10_99_0_10 {\n\t\tpackets 0 bytes 0\n\t}\n\
-             }\n";
-        let read = parse_counters(listing);
-        assert_eq!(
-            read.get(&Ipv4Addr::new(10, 99, 0, 6)),
-            Some(&Traffic {
-                rx_bytes: 3456,
-                tx_bytes: 780
-            })
-        );
-        // A sandbox that has moved nothing reports zeroes, not nothing.
-        assert_eq!(
-            read.get(&Ipv4Addr::new(10, 99, 0, 10)),
-            Some(&Traffic::default())
-        );
-        assert!(parse_counters("").is_empty());
-    }
-
     /// A denial rendered after the `established` accept applies only to
     /// connections that are not already open, so the sandbox keeps whatever it
     /// had until the entry idles out. Every unconditional drop must precede
@@ -3741,5 +3691,79 @@ mod tests {
             );
         }
         assert!(ruleset.contains(&format!("size {DROP_SET_SIZE};")));
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn nft(args: &[&str], stdin: &str) -> std::io::Result<std::process::Output> {
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new("nft")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .await?;
+        child.wait_with_output().await
+    }
+
+    /// Needs nft and CAP_NET_ADMIN, and passes without comparing anything
+    /// where they are missing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netlink_counters_match_nft_on_a_real_ruleset() {
+        let table = format!("burrow_meter_test_{}", std::process::id());
+        let ruleset = format!(
+            "add table inet {table}\n\
+             add counter inet {table} rx_10_99_0_6 {{ packets 12 bytes 3456 }}\n\
+             add counter inet {table} tx_10_99_0_6 {{ packets 9 bytes 1099511627776 }}\n\
+             add counter inet {table} rx_10_99_0_10\n\
+             add counter inet {table} unrelated {{ packets 1 bytes 5 }}\n\
+             add quota inet {table} tx_10_99_0_10 {{ over 1 mbytes }}\n"
+        );
+        match nft(&["-f", "-"], &ruleset).await {
+            Ok(out) if out.status.success() => {}
+            _ => {
+                eprintln!("skipped: nft cannot add a table here");
+                return;
+            }
+        }
+        let read = counters_in(&table).await;
+        let listing = nft(&["-j", "list", "counters", "table", "inet", &table], "").await;
+        let _ = nft(&["delete", "table", "inet", &table], "").await;
+
+        let listing: serde_json::Value = serde_json::from_slice(&listing.unwrap().stdout).unwrap();
+        let mut listed: std::collections::HashMap<Ipv4Addr, Traffic> = Default::default();
+        for counter in listing["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.get("counter"))
+        {
+            let Some((address, is_rx)) = parse_counter_name(counter["name"].as_str().unwrap())
+            else {
+                continue;
+            };
+            let bytes = counter["bytes"].as_u64().unwrap();
+            let entry = listed.entry(address).or_default();
+            match is_rx {
+                true => entry.rx_bytes = bytes,
+                false => entry.tx_bytes = bytes,
+            }
+        }
+        let read = read.unwrap();
+        assert_eq!(read, listed);
+        assert_eq!(
+            read[&Ipv4Addr::new(10, 99, 0, 6)],
+            Traffic {
+                rx_bytes: 3456,
+                tx_bytes: 1 << 40
+            }
+        );
+        assert_eq!(read.len(), 2);
     }
 }

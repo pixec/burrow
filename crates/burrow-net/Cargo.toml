@@ -32,6 +32,7 @@ x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"], opti
 [target.'cfg(target_os = "linux")'.dependencies]
 rtnetlink = { workspace = true }
 futures = { workspace = true }
+netlink-sys = { version = "0.9", features = ["tokio_socket"] }
 
 [features]
 usernet = ["dep:smoltcp", "dep:burrow-proxy", "dep:burrow-common", "dep:boringtun", "dep:x25519-dalek"]

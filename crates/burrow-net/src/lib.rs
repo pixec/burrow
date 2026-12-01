@@ -8,6 +8,14 @@ mod error;
 pub mod firewall;
 pub mod ipam;
 pub mod mesh;
+#[cfg(target_os = "linux")]
+mod nfcounter;
+#[cfg(not(target_os = "linux"))]
+mod nfcounter {
+    pub async fn counters(_table: &str) -> std::io::Result<Vec<(String, u64)>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
 pub mod nflog;
 pub mod pinning;
 pub mod policy;

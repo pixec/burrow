@@ -645,6 +645,10 @@ async fn discover_memory_chain(workdir: &std::path::Path, layout: Layout) -> Vec
 /// grow a table for as long as it lives.
 const MAX_SESSIONS: usize = 64;
 
+/// How long a usage sample waits on one VMM's limiter counts. The counts are
+/// totals, so one missed is caught up on the next sample.
+const THROTTLED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How a VM started, as recorded on the session it opens.
 const STARTED_BOOT: common::SessionStart = common::SessionStart::Boot;
 const STARTED_RESTORE: common::SessionStart = common::SessionStart::Restore;
@@ -4952,8 +4956,8 @@ impl SandboxManager {
         };
 
         let sandboxes: Vec<_> = self.sandboxes.lock().await.values().cloned().collect();
-        for sandbox in sandboxes {
-            self.absorb_traffic(&sandbox, &traffic, !sandbox.is_parked());
+        futures::future::join_all(sandboxes.iter().map(|sandbox| async {
+            self.absorb_traffic(sandbox, &traffic, !sandbox.is_parked());
             // `try_lock`, because a suspend or a restore holds this slot for as
             // long as it takes to write a memory image. A sample skipped is
             // taken on the next tick; one that waited would stall the reaper.
@@ -4961,12 +4965,15 @@ impl SandboxManager {
                 && let Some(vm) = slot.as_ref()
             {
                 sandbox.absorb_cpu(vm);
-                sandbox
-                    .absorb_throttled(vm, self.usernets.throttled(sandbox.id()))
-                    .await;
+                let _ = tokio::time::timeout(
+                    THROTTLED_TIMEOUT,
+                    sandbox.absorb_throttled(vm, self.usernets.throttled(sandbox.id())),
+                )
+                .await;
             }
             sandbox.ensure_feed();
-        }
+        }))
+        .await;
     }
 
     /// Folds a sandbox's byte counters into its totals, or, while it has no
