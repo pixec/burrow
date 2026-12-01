@@ -939,7 +939,7 @@ impl NodeService for NodeApi {
     ) -> Result<Response<common::Sandbox>, Status> {
         self.sandboxes.admit()?;
         let req = req.into_inner();
-        let kernel = BootKernel::of(req.is_kernel_kept, req.kernel)?;
+        let kernel = BootKernel::of(req.is_kernel_kept, req.kernel, req.is_build_kernel)?;
         Ok(Response::new(self.start(&req.sandbox_id, kernel).await?))
     }
 
@@ -1247,7 +1247,7 @@ impl NodeService for NodeApi {
             })
             .await?;
         if req.boot && sandbox.state == common::SandboxState::Stopped as i32 {
-            sandbox = self.start(&id, BootKernel::Template).await?;
+            sandbox = self.start(&id, BootKernel::Default).await?;
         }
         Ok(Response::new(api::UpdateResourcesResponse {
             sandbox: Some(redact_secrets(sandbox)),

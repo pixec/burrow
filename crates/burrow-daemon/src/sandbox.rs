@@ -32,23 +32,56 @@ const TEMPLATE_KERNEL: &str = crate::boot::KERNEL;
 /// The kernel a cold boot of a stopped sandbox runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootKernel {
-    /// Its build's.
-    Template,
+    /// Its chosen kernel if it has one, else its build's.
+    Default,
     /// The one it last ran.
     Kept,
-    /// This node's kernel of that name.
+    /// This node's kernel of that name, which becomes its chosen kernel.
     Named(String),
+    /// Its build's, clearing its chosen kernel.
+    Build,
+}
+
+/// Where a boot takes its kernel from.
+#[derive(Debug, PartialEq, Eq)]
+enum KernelTake {
+    Build,
+    Node(String),
+    Last,
 }
 
 impl BootKernel {
-    pub fn of(is_kernel_kept: bool, kernel: String) -> Result<Self, Status> {
-        match (is_kernel_kept, kernel.is_empty()) {
-            (false, true) => Ok(Self::Template),
-            (true, true) => Ok(Self::Kept),
-            (false, false) => Ok(Self::Named(kernel)),
-            (true, false) => Err(Status::invalid_argument(
-                "a boot keeps the kernel the sandbox last ran or names another, not both",
+    pub fn of(is_kernel_kept: bool, kernel: String, is_build_kernel: bool) -> Result<Self, Status> {
+        match (is_kernel_kept, kernel.is_empty(), is_build_kernel) {
+            (false, true, false) => Ok(Self::Default),
+            (true, true, false) => Ok(Self::Kept),
+            (false, false, false) => Ok(Self::Named(kernel)),
+            (false, true, true) => Ok(Self::Build),
+            _ => Err(Status::invalid_argument(
+                "a boot keeps the kernel the sandbox last ran, names another, or takes its \
+                 build's, only one of them",
             )),
+        }
+    }
+
+    /// What a boot of a sandbox whose chosen kernel is `chosen` takes, where
+    /// `is_held` says this node has a kernel of that name for it.
+    fn take(&self, chosen: &str, is_held: bool) -> KernelTake {
+        match self {
+            Self::Default if chosen.is_empty() => KernelTake::Build,
+            Self::Default if is_held => KernelTake::Node(chosen.to_string()),
+            Self::Default | Self::Kept => KernelTake::Last,
+            Self::Named(name) => KernelTake::Node(name.clone()),
+            Self::Build => KernelTake::Build,
+        }
+    }
+
+    /// The chosen kernel a sandbox has after this boot, from `chosen`.
+    fn chosen_after(&self, chosen: &str) -> String {
+        match self {
+            Self::Named(name) => name.clone(),
+            Self::Build => String::new(),
+            Self::Default | Self::Kept => chosen.to_string(),
         }
     }
 }
@@ -10865,7 +10898,11 @@ impl SandboxManager {
         // The child has its own address and its own policy, neither of which
         // the ruleset knows about until now.
         let registered = match &forked {
-            Ok((sandbox, ..)) => self.register_or_discard(sandbox).await,
+            Ok((sandbox, ..)) => {
+                let chosen = source.base_record.lock().unwrap().chosen_kernel.clone();
+                sandbox.base_record.lock().unwrap().chosen_kernel = chosen;
+                self.register_or_discard(sandbox).await
+            }
             Err(_) => Ok(()),
         };
         self.creating.lock().await.remove(&child_id);
@@ -11956,10 +11993,23 @@ impl SandboxManager {
             )));
         }
         let record = sandbox.record();
-        let named = match &kernel {
-            BootKernel::Named(name) => Some(self.kernel_to_take(&sandbox, &record, name)?),
+        let is_held = record.state == common::SandboxState::Stopped as i32
+            && self
+                .kernels()
+                .choose(
+                    sandbox.hypervisor,
+                    &record.chosen_kernel,
+                    record.display.is_some(),
+                )
+                .is_ok();
+        let take = kernel.take(&record.chosen_kernel, is_held);
+        let named = match &take {
+            KernelTake::Node(name) => Some(self.kernel_to_take(&sandbox, &record, name)?),
             _ => None,
         };
+        if kernel == BootKernel::Build && !sandbox.build().is_empty() {
+            self.ensure_build(sandbox.build()).await?;
+        }
         // Refused for the reason a resume is: a node past its reserve.
         if !sandbox.is_running() {
             self.admit_disk(&record.node_id, "start a sandbox", 0)
@@ -11976,11 +12026,13 @@ impl SandboxManager {
         };
         let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
         let _slot = self.reserve_mac_slot(id, guest_os).await?;
-        match (&kernel, &named) {
-            (BootKernel::Template, _) => self.take_template_kernel(&sandbox).await?,
+        match (&take, &named) {
+            (KernelTake::Build, _) => self.take_template_kernel(&sandbox).await?,
             (_, Some(named)) => self.take_node_kernel(&sandbox, named).await?,
             _ => {}
         }
+        sandbox.base_record.lock().unwrap().chosen_kernel =
+            kernel.chosen_after(&record.chosen_kernel);
         let policy = record.policy.unwrap_or_default();
         self.claim_volumes(id, &policy.volumes, guest_os).await?;
         // A stop handed the volume images' ownership back with the claims, so
@@ -13525,6 +13577,7 @@ impl SandboxManager {
             base.kit_credentials = record.kit_credentials.clone();
             base.kit_selection = record.kit_selection.clone();
             base.access_revoked_at_ms = record.access_revoked_at_ms;
+            base.chosen_kernel = record.chosen_kernel.clone();
         }
         *sandbox.usage.lock().unwrap() = Usage {
             cpu_usec: record.cpu_usage_usec.max(manifest.cpu_usage_usec),
@@ -14592,23 +14645,63 @@ impl burrow_proxy::dns::Redirect for InspectionRedirect {
 pub(crate) mod tests {
     use super::*;
 
-    /// A boot keeps the kernel it last ran or names one, never both.
+    /// A boot keeps the kernel it last ran, names one, or takes its build's,
+    /// one of them at most.
     #[test]
     fn a_boot_names_one_kernel_at_most() {
         assert_eq!(
-            BootKernel::of(false, String::new()).unwrap(),
-            BootKernel::Template
+            BootKernel::of(false, String::new(), false).unwrap(),
+            BootKernel::Default
         );
         assert_eq!(
-            BootKernel::of(true, String::new()).unwrap(),
+            BootKernel::of(true, String::new(), false).unwrap(),
             BootKernel::Kept
         );
         assert_eq!(
-            BootKernel::of(false, "burrow-linux".into()).unwrap(),
+            BootKernel::of(false, "burrow-linux".into(), false).unwrap(),
             BootKernel::Named("burrow-linux".into())
         );
-        let both = BootKernel::of(true, "burrow-linux".into()).unwrap_err();
-        assert_eq!(both.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            BootKernel::of(false, String::new(), true).unwrap(),
+            BootKernel::Build
+        );
+        for (is_kept, kernel, is_build) in [
+            (true, "burrow-linux", false),
+            (true, "", true),
+            (false, "burrow-linux", true),
+        ] {
+            let both = BootKernel::of(is_kept, kernel.into(), is_build).unwrap_err();
+            assert_eq!(both.code(), tonic::Code::InvalidArgument);
+        }
+    }
+
+    /// A kernel a boot names sticks: plain boots run it again, from this
+    /// node's image of it where there is one and as last run elsewhere,
+    /// until a boot names another or takes the build's.
+    #[test]
+    fn a_named_kernel_sticks_until_changed() {
+        let named = BootKernel::Named("burrow-linux".into());
+        assert_eq!(
+            named.take("", false),
+            KernelTake::Node("burrow-linux".into())
+        );
+        let chosen = named.chosen_after("");
+        assert_eq!(chosen, "burrow-linux");
+
+        assert_eq!(
+            BootKernel::Default.take(&chosen, true),
+            KernelTake::Node("burrow-linux".into())
+        );
+        assert_eq!(BootKernel::Default.take(&chosen, false), KernelTake::Last);
+        assert_eq!(BootKernel::Default.chosen_after(&chosen), chosen);
+        assert_eq!(BootKernel::Kept.take(&chosen, true), KernelTake::Last);
+        assert_eq!(BootKernel::Kept.chosen_after(&chosen), chosen);
+
+        assert_eq!(BootKernel::Build.take(&chosen, true), KernelTake::Build);
+        let cleared = BootKernel::Build.chosen_after(&chosen);
+        assert_eq!(cleared, "");
+        assert_eq!(BootKernel::Default.take(&cleared, true), KernelTake::Build);
+        assert_eq!(BootKernel::Kept.take(&cleared, true), KernelTake::Last);
     }
 
     /// Overcommit raises what a node admits to its cores times the ratio, and

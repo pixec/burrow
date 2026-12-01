@@ -355,10 +355,13 @@ class SandboxInfo:
     durable: bool = False
     hypervisor: str = ""
     hypervisor_version: str = ""
-    # The kernel its guest runs: its template's when it was created or last
-    # booted on its disk. Saved memory restores only onto this kernel. None
-    # for a guest booted from firmware or installed whole.
+    # The kernel its guest runs: the one it was created with or last booted
+    # on its disk. Saved memory restores only onto this kernel. None for a
+    # guest booted from firmware or installed whole.
     kernel: Optional[KernelInfo] = None
+    # The node kernel a boot with `kernel` chose, which its later boots run
+    # in place of its template's. Empty runs its template's.
+    chosen_kernel: str = ""
     arch: str = ""
     guest_os: str = ""
     # The build it was created from, "sha256:<hex>".

@@ -180,6 +180,7 @@ export function toSandboxInfo(raw: any): SandboxInfo {
     hypervisor: raw.hypervisor ?? "",
     hypervisorVersion: raw.hypervisorVersion ?? "",
     kernel: toKernelInfo(raw.kernel),
+    chosenKernel: raw.chosenKernel ?? "",
     guestOs: raw.guestOs ?? "",
     publicIps: (raw.publicIps ?? []).map(toPublicIp),
     checkpointAt: dateOrNull(raw.checkpointAtUnixMs),
@@ -1919,10 +1920,9 @@ export class Sandbox {
   /**
    * Cold-boots a stopped sandbox on its existing disks. It takes as long as a
    * create, since there is no memory image to restore, and the sandbox keeps
-   * its id, name, address and published ports. It boots its template's
-   * current kernel unless `keepKernel`, which boots the one it last ran, or
-   * `kernel`, which boots that kernel of its node's and makes it the one the
-   * sandbox last ran.
+   * its id, name, address and published ports. It boots its chosen kernel
+   * ({@link SandboxInfo.chosenKernel}) when it has one, else its template's
+   * current kernel; see {@link StartOptions} for the others.
    */
   async start(options: StartOptions = {}): Promise<SandboxInfo> {
     const info = await this.mutate(
@@ -1931,6 +1931,7 @@ export class Sandbox {
         sandboxId: this.id,
         isKernelKept: options.keepKernel ?? false,
         kernel: options.kernel ?? "",
+        isBuildKernel: options.buildKernel ?? false,
       },
       options,
     );

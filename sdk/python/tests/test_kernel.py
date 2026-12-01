@@ -68,10 +68,14 @@ def test_a_boot_takes_the_templates_current_kernel_unless_told_otherwise(transpo
     sandbox.start()
     sandbox.start(keep_kernel=True)
     sandbox.start(kernel="burrow-linux")
-    assert [(m, r.sandbox_id, r.is_kernel_kept, r.kernel) for m, r in calls] == [
-        ("StartSandbox", "sbx_test", False, ""),
-        ("StartSandbox", "sbx_test", True, ""),
-        ("StartSandbox", "sbx_test", False, "burrow-linux"),
+    sandbox.start(build_kernel=True)
+    assert [
+        (m, r.sandbox_id, r.is_kernel_kept, r.kernel, r.is_build_kernel) for m, r in calls
+    ] == [
+        ("StartSandbox", "sbx_test", False, "", False),
+        ("StartSandbox", "sbx_test", True, "", False),
+        ("StartSandbox", "sbx_test", False, "burrow-linux", False),
+        ("StartSandbox", "sbx_test", False, "", True),
     ]
 
 

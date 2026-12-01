@@ -654,8 +654,8 @@ message Sandbox {
   // The `request_id` of the create that made it, which a retry of that
   // create is answered with this sandbox for. Empty when none was given.
   string create_request_id = 38;
-  // The kernel its guest runs: its template's when it was created or last
-  // booted on its disk. Saved memory restores only onto this kernel.
+  // The kernel its guest runs: the one it was created with or last booted on
+  // its disk. Saved memory restores only onto this kernel.
   Kernel kernel = 39;
   // The Remote Desktop logon a create with `is_remote_desktop_enabled` made,
   // in that create's response only: never stored, listed or sent again.
@@ -675,6 +675,11 @@ message Sandbox {
   // Its display, for a sandbox of a template with one: the resolution its
   // guest is offered, the template's unless the create asked for another.
   Display display = 45;
+  // The node kernel a boot with `kernel` chose, by name: every later boot
+  // runs that node's image of it, or the one the sandbox last ran on a node
+  // without one, until a boot names another or asks for its build's. Empty
+  // runs its build's.
+  string chosen_kernel = 53;
 }
 
 // A display's resolution in pixels, from 640x480 to 3840x2160.

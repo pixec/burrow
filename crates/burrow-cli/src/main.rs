@@ -516,17 +516,23 @@ enum Command {
         #[arg(required = true)]
         ids: Vec<String>,
     },
-    /// Cold-boot a shut-down sandbox on its existing disks, and on its
-    /// template's current kernel.
+    /// Cold-boot a shut-down sandbox on its existing disks, and on the
+    /// kernel an earlier `boot --kernel` chose, else its template's current
+    /// one.
     Boot {
         id: String,
-        /// Boot the kernel it last ran instead of its template's current one.
-        #[arg(long = "keep-kernel", conflicts_with = "kernel")]
+        /// Boot the kernel it last ran.
+        #[arg(long = "keep-kernel", conflicts_with_all = ["kernel", "is_build_kernel"])]
         is_kernel_kept: bool,
         /// Boot this kernel of its node's instead (`burrow nodes kernels`),
-        /// keeping its disks. It becomes the kernel the sandbox last ran.
-        #[arg(long)]
+        /// keeping its disks. Every later boot runs it too, until another
+        /// `--kernel` or `--build-kernel`.
+        #[arg(long, conflicts_with = "is_build_kernel")]
         kernel: Option<String>,
+        /// Boot its template's current kernel, and have later boots run it
+        /// again in place of the kernel `--kernel` chose.
+        #[arg(long = "build-kernel")]
+        is_build_kernel: bool,
     },
     /// Replace a sandbox's root disk, discarding everything written to it
     /// but the paths kept, while keeping its id, address, name and volumes.
@@ -2903,10 +2909,12 @@ async fn main() -> anyhow::Result<()> {
             id,
             is_kernel_kept,
             kernel,
+            is_build_kernel,
         } => {
             let start = Transition::Start {
                 is_kernel_kept,
                 kernel: kernel.unwrap_or_default(),
+                is_build_kernel,
             };
             transition_timed(&mut client, id, start).await?
         }
@@ -4280,6 +4288,7 @@ enum Transition {
     Start {
         is_kernel_kept: bool,
         kernel: String,
+        is_build_kernel: bool,
     },
 }
 
@@ -4308,12 +4317,14 @@ impl Transition {
             Transition::Start {
                 is_kernel_kept,
                 kernel,
+                is_build_kernel,
             } => {
                 client
                     .start_sandbox(api::StartSandboxRequest {
                         sandbox_id: id,
                         is_kernel_kept: *is_kernel_kept,
                         kernel: kernel.clone(),
+                        is_build_kernel: *is_build_kernel,
                     })
                     .await
             }
@@ -5955,6 +5966,9 @@ fn print_config(sandbox: &common::Sandbox) {
             ),
         );
     }
+    if !sandbox.chosen_kernel.is_empty() {
+        field("chosen kernel", &sandbox.chosen_kernel);
+    }
     field("created", &rfc3339_from_unix_ms(sandbox.created_at_unix_ms));
     if !sandbox.guest_ip.is_empty() {
         field("address", &sandbox.guest_ip);
@@ -7058,6 +7072,7 @@ fn sandbox_json(sandbox: &common::Sandbox) -> String {
             "version": kernel.version,
             "digest": kernel.digest,
         })),
+        "chosen_kernel": sandbox.chosen_kernel,
         "created_at": rfc3339_from_unix_ms(sandbox.created_at_unix_ms),
         "address": sandbox.guest_ip,
         "usage": {

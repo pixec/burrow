@@ -2652,11 +2652,10 @@ impl Burrow for ApiService {
         let req = req.into_inner();
         let id = self.resolve(&req.sandbox_id).await;
         if let Some(sandbox) = self.unplaced(&id).await {
-            if !req.kernel.is_empty() {
+            if !req.kernel.is_empty() || req.is_build_kernel {
                 return Err(Status::failed_precondition(format!(
                     "sandbox {id} is on no node, and only a boot without a kernel takes it up; \
-                     boot it, shut it down, then boot it on kernel {}",
-                    req.kernel
+                     boot it, shut it down, then boot it on the kernel it should run"
                 )));
             }
             return Ok(Response::new(
@@ -2666,6 +2665,7 @@ impl Burrow for ApiService {
         let wake = Wake::Start {
             is_kernel_kept: req.is_kernel_kept,
             kernel: req.kernel,
+            is_build_kernel: req.is_build_kernel,
         };
         Ok(Response::new(self.wake(&id, wake).await?))
     }
@@ -4778,6 +4778,7 @@ enum Wake {
     Start {
         is_kernel_kept: bool,
         kernel: String,
+        is_build_kernel: bool,
     },
 }
 
@@ -4793,12 +4794,14 @@ impl Wake {
             Wake::Start {
                 is_kernel_kept,
                 kernel,
+                is_build_kernel,
             } => {
                 client
                     .start_sandbox(nodepb::NodeStartRequest {
                         sandbox_id,
                         is_kernel_kept: *is_kernel_kept,
                         kernel: kernel.clone(),
+                        is_build_kernel: *is_build_kernel,
                     })
                     .await
             }
@@ -5648,6 +5651,7 @@ pub(crate) mod tests {
                 Wake::Start {
                     is_kernel_kept: false,
                     kernel: String::new(),
+                    is_build_kernel: false,
                 },
                 refused,
             )

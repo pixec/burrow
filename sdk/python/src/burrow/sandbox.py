@@ -123,6 +123,7 @@ def _to_sandbox_info(raw: common_pb2.Sandbox) -> SandboxInfo:
         hypervisor=raw.hypervisor,
         hypervisor_version=raw.hypervisor_version,
         kernel=to_kernel(raw.kernel),
+        chosen_kernel=raw.chosen_kernel,
         arch=raw.arch,
         guest_os=raw.guest_os,
         public_ips=[to_public_ip(ip) for ip in raw.public_ips],
@@ -1440,19 +1441,30 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         hooks run again on the way up."""
         return self._apply("StopSandbox", api_pb2.SandboxRef(sandbox_id=self.id))
 
-    def start(self, *, keep_kernel: bool = False, kernel: Optional[str] = None) -> SandboxInfo:
+    def start(
+        self,
+        *,
+        keep_kernel: bool = False,
+        kernel: Optional[str] = None,
+        build_kernel: bool = False,
+    ) -> SandboxInfo:
         """Cold-boots a stopped sandbox on its existing disks. It takes as long
         as a create, since there is no memory image to restore, and the
         sandbox keeps its id, name, address and published ports. It boots its
-        template's current kernel unless `keep_kernel`, which boots the one it
-        last ran, or `kernel`, which boots that kernel of its node's
-        (`NodeInfo.kernels`) and makes it the one the sandbox last ran. Only a
-        stopped sandbox changes kernel: a suspended one is refused with
-        FAILED_PRECONDITION. `keep_kernel` and `kernel` are exclusive."""
+        chosen kernel (`SandboxInfo.chosen_kernel`) when it has one, else its
+        template's current kernel. `keep_kernel` boots the one it last ran;
+        `kernel` boots that kernel of its node's (`NodeInfo.kernels`) and makes
+        it the sandbox's chosen kernel, which every later boot runs; and
+        `build_kernel` boots its template's current kernel and clears its
+        chosen one. Only a stopped sandbox changes kernel: a suspended one is
+        refused with FAILED_PRECONDITION. At most one of the three is given."""
         info = self._apply(
             "StartSandbox",
             api_pb2.StartSandboxRequest(
-                sandbox_id=self.id, is_kernel_kept=keep_kernel, kernel=kernel or ""
+                sandbox_id=self.id,
+                is_kernel_kept=keep_kernel,
+                kernel=kernel or "",
+                is_build_kernel=build_kernel,
             ),
         )
         if self._on_resume:

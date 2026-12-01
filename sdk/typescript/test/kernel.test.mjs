@@ -50,12 +50,14 @@ test("a boot takes the template's current kernel unless told otherwise", async (
   await sandbox.start();
   await sandbox.start({ keepKernel: true });
   await sandbox.start({ kernel: "burrow-linux" });
+  await sandbox.start({ buildKernel: true });
   assert.deepEqual(
     calls.map((c) => c.request),
     [
-      { sandboxId: "sbx_test", isKernelKept: false, kernel: "" },
-      { sandboxId: "sbx_test", isKernelKept: true, kernel: "" },
-      { sandboxId: "sbx_test", isKernelKept: false, kernel: "burrow-linux" },
+      { sandboxId: "sbx_test", isKernelKept: false, kernel: "", isBuildKernel: false },
+      { sandboxId: "sbx_test", isKernelKept: true, kernel: "", isBuildKernel: false },
+      { sandboxId: "sbx_test", isKernelKept: false, kernel: "burrow-linux", isBuildKernel: false },
+      { sandboxId: "sbx_test", isKernelKept: false, kernel: "", isBuildKernel: true },
     ],
   );
 });

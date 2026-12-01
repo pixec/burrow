@@ -276,6 +276,7 @@ message NodeStartRequest {
   string sandbox_id = 1;
   bool is_kernel_kept = 2;
   string kernel = 3;
+  bool is_build_kernel = 4;
 }
 
 // A NodeSandboxRef with the stamp the orchestrator took, by the clock it

@@ -858,7 +858,7 @@ mod tests {
             manager.delete(&id).await.err(),
             manager.stop(&id).await.err(),
             manager
-                .start(&id, super::super::BootKernel::Template)
+                .start(&id, super::super::BootKernel::Default)
                 .await
                 .err(),
             manager.pause(&id).await.err(),

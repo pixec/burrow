@@ -670,11 +670,16 @@ export interface SandboxInfo {
   hypervisor: string;
   hypervisorVersion: string;
   /**
-   * The kernel its guest runs: its template's when it was created or last
-   * booted on its disk. Saved memory restores only onto this kernel. `null`
-   * for a guest booted from firmware or installed whole.
+   * The kernel its guest runs: the one it was created with or last booted
+   * on its disk. Saved memory restores only onto this kernel. `null` for a
+   * guest booted from firmware or installed whole.
    */
   kernel: KernelInfo | null;
+  /**
+   * The node kernel a boot with `kernel` chose, which its later boots run in
+   * place of its template's. Empty runs its template's.
+   */
+  chosenKernel: string;
   /** `linux`, `windows` or `macos`, from its template. */
   guestOs: string;
   /**
@@ -1374,18 +1379,22 @@ export interface NodeInfo {
 
 /** Options for {@link Sandbox.start}. */
 export interface StartOptions extends CallOptions {
-  /**
-   * Boot the kernel the sandbox last ran rather than its template's current
-   * one, which a template rebuilt with another kernel has changed.
-   */
+  /** Boot the kernel the sandbox last ran. */
   keepKernel?: boolean;
   /**
    * Boot this kernel of the sandbox's node instead, by the name
-   * {@link NodeInfo.kernels} lists, keeping its disks. Only a stopped
+   * {@link NodeInfo.kernels} lists, keeping its disks. It becomes the
+   * sandbox's chosen kernel, which every later boot runs. Only a stopped
    * sandbox changes kernel: a suspended one is refused with
-   * FAILED_PRECONDITION. Exclusive with `keepKernel`.
+   * FAILED_PRECONDITION.
    */
   kernel?: string;
+  /**
+   * Boot its template's current kernel and clear its chosen kernel, so that
+   * later boots run its template's again. At most one of `keepKernel`,
+   * `kernel` and `buildKernel` is given.
+   */
+  buildKernel?: boolean;
 }
 
 /** Options for {@link Burrow.drainNode}. */
