@@ -1,189 +1,148 @@
-//! Linux input codes, which every display's input arrives as, to the virtual
-//! key codes and modifier flags a Mac keyboard event carries.
+//! Linux input codes, which every display's input arrives as, to the X
+//! keysyms an RFB key event carries, on a US layout. A shifted symbol is
+//! sent as its unshifted key, with the Shift the input holds down.
 
-/// `NX_NONCOALSESCEDMASK`, set on every event a real keyboard sends.
-const NON_COALESCED: usize = 0x100;
-const CAPS_LOCK: usize = 1 << 16;
-const SHIFT: usize = 1 << 17;
-const CONTROL: usize = 1 << 18;
-const OPTION: usize = 1 << 19;
-const COMMAND: usize = 1 << 20;
-
-/// A modifier key: its virtual key code, and the flags it holds down, the
-/// device's own left or right bit among them. The view reads that bit to
-/// tell a modifier's press from its release.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Modifier {
-    pub key: u16,
-    pub flags: usize,
-}
-
-pub const KEY_CAPSLOCK: u16 = 58;
-
-/// The modifier the Linux code `code` is, if it is one.
-pub fn modifier(code: u16) -> Option<Modifier> {
-    let (key, flags) = match code {
-        29 => (59, CONTROL | 0x0001),
-        97 => (62, CONTROL | 0x2000),
-        42 => (56, SHIFT | 0x0002),
-        54 => (60, SHIFT | 0x0004),
-        56 => (58, OPTION | 0x0020),
-        100 => (61, OPTION | 0x0040),
-        125 => (55, COMMAND | 0x0008),
-        126 => (54, COMMAND | 0x0010),
-        _ => return None,
-    };
-    Some(Modifier { key, flags })
-}
-
-/// The flags of an event sent while `held` are down, and Caps Lock on when
-/// `is_caps_locked`.
-pub fn flags(held: impl IntoIterator<Item = Modifier>, is_caps_locked: bool) -> usize {
-    let caps = if is_caps_locked { CAPS_LOCK } else { 0 };
-    held.into_iter()
-        .fold(NON_COALESCED | caps, |flags, held| flags | held.flags)
-}
-
-/// The virtual key code of the Linux code `code`, for a key that is not a
-/// modifier.
-pub fn key(code: u16) -> Option<u16> {
+/// The keysym of the Linux code `code`.
+pub fn keysym(code: u16) -> Option<u32> {
+    const ROW: [(u16, u8); 47] = [
+        (2, b'1'),
+        (3, b'2'),
+        (4, b'3'),
+        (5, b'4'),
+        (6, b'5'),
+        (7, b'6'),
+        (8, b'7'),
+        (9, b'8'),
+        (10, b'9'),
+        (11, b'0'),
+        (12, b'-'),
+        (13, b'='),
+        (16, b'q'),
+        (17, b'w'),
+        (18, b'e'),
+        (19, b'r'),
+        (20, b't'),
+        (21, b'y'),
+        (22, b'u'),
+        (23, b'i'),
+        (24, b'o'),
+        (25, b'p'),
+        (26, b'['),
+        (27, b']'),
+        (30, b'a'),
+        (31, b's'),
+        (32, b'd'),
+        (33, b'f'),
+        (34, b'g'),
+        (35, b'h'),
+        (36, b'j'),
+        (37, b'k'),
+        (38, b'l'),
+        (39, b';'),
+        (40, b'\''),
+        (41, b'`'),
+        (43, b'\\'),
+        (44, b'z'),
+        (45, b'x'),
+        (46, b'c'),
+        (47, b'v'),
+        (48, b'b'),
+        (49, b'n'),
+        (50, b'm'),
+        (51, b','),
+        (52, b'.'),
+        (53, b'/'),
+    ];
+    if let Some((_, c)) = ROW.iter().find(|(linux, _)| *linux == code) {
+        return Some(u32::from(*c));
+    }
     Some(match code {
-        1 => 53,
-        2 => 18,
-        3 => 19,
-        4 => 20,
-        5 => 21,
-        6 => 23,
-        7 => 22,
-        8 => 26,
-        9 => 28,
-        10 => 25,
-        11 => 29,
-        12 => 27,
-        13 => 24,
-        14 => 51,
-        15 => 48,
-        16 => 12,
-        17 => 13,
-        18 => 14,
-        19 => 15,
-        20 => 17,
-        21 => 16,
-        22 => 32,
-        23 => 34,
-        24 => 31,
-        25 => 35,
-        26 => 33,
-        27 => 30,
-        28 => 36,
-        30 => 0,
-        31 => 1,
-        32 => 2,
-        33 => 3,
-        34 => 5,
-        35 => 4,
-        36 => 38,
-        37 => 40,
-        38 => 37,
-        39 => 41,
-        40 => 39,
-        41 => 50,
-        43 => 42,
-        44 => 6,
-        45 => 7,
-        46 => 8,
-        47 => 9,
-        48 => 11,
-        49 => 45,
-        50 => 46,
-        51 => 43,
-        52 => 47,
-        53 => 44,
-        55 => 67,
-        57 => 49,
-        KEY_CAPSLOCK => 57,
-        59 => 122,
-        60 => 120,
-        61 => 99,
-        62 => 118,
-        63 => 96,
-        64 => 97,
-        65 => 98,
-        66 => 100,
-        67 => 101,
-        68 => 109,
-        69 => 71,
-        71 => 89,
-        72 => 91,
-        73 => 92,
-        74 => 78,
-        75 => 86,
-        76 => 87,
-        77 => 88,
-        78 => 69,
-        79 => 83,
-        80 => 84,
-        81 => 85,
-        82 => 82,
-        83 => 65,
-        86 => 10,
-        87 => 103,
-        88 => 111,
-        89 => 94,
-        96 => 76,
-        98 => 75,
-        99 => 105,
-        102 => 115,
-        103 => 126,
-        104 => 116,
-        105 => 123,
-        106 => 124,
-        107 => 119,
-        108 => 125,
-        109 => 121,
-        110 => 114,
-        111 => 117,
-        113 => 74,
-        114 => 73,
-        115 => 72,
-        117 => 81,
-        119 => 113,
-        121 => 95,
-        124 => 93,
-        127 => 110,
-        183 => 105,
-        184 => 107,
-        185 => 113,
-        186 => 106,
-        187 => 64,
-        188 => 79,
-        189 => 80,
-        190 => 90,
+        1 => 0xff1b,
+        14 => 0xff08,
+        15 => 0xff09,
+        28 => 0xff0d,
+        29 => 0xffe3,
+        42 => 0xffe1,
+        54 => 0xffe2,
+        55 => 0xffaa,
+        56 => OPTION_LEFT,
+        57 => 0x20,
+        58 => 0xffe5,
+        59..=68 => 0xffbe + u32::from(code - 59),
+        69 => 0xff7f,
+        70 => 0xff14,
+        71 => 0xffb7,
+        72 => 0xffb8,
+        73 => 0xffb9,
+        74 => 0xffad,
+        75 => 0xffb4,
+        76 => 0xffb5,
+        77 => 0xffb6,
+        78 => 0xffab,
+        79 => 0xffb1,
+        80 => 0xffb2,
+        81 => 0xffb3,
+        82 => 0xffb0,
+        83 => 0xffae,
+        87 => 0xffc8,
+        88 => 0xffc9,
+        96 => 0xff8d,
+        97 => 0xffe4,
+        98 => 0xffaf,
+        99 => 0xff61,
+        100 => OPTION_RIGHT,
+        102 => 0xff50,
+        103 => 0xff52,
+        104 => 0xff55,
+        105 => 0xff51,
+        106 => 0xff53,
+        107 => 0xff57,
+        108 => 0xff54,
+        109 => 0xff56,
+        110 => 0xff63,
+        111 => 0xffff,
+        113 => 0x1008ff12,
+        114 => 0x1008ff11,
+        115 => 0x1008ff13,
+        117 => 0xffbd,
+        119 => 0xff13,
+        125 => COMMAND_LEFT,
+        126 => COMMAND_RIGHT,
+        127 => 0xff67,
+        183..=190 => 0xffca + u32::from(code - 183),
         _ => return None,
     })
 }
+
+/// What the framework's server takes as the Command and Option keys: Alt
+/// and Meta, as a Mac keyboard's keys are labelled in X.
+const COMMAND_LEFT: u32 = 0xffe9;
+const COMMAND_RIGHT: u32 = 0xffea;
+const OPTION_LEFT: u32 = 0xffe7;
+const OPTION_RIGHT: u32 = 0xffe8;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn keys_map_to_mac_virtual_codes() {
-        // a, z, Return, Escape, Space, Up.
-        for (linux, mac) in [(30, 0), (44, 6), (28, 36), (1, 53), (57, 49), (103, 126)] {
-            assert_eq!(key(linux), Some(mac));
+    fn keys_map_to_keysyms() {
+        // a, z, 1, Return, Escape, Space, Up, F1, F12, Option, Command.
+        for (linux, keysym_) in [
+            (30, u32::from(b'a')),
+            (44, u32::from(b'z')),
+            (2, u32::from(b'1')),
+            (28, 0xff0d),
+            (1, 0xff1b),
+            (57, 0x20),
+            (103, 0xff52),
+            (59, 0xffbe),
+            (88, 0xffc9),
+            (56, OPTION_LEFT),
+            (125, COMMAND_LEFT),
+        ] {
+            assert_eq!(keysym(linux), Some(keysym_), "{linux}");
         }
-        assert_eq!(key(125), None, "Command is a modifier");
-        assert_eq!(modifier(30), None);
-    }
-
-    #[test]
-    fn modifiers_carry_their_side() {
-        let left_command = modifier(125).unwrap();
-        let right_shift = modifier(54).unwrap();
-        assert_eq!(left_command.key, 55);
-        assert_eq!(flags([left_command], false), 0x100108);
-        assert_eq!(flags([left_command, right_shift], true), 0x13010c);
-        assert_eq!(flags([], false), NON_COALESCED);
+        assert_eq!(keysym(0), None);
     }
 }

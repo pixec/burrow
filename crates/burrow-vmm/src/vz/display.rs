@@ -1,27 +1,23 @@
-//! A macOS guest's display, the way UTM shows one: the framework's own
-//! `VZVirtualMachineView` of the machine, in a window burrowd owns.
+//! A macOS guest's display, read through Virtualization.framework's own VNC
+//! server ([`super::vnc`]).
 //!
-//! Frames are read back from that window with ScreenCaptureKit and served on
-//! the display socket ([`crate::DISPLAY_UDS`]) as a Linux guest's display
-//! device serves them, so the node reads every display one way. Input
-//! arriving there becomes the AppKit events the view takes from a person,
-//! and a new resolution resizes the view, which the guest follows.
-//!
-//! The window sits below the desktop picture in every space: drawn, so it can
-//! be captured, but never seen. A process may capture its own windows without
-//! the Screen Recording permission, but only from a GUI session, where
-//! [`run_app`] gives AppKit the main thread. Capture stops while that
-//! session's screen is asleep or locked, as WindowServer then draws nothing.
+//! Frames are served on the display socket ([`crate::DISPLAY_UDS`]) as a
+//! Linux guest's display device serves them, so the node reads every display
+//! one way. The server runs for the machine's life, but is asked for frames,
+//! and the frames compared and passed on, only while a client is connected
+//! to the socket, and a little longer in case another follows. Input
+//! arriving on the socket becomes RFB pointer and key events, and a new
+//! resolution reconfigures the machine's display, which the guest follows.
+//! None of it draws on the host's screen, so it works with the screen locked
+//! and needs no Screen Recording permission.
 
-use std::cell::RefCell;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use block2::RcBlock;
 use burrow_display::Rect;
 use burrow_display::gpu::{Format, Mode};
 use burrow_display::input::{
@@ -29,50 +25,23 @@ use burrow_display::input::{
     REL_WHEEL, TABLET_MAX,
 };
 use burrow_display::wire::{self, Decoder, DeviceMessage, HostMessage};
-use dispatch2::{DispatchQueue, DispatchRetained, MainThreadBound};
+use dispatch2::{DispatchQueue, DispatchRetained};
+use objc2::msg_send;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{
-    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-};
-use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
-    NSEventModifierFlags, NSEventType, NSScreen, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
-};
-use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{CGEvent, CGScrollEventUnit, kCGDesktopWindowLevel};
-use objc2_core_media::CMSampleBuffer;
-use objc2_core_media::CMTime;
-use objc2_core_video::{
-    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
-    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
-};
-use objc2_foundation::{
-    NSError, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
-};
-use objc2_screen_capture_kit::{
-    SCContentFilter, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
-};
-use objc2_virtualization::{VZVirtualMachine, VZVirtualMachineView};
+use objc2::runtime::AnyObject;
+use objc2_foundation::{NSError, NSSize};
+use objc2_virtualization::VZVirtualMachine;
 
-use super::keys::{self, KEY_CAPSLOCK, Modifier};
-use super::{OnQueue, dropped, invalid};
+use super::vnc::{self, Piece};
+use super::{OnQueue, keys};
 use crate::DisplaySpec;
 use crate::error::Result;
-
-/// Set once AppKit runs on the main thread, which a display needs.
-static APP: AtomicBool = AtomicBool::new(false);
 
 /// How long a client may leave the device's messages unread before it is
 /// dropped, as with the Linux display device.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long capture may deliver nothing, not even word that nothing
-/// changed, before it is started again.
-const STALL: Duration = Duration::from_secs(3);
-const FRAMES_PER_SECOND: i32 = 60;
+/// How long capture goes on once the last client has gone.
+const LINGER: Duration = Duration::from_secs(3);
 /// Rows compared and reported together, and the most rectangles one damage
 /// notice carries.
 const BAND: u32 = 16;
@@ -80,119 +49,74 @@ const MAX_DAMAGE: usize = 32;
 /// The least time between two batches of key events. The guest drops keys
 /// that arrive faster than a keyboard sends them.
 const KEY_GAP: Duration = Duration::from_millis(8);
-
-/// Runs `daemon` on a thread of its own and AppKit on the main thread, when
-/// this process is in a GUI session; otherwise runs `daemon` alone, and a
-/// macOS guest can have no display. Exits with `daemon`'s code.
-pub fn run_app(daemon: impl FnOnce() -> i32 + Send + 'static) -> ! {
-    let Some(mtm) = MainThreadMarker::new().filter(|_| has_gui_session()) else {
-        std::process::exit(daemon())
-    };
-    // The daemon's futures were laid out for the main thread's stack.
-    let spawned = std::thread::Builder::new()
-        .name("burrowd".into())
-        .stack_size(16 << 20)
-        .spawn(move || std::process::exit(daemon()));
-    if let Err(err) = spawned {
-        eprintln!("cannot start the daemon's thread: {err}");
-        std::process::exit(1);
-    }
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    APP.store(true, Ordering::Release);
-    app.run();
-    std::process::exit(0)
-}
-
-/// Whether this process can reach a WindowServer session, as a LaunchAgent
-/// or a Terminal in a logged-in user's session can and a LaunchDaemon
-/// cannot.
-fn has_gui_session() -> bool {
-    objc2_core_graphics::CGSessionCopyCurrentDictionary().is_some()
-}
-
-/// A running capture, and the sink it delivers frames to. Both take calls
-/// from any thread.
-struct Capture {
-    stream: Retained<SCStream>,
-    _sink: Retained<Sink>,
-}
-
-// SAFETY: see above.
-unsafe impl Send for Capture {}
+/// How long a new capture waits for the guest's frame, asking for it again
+/// this often, before it takes the server's frame as it is.
+const WARM_UP: Duration = Duration::from_secs(15);
+const WARM_UP_POLL: Duration = Duration::from_millis(200);
+/// RFB's wheel buttons: up, down, left and right.
+const WHEEL_UP: u8 = 1 << 3;
+const WHEEL_DOWN: u8 = 1 << 4;
+const WHEEL_LEFT: u8 = 1 << 5;
+const WHEEL_RIGHT: u8 = 1 << 6;
 
 /// The display of one running machine.
 pub(super) struct Display {
     shared: Arc<Shared>,
-    /// Goes with its last holder, on the main thread.
-    _screen: Arc<MainThreadBound<Screen>>,
     socket: PathBuf,
     accept: tokio::task::JoinHandle<()>,
 }
 
 impl Display {
-    /// Shows `vm` in a window of `display`'s size, captures it and serves it
-    /// on `socket`.
-    pub async fn open(
+    /// Serves the display of `vm`, a machine on `queue`, on `socket`, at
+    /// `display`'s size until a client asks for another.
+    pub fn open(
         vm: OnQueue<Retained<VZVirtualMachine>>,
+        queue: DispatchRetained<DispatchQueue>,
         display: DisplaySpec,
         socket: &Path,
         vm_id: &str,
     ) -> Result<Self> {
-        if !APP.load(Ordering::Acquire) {
-            return Err(invalid(
-                "a macOS guest's display needs burrowd running in a logged-in user's GUI session",
-            ));
-        }
-        let size = (display.width, display.height);
-        let (screen, window_id) = on_main(move |mtm| {
-            let screen = Screen::new(mtm, vm.get(), size);
-            let window_id = screen.window.windowNumber() as u32;
-            (Arc::new(MainThreadBound::new(screen, mtm)), window_id)
-        })
-        .await?;
+        let server = vnc::Server::start(&vm, &queue)?;
+        let (mut keeper, _, _) = vnc::connect(&server)?;
         let shared = Arc::new(Shared {
             vm_id: vm_id.to_string(),
-            window_id,
-            started: Instant::now(),
-            last_sample: AtomicU64::new(0),
-            is_stalled: AtomicBool::new(false),
-            is_closed: AtomicBool::new(false),
+            keeper: keeper.connection()?,
+            server,
+            vm,
+            queue,
             is_scroll_inverted: AtomicBool::new(true),
+            generation: AtomicU64::new(0),
             state: Mutex::new(State {
-                size,
+                size: (display.width, display.height),
                 frame: None,
                 client: None,
                 next_client: 0,
+                capture: None,
+                pointer: Pointer::default(),
+                last_key: Instant::now(),
             }),
-            capture: Mutex::new(None),
-            queue: DispatchQueue::new(&format!("burrow.vz.display.{vm_id}"), None),
         });
+        std::thread::Builder::new()
+            .name("vz-display-keeper".into())
+            .spawn(move || while keeper.next(|_| {}).is_ok() {})?;
         let _ = std::fs::remove_file(socket);
         let listener = tokio::net::UnixListener::bind(socket)?;
         let accept = {
             let shared = Arc::clone(&shared);
-            let screen = Arc::clone(&screen);
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let connected = stream
                         .into_std()
                         .and_then(|stream| stream.set_nonblocking(false).map(|()| stream))
-                        .and_then(|stream| shared.connect(stream, &screen));
+                        .and_then(|stream| shared.connect(stream));
                     if let Err(err) = connected {
                         tracing::debug!(vm_id = shared.vm_id, %err, "display client refused");
                     }
                 }
             })
         };
-        shared.start_capture();
-        let watched = Arc::downgrade(&shared);
-        std::thread::Builder::new()
-            .name("vz-display-watch".into())
-            .spawn(move || watch(watched))?;
         Ok(Self {
             shared,
-            _screen: screen,
             socket: socket.to_path_buf(),
             accept,
         })
@@ -211,79 +135,44 @@ impl Display {
 
 impl Drop for Display {
     fn drop(&mut self) {
-        self.shared.is_closed.store(true, Ordering::Release);
         self.accept.abort();
-        self.shared.stop_capture();
-        if let Some(client) = self.shared.state.lock().unwrap().client.take() {
+        let _ = self.shared.keeper.shutdown(std::net::Shutdown::Both);
+        let mut state = self.shared.state.lock().unwrap();
+        if let Some(client) = state.client.take() {
             let _ = client.stream.shutdown(std::net::Shutdown::Both);
         }
+        state.capture = None;
+        drop(state);
         let _ = std::fs::remove_file(&self.socket);
-    }
-}
-
-/// Runs `f` on the main thread and waits for it.
-async fn on_main<R: Send + 'static>(
-    f: impl FnOnce(MainThreadMarker) -> R + Send + 'static,
-) -> Result<R> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    DispatchQueue::main().exec_async(move || {
-        // SAFETY: the main queue runs on the main thread.
-        let _ = tx.send(f(unsafe { MainThreadMarker::new_unchecked() }));
-    });
-    rx.await.map_err(|_| dropped())
-}
-
-/// Starts capture again whenever it has delivered nothing for [`STALL`],
-/// until the display closes.
-fn watch(shared: Weak<Shared>) {
-    loop {
-        std::thread::sleep(Duration::from_secs(1));
-        let Some(shared) = shared.upgrade() else {
-            return;
-        };
-        if shared.is_closed.load(Ordering::Acquire) {
-            return;
-        }
-        let quiet = shared.now_ms() - shared.last_sample.load(Ordering::Acquire);
-        if quiet < STALL.as_millis() as u64 {
-            continue;
-        }
-        if !shared.is_stalled.swap(true, Ordering::AcqRel) {
-            tracing::warn!(
-                vm_id = shared.vm_id,
-                "the display's capture delivers nothing; is the screen asleep or locked? \
-                 restarting it until it does"
-            );
-        }
-        shared.last_sample.store(shared.now_ms(), Ordering::Release);
-        shared.stop_capture();
-        shared.start_capture();
     }
 }
 
 struct Shared {
     vm_id: String,
-    window_id: u32,
-    started: Instant,
-    /// When capture last delivered anything, in ms since `started`.
-    last_sample: AtomicU64,
-    is_stalled: AtomicBool,
-    is_closed: AtomicBool,
+    /// A connection held for the machine's life, which asks for nothing:
+    /// the server keeps the guest's frame only while a client is connected,
+    /// and a server the guest's frame has not reached shows a stand-in.
+    keeper: std::net::TcpStream,
+    server: vnc::Server,
+    vm: OnQueue<Retained<VZVirtualMachine>>,
+    queue: DispatchRetained<DispatchQueue>,
     /// Whether the guest turns the wheel around, as macOS's natural
     /// scrolling does, which is on unless the guest's user turned it off.
     is_scroll_inverted: AtomicBool,
+    /// Counts clients, so that a late stop leaves a newer capture alone.
+    generation: AtomicU64,
     state: Mutex<State>,
-    capture: Mutex<Option<Capture>>,
-    /// Where frames arrive.
-    queue: DispatchRetained<DispatchQueue>,
 }
 
 struct State {
-    /// The resolution the view was last given.
+    /// The resolution the guest was last offered.
     size: (u32, u32),
     frame: Option<Shm>,
     client: Option<Client>,
     next_client: u64,
+    capture: Option<Capture>,
+    pointer: Pointer,
+    last_key: Instant,
 }
 
 struct Client {
@@ -292,18 +181,38 @@ struct Client {
     is_subscribed: bool,
 }
 
-impl Shared {
-    fn now_ms(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
-    }
+/// A connection to the server that asks for frames, while the display is
+/// watched.
+struct Capture {
+    writer: vnc::Writer,
+    /// The server's framebuffer size.
+    size: (u32, u32),
+    since: Instant,
+    /// Whether clients are told of the frame yet. A frame of a size other
+    /// than the guest was offered may be the server's stand-in, and is
+    /// waited past for a while.
+    is_ready: bool,
+    connection: std::net::TcpStream,
+}
 
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.connection.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Pointer {
+    /// In tablet units.
+    x: i32,
+    y: i32,
+    buttons: u8,
+}
+
+impl Shared {
     /// Takes a new client in place of the last, which the device serves one
-    /// of at a time.
-    fn connect(
-        self: &Arc<Self>,
-        stream: UnixStream,
-        screen: &Arc<MainThreadBound<Screen>>,
-    ) -> std::io::Result<()> {
+    /// of at a time, and captures for it.
+    fn connect(self: &Arc<Self>, stream: UnixStream) -> std::io::Result<()> {
         stream.set_write_timeout(Some(SEND_TIMEOUT))?;
         let reader = stream.try_clone()?;
         let id = {
@@ -324,35 +233,34 @@ impl Shared {
             }) {
                 let _ = old.stream.shutdown(std::net::Shutdown::Both);
             }
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            if state.capture.is_none() {
+                self.start_capture(&mut state)?;
+            }
             id
         };
         let shared = Arc::clone(self);
-        let screen = Arc::clone(screen);
         std::thread::Builder::new()
             .name("vz-display-client".into())
             .spawn(move || {
-                if let Err(err) = shared.serve(reader, id, &screen) {
+                if let Err(err) = shared.serve(reader, id) {
                     tracing::debug!(vm_id = shared.vm_id, %err, "display client left");
                 }
                 let mut state = shared.state.lock().unwrap();
                 if state.client.as_ref().is_some_and(|client| client.id == id) {
                     state.client = None;
+                    drop(state);
+                    shared.stop_capture_later();
                 }
             })?;
         Ok(())
     }
 
-    fn serve(
-        self: &Arc<Self>,
-        mut stream: UnixStream,
-        id: u64,
-        screen: &Arc<MainThreadBound<Screen>>,
-    ) -> std::io::Result<()> {
+    fn serve(self: &Arc<Self>, mut stream: UnixStream, id: u64) -> std::io::Result<()> {
         use std::io::Read as _;
 
         let mut decoder = Decoder::default();
         let mut buf = [0u8; 16 * 1024];
-        let mut last_key = Instant::now();
         loop {
             let n = stream.read(&mut buf)?;
             if n == 0 {
@@ -366,292 +274,298 @@ impl Shared {
                 match message {
                     HostMessage::Subscribe => self.subscribe(id, true),
                     HostMessage::Unsubscribe => self.subscribe(id, false),
-                    HostMessage::Resize { width, height } => self.resize(width, height, screen),
-                    HostMessage::Input(events) => {
-                        if events.iter().any(|event| event.kind == EV_KEY) {
-                            std::thread::sleep(KEY_GAP.saturating_sub(last_key.elapsed()));
-                            last_key = Instant::now();
+                    HostMessage::Resize { width, height } => {
+                        if burrow_display::is_valid_mode(width, height) {
+                            self.state.lock().unwrap().size = (width, height);
+                            self.reconfigure((width, height));
                         }
-                        let screen = Arc::clone(screen);
-                        let is_inverted = self.is_scroll_inverted.load(Ordering::Acquire);
-                        DispatchQueue::main().exec_async(move || {
-                            // SAFETY: the main queue runs on the main thread.
-                            let mtm = unsafe { MainThreadMarker::new_unchecked() };
-                            screen.get(mtm).input(&events, is_inverted);
-                        });
                     }
+                    HostMessage::Input(events) => self.input(&events),
                 }
             }
         }
     }
 
     /// Starts or stops sending client `id` frames, starting from the whole
-    /// of the current one.
+    /// of the current one once there is one.
     fn subscribe(&self, id: u64, is_subscribed: bool) {
         let mut state = self.state.lock().unwrap();
         let state = &mut *state;
+        let is_ready = state
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.is_ready);
         let Some(client) = state.client.as_mut().filter(|client| client.id == id) else {
             return;
         };
         client.is_subscribed = is_subscribed;
-        if let (true, Some(frame)) = (is_subscribed, &state.frame)
+        if let (true, true, Some(frame)) = (is_subscribed, is_ready, &state.frame)
             && frame.send_mode(&client.stream).is_err()
         {
             state.client = None;
         }
     }
 
-    /// Gives the view, and so the guest, a new resolution, and captures at it.
-    fn resize(self: &Arc<Self>, width: u32, height: u32, screen: &Arc<MainThreadBound<Screen>>) {
-        if !burrow_display::is_valid_mode(width, height) {
-            return;
-        }
-        self.state.lock().unwrap().size = (width, height);
-        let screen = Arc::clone(screen);
-        let shared = Arc::clone(self);
-        DispatchQueue::main().exec_async(move || {
-            // SAFETY: the main queue runs on the main thread.
-            let mtm = unsafe { MainThreadMarker::new_unchecked() };
-            screen.get(mtm).resize((width, height));
-            if let Some(capture) = shared.capture.lock().unwrap().as_ref() {
-                let config = configuration((width, height));
-                unsafe {
-                    capture
-                        .stream
-                        .updateConfiguration_completionHandler(&config, None)
-                };
-            }
-        });
-    }
-
-    /// Finds the window among this process's own and starts capturing it.
-    fn start_capture(self: &Arc<Self>) {
-        let shared = Arc::downgrade(self);
-        let found = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
-            let Some(shared) = shared.upgrade() else {
-                return;
-            };
-            let Some(content) = (unsafe { content.as_ref() }) else {
-                let err = unsafe { err.as_ref() }.map(|err| err.localizedDescription().to_string());
-                tracing::warn!(
-                    vm_id = shared.vm_id,
-                    ?err,
-                    "cannot list this process's windows"
-                );
-                return;
-            };
-            let windows = unsafe { content.windows() };
-            match windows
-                .iter()
-                .find(|window| unsafe { window.windowID() } == shared.window_id)
-            {
-                Some(window) => shared.capture(&window),
-                None => tracing::warn!(
-                    vm_id = shared.vm_id,
-                    "the display's window is not among this process's capturable windows"
-                ),
-            }
-        });
-        unsafe {
-            SCShareableContent::getCurrentProcessShareableContentWithCompletionHandler(&found)
-        };
-    }
-
-    fn capture(self: &Arc<Self>, window: &SCWindow) {
-        if self.is_closed.load(Ordering::Acquire) {
-            return;
-        }
-        let size = self.state.lock().unwrap().size;
-        let sink = Sink::new(Arc::downgrade(self));
-        let started = unsafe {
-            let filter =
-                SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), window);
-            let stream = SCStream::initWithFilter_configuration_delegate(
-                SCStream::alloc(),
-                &filter,
-                &configuration(size),
-                None,
-            );
-            stream
-                .addStreamOutput_type_sampleHandlerQueue_error(
-                    ProtocolObject::from_ref(&*sink),
-                    SCStreamOutputType::Screen,
-                    Some(&self.queue),
-                )
-                .map(|()| stream)
-        };
-        let stream = match started {
-            Ok(stream) => stream,
-            Err(err) => {
-                tracing::warn!(vm_id = self.vm_id, err = %err.localizedDescription(), "cannot capture the display");
-                return;
-            }
-        };
+    /// Asks the machine's display for a new resolution, which the guest
+    /// adopts.
+    fn reconfigure(&self, (width, height): (u32, u32)) {
+        let vm = OnQueue(self.vm.get().clone());
         let vm_id = self.vm_id.clone();
-        let done = RcBlock::new(move |err: *mut NSError| {
-            if let Some(err) = unsafe { err.as_ref() } {
-                tracing::warn!(vm_id, err = %err.localizedDescription(), "the display's capture did not start");
+        self.queue.exec_async(move || unsafe {
+            let devices: Retained<AnyObject> = msg_send![&**vm.get(), graphicsDevices];
+            let Some(device): Option<Retained<AnyObject>> = msg_send![&devices, firstObject]
+            else {
+                return;
+            };
+            let displays: Retained<AnyObject> = msg_send![&device, displays];
+            let Some(display): Option<Retained<AnyObject>> = msg_send![&displays, firstObject]
+            else {
+                return;
+            };
+            let size = NSSize::new(f64::from(width), f64::from(height));
+            let done: std::result::Result<(), Retained<NSError>> =
+                msg_send![&display, reconfigureWithSizeInPixels: size, error: _];
+            if let Err(err) = done {
+                tracing::warn!(vm_id, err = %err.localizedDescription(), width, height, "the guest's display was not resized");
             }
         });
-        unsafe { stream.startCaptureWithCompletionHandler(Some(&done)) };
-        let old = self.capture.lock().unwrap().replace(Capture {
-            stream,
-            _sink: sink,
+    }
+
+    /// Connects for frames, asks for the whole of one, and reads them on a
+    /// thread of its own until the capture is dropped.
+    fn start_capture(self: &Arc<Self>, state: &mut State) -> std::io::Result<()> {
+        let (reader, mut writer, size) = vnc::connect(&self.server)?;
+        writer.request(false, size)?;
+        state.capture = Some(Capture {
+            writer,
+            size,
+            since: Instant::now(),
+            is_ready: false,
+            connection: reader.connection()?,
         });
-        if let Some(old) = old {
-            unsafe { old.stream.stopCaptureWithCompletionHandler(None) };
-        }
-        if self.is_closed.load(Ordering::Acquire) {
-            self.stop_capture();
-        }
+        tracing::debug!(vm_id = self.vm_id, "display capture started");
+        let shared = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("vz-display-capture".into())
+            .spawn(move || {
+                if let Err(err) = shared.capture(reader) {
+                    tracing::debug!(vm_id = shared.vm_id, %err, "display capture ended");
+                }
+            })?;
+        Ok(())
     }
 
-    fn stop_capture(&self) {
-        if let Some(capture) = self.capture.lock().unwrap().take() {
-            unsafe { capture.stream.stopCaptureWithCompletionHandler(None) };
-        }
-    }
-
-    /// One delivery from capture: a frame, or word that nothing changed.
-    fn sample(&self, buffer: &CMSampleBuffer) {
-        self.last_sample.store(self.now_ms(), Ordering::Release);
-        if self.is_stalled.swap(false, Ordering::AcqRel) {
-            tracing::info!(vm_id = self.vm_id, "the display's capture delivers again");
-        }
-        if frame_status(buffer) != Some(SCFrameStatus::Complete) {
-            return;
-        }
-        let Some(pixels) = (unsafe { buffer.image_buffer() }) else {
-            return;
-        };
-        let flags = CVPixelBufferLockFlags::ReadOnly;
-        if unsafe { CVPixelBufferLockBaseAddress(&pixels, flags) } != 0 {
-            return;
-        }
-        let base = CVPixelBufferGetBaseAddress(&pixels)
-            .cast::<u8>()
-            .cast_const();
-        if !base.is_null() {
-            self.take(
-                base,
-                CVPixelBufferGetBytesPerRow(&pixels),
-                CVPixelBufferGetWidth(&pixels) as u32,
-                CVPixelBufferGetHeight(&pixels) as u32,
-            );
-        }
-        unsafe { CVPixelBufferUnlockBaseAddress(&pixels, flags) };
-    }
-
-    /// Copies a captured frame of `width` x `height` pixels, `row` bytes
-    /// apart from `base`, and tells the client what changed.
-    fn take(&self, base: *const u8, row: usize, width: u32, height: u32) {
-        if width == 0 || height == 0 || row < width as usize * 4 {
-            return;
-        }
-        // SAFETY: the locked pixel buffer holds `height` rows of `row` bytes.
-        let pixels = unsafe { std::slice::from_raw_parts(base, row * height as usize) };
-        let mut state = self.state.lock().unwrap();
-        let state = &mut *state;
-        let is_new = state
-            .frame
-            .as_ref()
-            .is_none_or(|frame| (frame.mode.width, frame.mode.height) != (width, height));
-        if is_new {
-            match Shm::new(width, height) {
-                Ok(frame) => state.frame = Some(frame),
-                Err(err) => {
-                    tracing::warn!(vm_id = self.vm_id, %err, "cannot hold the display's frame");
+    /// Keeps the frame current from the server and tells the client what
+    /// changed, asking for more after each update.
+    fn capture(self: &Arc<Self>, mut reader: vnc::Reader) -> std::io::Result<()> {
+        loop {
+            let is_warming = {
+                let state = self.state.lock().unwrap();
+                state
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| !capture.is_ready)
+            };
+            reader.set_timeout(is_warming.then_some(WARM_UP_POLL));
+            let mut damage = Vec::new();
+            let mut is_new = false;
+            let read = reader.next(|piece| {
+                let mut state = self.state.lock().unwrap();
+                let state = &mut *state;
+                let Some(capture) = state.capture.as_mut() else {
                     return;
+                };
+                if let Piece::Size(width, height) = piece {
+                    capture.size = (width, height);
+                }
+                let (width, height) = capture.size;
+                if state
+                    .frame
+                    .as_ref()
+                    .is_none_or(|frame| (frame.mode.width, frame.mode.height) != (width, height))
+                {
+                    is_new = true;
+                    match Shm::new(width, height) {
+                        Ok(frame) => state.frame = Some(frame),
+                        Err(err) => {
+                            tracing::warn!(%err, "cannot hold the display's frame");
+                            state.frame = None;
+                        }
+                    }
+                }
+                if let (Piece::Pixels(rect, pixels), Some(frame)) = (piece, state.frame.as_mut()) {
+                    for changed in frame.update(rect, pixels) {
+                        burrow_display::add_damage(&mut damage, changed, MAX_DAMAGE);
+                    }
+                }
+            });
+            let is_update = match read {
+                Ok(is_update) => is_update,
+                Err(err) if is_warming && is_timeout(&err) => false,
+                Err(err) => return Err(err),
+            };
+            let mut state = self.state.lock().unwrap();
+            let state = &mut *state;
+            let wanted = state.size;
+            let Some(capture) = state.capture.as_mut() else {
+                return Ok(());
+            };
+            if !capture.is_ready {
+                if capture.size != wanted && capture.since.elapsed() < WARM_UP {
+                    capture.writer.request(false, capture.size)?;
+                    continue;
+                }
+                tracing::debug!(
+                    vm_id = self.vm_id,
+                    waited_ms = capture.since.elapsed().as_millis() as u64,
+                    width = capture.size.0,
+                    height = capture.size.1,
+                    "the display's capture has the guest's frame"
+                );
+                capture.is_ready = true;
+                is_new = true;
+                if capture.size != wanted {
+                    self.reconfigure(wanted);
                 }
             }
-        }
-        let frame = state.frame.as_mut().expect("set above");
-        let damage = frame.update(pixels, row);
-        let Some(client) = state.client.as_ref().filter(|client| client.is_subscribed) else {
-            return;
-        };
-        let sent = match is_new {
-            true => frame.send_mode(&client.stream),
-            false if damage.is_empty() => Ok(()),
-            false => send(&client.stream, &DeviceMessage::Damage(damage)),
-        };
-        if sent.is_err() {
-            state.client = None;
+            if !is_update && !is_new {
+                continue;
+            }
+            capture.writer.request(true, capture.size)?;
+            let (Some(frame), Some(client)) = (
+                state.frame.as_ref(),
+                state.client.as_ref().filter(|client| client.is_subscribed),
+            ) else {
+                continue;
+            };
+            let sent = match is_new {
+                true => frame.send_mode(&client.stream),
+                false if damage.is_empty() => Ok(()),
+                false => send(&client.stream, &DeviceMessage::Damage(damage)),
+            };
+            if sent.is_err() {
+                state.client = None;
+            }
         }
     }
+
+    /// Stops capturing a while after the last client went, unless another
+    /// came meanwhile.
+    fn stop_capture_later(self: &Arc<Self>) {
+        let generation = self.generation.load(Ordering::Acquire);
+        let shared = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("vz-display-linger".into())
+            .spawn(move || {
+                std::thread::sleep(LINGER);
+                if shared.generation.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                let mut state = shared.state.lock().unwrap();
+                if state.client.is_none() && state.capture.take().is_some() {
+                    tracing::debug!(vm_id = shared.vm_id, "display capture stopped");
+                }
+            });
+    }
+
+    /// Sends `events` to the guest as RFB input, turning the wheel around
+    /// for a guest that turns it around itself, so that it scrolls as a
+    /// Linux guest would.
+    fn input(&self, events: &[InputEvent]) {
+        let is_inverted = self.is_scroll_inverted.load(Ordering::Acquire);
+        let mut state = self.state.lock().unwrap();
+        let state = &mut *state;
+        let Some(capture) = state.capture.as_mut() else {
+            return;
+        };
+        if events.iter().any(|event| event.kind == EV_KEY) {
+            std::thread::sleep(KEY_GAP.saturating_sub(state.last_key.elapsed()));
+            state.last_key = Instant::now();
+        }
+        if let Err(err) = send_input(capture, &mut state.pointer, events, is_inverted) {
+            tracing::debug!(vm_id = self.vm_id, %err, "display input was not sent");
+        }
+    }
+}
+
+fn send_input(
+    capture: &mut Capture,
+    pointer: &mut Pointer,
+    events: &[InputEvent],
+    is_inverted: bool,
+) -> std::io::Result<()> {
+    let (width, height) = capture.size;
+    let writer = &mut capture.writer;
+    let along = |at: i32, size: u32| {
+        (i64::from(at.clamp(0, TABLET_MAX)) * i64::from(size.saturating_sub(1))
+            / i64::from(TABLET_MAX)) as u16
+    };
+    let mut moved = false;
+    for event in events {
+        let held = *pointer;
+        let (x, y) = (along(held.x, width), along(held.y, height));
+        match (event.kind, event.code) {
+            (EV_ABS, ABS_X) => {
+                pointer.x = event.value;
+                moved = true;
+            }
+            (EV_ABS, ABS_Y) => {
+                pointer.y = event.value;
+                moved = true;
+            }
+            (EV_KEY, BTN_LEFT | BTN_MIDDLE | BTN_RIGHT) => {
+                let bit = match event.code {
+                    BTN_LEFT => 1,
+                    BTN_MIDDLE => 2,
+                    _ => 4,
+                };
+                match event.value != 0 {
+                    true => pointer.buttons |= bit,
+                    false => pointer.buttons &= !bit,
+                }
+                writer.pointer(pointer.buttons, x, y)?;
+                moved = false;
+            }
+            (EV_KEY, code) => {
+                if let Some(keysym) = keys::keysym(code) {
+                    writer.key(event.value != 0, keysym)?;
+                }
+            }
+            (EV_REL, REL_WHEEL | REL_HWHEEL) => {
+                let value = match is_inverted {
+                    true => -event.value,
+                    false => event.value,
+                };
+                let button = match (event.code, value > 0) {
+                    (REL_WHEEL, true) => WHEEL_UP,
+                    (REL_WHEEL, false) => WHEEL_DOWN,
+                    (_, true) => WHEEL_RIGHT,
+                    (_, false) => WHEEL_LEFT,
+                };
+                for _ in 0..value.unsigned_abs() {
+                    writer.pointer(held.buttons | button, x, y)?;
+                    writer.pointer(held.buttons, x, y)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    if moved {
+        let held = *pointer;
+        writer.pointer(held.buttons, along(held.x, width), along(held.y, height))?;
+    }
+    Ok(())
+}
+
+fn is_timeout(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
 }
 
 fn send(stream: &UnixStream, message: &DeviceMessage) -> std::io::Result<()> {
     burrow_display::fdpass::send(stream, &wire::encode(message), None)
-}
-
-/// What capture is asked for: frames of the view at `size` pixels, as BGRA,
-/// without the host's cursor; the guest draws its own into the frame.
-fn configuration((width, height): (u32, u32)) -> Retained<SCStreamConfiguration> {
-    unsafe {
-        let config = SCStreamConfiguration::new();
-        config.setWidth(width as usize);
-        config.setHeight(height as usize);
-        config.setPixelFormat(kCVPixelFormatType_32BGRA);
-        config.setMinimumFrameInterval(CMTime::new(1, FRAMES_PER_SECOND));
-        config.setShowsCursor(false);
-        config.setQueueDepth(4);
-        config
-    }
-}
-
-/// The frame's `SCFrameStatus`, from its attachments.
-fn frame_status(buffer: &CMSampleBuffer) -> Option<SCFrameStatus> {
-    let attachments = unsafe { buffer.sample_attachments_array(false) }?;
-    // SAFETY: a CFArray of CFDictionary is toll-free bridged to NSArray of
-    // NSDictionary.
-    unsafe {
-        let array: *const AnyObject =
-            (&*attachments as *const objc2_core_foundation::CFArray).cast();
-        let first: Option<Retained<AnyObject>> = msg_send![&*array, firstObject];
-        let status: Option<Retained<AnyObject>> =
-            msg_send![&*first?, objectForKey: SCStreamFrameInfoStatus];
-        let status: isize = msg_send![&*status?, integerValue];
-        Some(SCFrameStatus(status))
-    }
-}
-
-struct SinkIvars {
-    shared: Weak<Shared>,
-}
-
-define_class!(
-    // SAFETY: NSObject has no subclassing requirements and Sink has no Drop.
-    #[unsafe(super(NSObject))]
-    #[name = "BurrowVzDisplayFrames"]
-    #[ivars = SinkIvars]
-    struct Sink;
-
-    unsafe impl NSObjectProtocol for Sink {}
-
-    unsafe impl SCStreamOutput for Sink {
-        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
-        unsafe fn did_output(
-            &self,
-            _stream: &SCStream,
-            buffer: &CMSampleBuffer,
-            kind: SCStreamOutputType,
-        ) {
-            if kind != SCStreamOutputType::Screen {
-                return;
-            }
-            if let Some(shared) = self.ivars().shared.upgrade() {
-                shared.sample(buffer);
-            }
-        }
-    }
-);
-
-impl Sink {
-    fn new(shared: Weak<Shared>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(SinkIvars { shared });
-        unsafe { msg_send![super(this), init] }
-    }
 }
 
 /// The frame a client maps: shared memory it reads after each damage
@@ -728,24 +642,31 @@ impl Shm {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 
-    /// Copies in the rows of `src`, `row` bytes apart, that differ from the
-    /// frame, and returns where they differ.
-    fn update(&mut self, src: &[u8], row: usize) -> Vec<Rect> {
+    /// Copies in the rows of `rect`, whose pixels are `src`, that differ
+    /// from the frame, and returns where they differ.
+    fn update(&mut self, rect: Rect, src: &[u8]) -> Vec<Rect> {
         let Mode { width, height, .. } = self.mode;
-        let stride = width as usize * 4;
-        let dst = self.pixels();
         let mut damage = Vec::new();
-        for top in (0..height).step_by(BAND as usize) {
-            let bottom = (top + BAND).min(height);
+        if rect.x >= width || rect.y >= height {
+            return damage;
+        }
+        let (left, right) = (rect.x, (rect.x + rect.width).min(width));
+        let bottom_edge = (rect.y + rect.height).min(height);
+        let (stride, row) = (width as usize * 4, rect.width as usize * 4);
+        let span_bytes = (right - left) as usize * 4;
+        let dst = self.pixels();
+        let mut top = rect.y;
+        while top < bottom_edge {
+            let bottom = (top + BAND).min(bottom_edge);
             let mut span: Option<(usize, usize)> = None;
             for y in top..bottom {
-                let from = &src[y as usize * row..][..stride];
-                let to = &mut dst[y as usize * stride..][..stride];
+                let from = &src[(y - rect.y) as usize * row..][..span_bytes];
+                let to = &mut dst[y as usize * stride + left as usize * 4..][..span_bytes];
                 if from == to {
                     continue;
                 }
                 let first = from.iter().zip(&*to).position(|(a, b)| a != b).unwrap_or(0);
-                let last = stride
+                let last = span_bytes
                     - from
                         .iter()
                         .rev()
@@ -753,19 +674,20 @@ impl Shm {
                         .position(|(a, b)| a != b)
                         .unwrap_or(0);
                 span = Some(match span {
-                    Some((left, right)) => (left.min(first), right.max(last)),
+                    Some((l, r)) => (l.min(first), r.max(last)),
                     None => (first, last),
                 });
                 to.copy_from_slice(from);
             }
-            if let Some((left, right)) = span {
-                let (left, right) = (left / 4, right.div_ceil(4));
+            if let Some((l, r)) = span {
+                let (l, r) = (l as u32 / 4, (r as u32).div_ceil(4));
                 burrow_display::add_damage(
                     &mut damage,
-                    Rect::new(left as u32, top, (right - left) as u32, bottom - top),
+                    Rect::new(left + l, top, r - l, bottom - top),
                     MAX_DAMAGE,
                 );
             }
+            top = bottom;
         }
         damage
     }
@@ -786,318 +708,22 @@ impl Drop for Shm {
     }
 }
 
-/// The window and view, on the main thread, and the input held down in it.
-struct Screen {
-    window: Retained<NSWindow>,
-    view: Retained<VZVirtualMachineView>,
-    input: RefCell<Held>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[derive(Default)]
-struct Held {
-    /// The pointer, in tablet units.
-    x: i32,
-    y: i32,
-    /// Left, right and middle, by bit.
-    buttons: u8,
-    modifiers: Vec<Modifier>,
-    is_caps_locked: bool,
-}
-
-impl Screen {
-    fn new(mtm: MainThreadMarker, vm: &VZVirtualMachine, size: (u32, u32)) -> Self {
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 480.0)),
-                NSWindowStyleMask::Borderless,
-                NSBackingStoreType::Buffered,
-                false,
-            )
-        };
-        unsafe { window.setReleasedWhenClosed(false) };
-        window.setLevel(kCGDesktopWindowLevel as isize - 1);
-        window.setIgnoresMouseEvents(true);
-        window.setHasShadow(false);
-        window.setExcludedFromWindowsMenu(true);
-        window.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle
-                | NSWindowCollectionBehavior::FullScreenNone,
+    /// Only the rows and columns of a rectangle that differ from the frame
+    /// are damage, and a rectangle sent again unchanged is none.
+    #[test]
+    fn a_rectangle_damages_only_what_changed() {
+        let mut frame = Shm::new(64, 64).unwrap();
+        let mut pixels = vec![0u8; 32 * 32 * 4];
+        assert!(frame.update(Rect::new(8, 8, 32, 32), &pixels).is_empty());
+        pixels[(5 * 32 + 3) * 4] = 7;
+        assert_eq!(
+            frame.update(Rect::new(8, 8, 32, 32), &pixels),
+            [Rect::new(11, 8, 1, 16)]
         );
-        let view = unsafe { VZVirtualMachineView::new(mtm) };
-        unsafe {
-            view.setCapturesSystemKeys(true);
-            view.setAutomaticallyReconfiguresDisplay(true);
-            view.setVirtualMachine(Some(vm));
-        }
-        window.setContentView(Some(&view));
-        window.makeFirstResponder(Some(&view));
-        let screen = Self {
-            window,
-            view,
-            input: RefCell::default(),
-        };
-        screen.resize(size);
-        screen.window.orderFrontRegardless();
-        // The view passes the wheel on only while it holds the pointer,
-        // which a person's pointer gives it by entering.
-        let entered = unsafe {
-            NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
-                NSEventType::MouseEntered,
-                screen.location(),
-                screen.flags(),
-                uptime(),
-                screen.window.windowNumber(),
-                None,
-                0,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        if let Some(entered) = entered {
-            screen.view.mouseEntered(&entered);
-        }
-        screen
+        assert!(frame.update(Rect::new(8, 8, 32, 32), &pixels).is_empty());
     }
-
-    /// Sizes the view so that it is `size` pixels on the screen it is on.
-    fn resize(&self, (width, height): (u32, u32)) {
-        let scale = self.window.backingScaleFactor().max(1.0);
-        self.window.setContentSize(NSSize::new(
-            f64::from(width) / scale,
-            f64::from(height) / scale,
-        ));
-        self.window.setFrameOrigin(NSPoint::new(0.0, 0.0));
-    }
-
-    /// Takes `events`, turning the wheel around for a guest that turns it
-    /// around itself, so that it scrolls as a Linux guest would.
-    fn input(&self, events: &[InputEvent], is_scroll_inverted: bool) {
-        let wheel = match is_scroll_inverted {
-            true => -1,
-            false => 1,
-        };
-        let mut moved = false;
-        for event in events {
-            match (event.kind, event.code) {
-                (EV_ABS, ABS_X) => {
-                    self.input.borrow_mut().x = event.value;
-                    moved = true;
-                }
-                (EV_ABS, ABS_Y) => {
-                    self.input.borrow_mut().y = event.value;
-                    moved = true;
-                }
-                (EV_KEY, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) => {
-                    if std::mem::take(&mut moved) {
-                        self.pointer_moved();
-                    }
-                    self.button(event.code, event.value != 0);
-                }
-                (EV_KEY, code) => self.key(code, event.value != 0),
-                (EV_REL, REL_WHEEL) => self.scroll(event.value * wheel, 0),
-                (EV_REL, REL_HWHEEL) => self.scroll(0, event.value * wheel),
-                _ => {}
-            }
-        }
-        if moved {
-            self.pointer_moved();
-        }
-    }
-
-    /// The pointer's place in the window, which the view fills.
-    fn location(&self) -> NSPoint {
-        let held = self.input.borrow();
-        let bounds = self.view.bounds();
-        let along =
-            |at: i32, size: f64| f64::from(at.clamp(0, TABLET_MAX)) / f64::from(TABLET_MAX) * size;
-        NSPoint::new(
-            along(held.x, bounds.size.width).min(bounds.size.width - 0.5),
-            (bounds.size.height - along(held.y, bounds.size.height)).max(0.5),
-        )
-    }
-
-    fn mouse(&self, kind: NSEventType) -> Option<Retained<NSEvent>> {
-        let pressure = match kind {
-            NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => 0.0,
-            _ => 1.0,
-        };
-        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            kind,
-            self.location(),
-            self.flags(),
-            uptime(),
-            self.window.windowNumber(),
-            None,
-            0,
-            1,
-            pressure,
-        )
-    }
-
-    fn pointer_moved(&self) {
-        let buttons = self.input.borrow().buttons;
-        let kind = match buttons {
-            b if b & 1 != 0 => NSEventType::LeftMouseDragged,
-            b if b & 2 != 0 => NSEventType::RightMouseDragged,
-            b if b & 4 != 0 => NSEventType::OtherMouseDragged,
-            _ => NSEventType::MouseMoved,
-        };
-        let Some(event) = self.mouse(kind) else {
-            return;
-        };
-        let view = &self.view;
-        match kind {
-            NSEventType::LeftMouseDragged => view.mouseDragged(&event),
-            NSEventType::RightMouseDragged => view.rightMouseDragged(&event),
-            NSEventType::OtherMouseDragged => view.otherMouseDragged(&event),
-            _ => view.mouseMoved(&event),
-        }
-    }
-
-    fn button(&self, code: u16, is_down: bool) {
-        let bit = match code {
-            BTN_LEFT => 1,
-            BTN_RIGHT => 2,
-            _ => 4,
-        };
-        {
-            let mut held = self.input.borrow_mut();
-            if (held.buttons & bit != 0) == is_down {
-                return;
-            }
-            held.buttons ^= bit;
-        }
-        let kind = match (bit, is_down) {
-            (1, true) => NSEventType::LeftMouseDown,
-            (1, false) => NSEventType::LeftMouseUp,
-            (2, true) => NSEventType::RightMouseDown,
-            (2, false) => NSEventType::RightMouseUp,
-            (_, true) => NSEventType::OtherMouseDown,
-            (_, false) => NSEventType::OtherMouseUp,
-        };
-        let Some(event) = self.mouse(kind) else {
-            return;
-        };
-        let view = &self.view;
-        match kind {
-            NSEventType::LeftMouseDown => view.mouseDown(&event),
-            NSEventType::LeftMouseUp => view.mouseUp(&event),
-            NSEventType::RightMouseDown => view.rightMouseDown(&event),
-            NSEventType::RightMouseUp => view.rightMouseUp(&event),
-            NSEventType::OtherMouseDown => view.otherMouseDown(&event),
-            _ => view.otherMouseUp(&event),
-        }
-    }
-
-    /// Turns the wheel by `vertical` detents up and `horizontal` right.
-    fn scroll(&self, vertical: i32, horizontal: i32) {
-        let Some(scroll) = CGEvent::new_scroll_wheel_event2(
-            None,
-            CGScrollEventUnit::Line,
-            2,
-            vertical,
-            -horizontal,
-            0,
-        ) else {
-            return;
-        };
-        // The view scrolls only where the event says the pointer is, in
-        // global coordinates: from the top of the primary screen, down.
-        let at = self.window.convertPointToScreen(self.location());
-        let top = NSScreen::screens(self.mtm())
-            .firstObject()
-            .map_or(0.0, |primary| primary.frame().size.height);
-        CGEvent::set_location(Some(&scroll), CGPoint::new(at.x, top - at.y));
-        if let Some(event) = NSEvent::eventWithCGEvent(&scroll) {
-            self.view.scrollWheel(&event);
-        }
-    }
-
-    fn mtm(&self) -> MainThreadMarker {
-        MainThreadMarker::from(&*self.window)
-    }
-
-    fn flags(&self) -> NSEventModifierFlags {
-        let held = self.input.borrow();
-        NSEventModifierFlags(keys::flags(
-            held.modifiers.iter().copied(),
-            held.is_caps_locked,
-        ))
-    }
-
-    fn key(&self, code: u16, is_down: bool) {
-        if let Some(modifier) = keys::modifier(code) {
-            {
-                let mut held = self.input.borrow_mut();
-                let at = held.modifiers.iter().position(|m| *m == modifier);
-                match (at, is_down) {
-                    (None, true) => held.modifiers.push(modifier),
-                    (Some(at), false) => drop(held.modifiers.remove(at)),
-                    _ => return,
-                }
-            }
-            self.flags_changed(modifier.key);
-            return;
-        }
-        if code == KEY_CAPSLOCK {
-            if is_down {
-                let mut held = self.input.borrow_mut();
-                held.is_caps_locked = !held.is_caps_locked;
-                drop(held);
-                self.flags_changed(57);
-            }
-            return;
-        }
-        let Some(key) = keys::key(code) else {
-            return;
-        };
-        let kind = match is_down {
-            true => NSEventType::KeyDown,
-            false => NSEventType::KeyUp,
-        };
-        let Some(event) = self.key_event(kind, key) else {
-            return;
-        };
-        match is_down {
-            true => self.view.keyDown(&event),
-            false => self.view.keyUp(&event),
-        }
-    }
-
-    fn flags_changed(&self, key: u16) {
-        if let Some(event) = self.key_event(NSEventType::FlagsChanged, key) {
-            self.view.flagsChanged(&event);
-        }
-    }
-
-    fn key_event(&self, kind: NSEventType, key: u16) -> Option<Retained<NSEvent>> {
-        let none = NSString::new();
-        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            kind,
-            NSPoint::new(0.0, 0.0),
-            self.flags(),
-            uptime(),
-            self.window.windowNumber(),
-            None,
-            &none,
-            &none,
-            false,
-            key,
-        )
-    }
-}
-
-impl Drop for Screen {
-    fn drop(&mut self) {
-        unsafe { self.view.setVirtualMachine(None) };
-        self.window.close();
-    }
-}
-
-/// Seconds since boot, an event's timestamp.
-fn uptime() -> f64 {
-    NSProcessInfo::processInfo().systemUptime()
 }

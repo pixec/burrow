@@ -24,6 +24,7 @@ mod display;
 mod install;
 mod keys;
 mod process;
+mod vnc;
 
 use std::cell::Cell;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -57,7 +58,6 @@ use crate::error::{Error, Result};
 use crate::machine::Machine as _;
 use crate::{Boot, GuestOs, Hypervisor, MachineSpec, VSOCK_UDS};
 
-pub use display::run_app;
 pub use install::{InstallSpec, InstalledImage, install, root_drive};
 
 /// How every disk is attached: host caching left to the framework, and guest
@@ -69,7 +69,8 @@ pub use crate::VZ_SAVE_FILE as SAVE_FILE;
 /// The display device a guest is given. Shown or not, a macOS guest gets the
 /// same one, Apple's sample's: a saved state only restores into an identical
 /// device set, and WindowServer wants a display to lay the login session out
-/// on. A shown guest's resolution follows its view ([`display`]).
+/// on. A shown guest is offered its own resolution once it is watched
+/// ([`display`]).
 const DISPLAY: (isize, isize, isize) = (1920, 1200, 80);
 
 /// What a volume's drive id starts with. Volumes are attached after the
@@ -325,7 +326,7 @@ pub struct VzVm {
     bridge: Option<JoinHandle<()>>,
     /// The service process the machine runs in, when it could be told apart.
     process: Option<process::Process>,
-    /// The machine's view, captured and served, for a machine with a display.
+    /// The machine's display, served, for a machine with a display.
     display: Option<display::Display>,
 }
 
@@ -405,15 +406,13 @@ impl VzVm {
             false => None,
         };
         let display = match spec.devices.display {
-            Some(display) => Some(
-                display::Display::open(
-                    OnQueue(machine.0.vm.get().clone()),
-                    display,
-                    &spec.workdir.join(crate::DISPLAY_UDS),
-                    &spec.vm_id,
-                )
-                .await?,
-            ),
+            Some(display) => Some(display::Display::open(
+                OnQueue(machine.0.vm.get().clone()),
+                machine.0.queue.clone(),
+                display,
+                &spec.workdir.join(crate::DISPLAY_UDS),
+                &spec.vm_id,
+            )?),
             None => None,
         };
         Ok(Self {
