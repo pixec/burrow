@@ -158,6 +158,7 @@ impl Display {
             last_sample: AtomicU64::new(0),
             is_stalled: AtomicBool::new(false),
             is_closed: AtomicBool::new(false),
+            is_scroll_inverted: AtomicBool::new(true),
             state: Mutex::new(State {
                 size,
                 frame: None,
@@ -199,6 +200,12 @@ impl Display {
 
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    pub fn set_scroll_inverted(&self, is_inverted: bool) {
+        self.shared
+            .is_scroll_inverted
+            .store(is_inverted, Ordering::Release);
     }
 }
 
@@ -262,6 +269,9 @@ struct Shared {
     last_sample: AtomicU64,
     is_stalled: AtomicBool,
     is_closed: AtomicBool,
+    /// Whether the guest turns the wheel around, as macOS's natural
+    /// scrolling does, which is on unless the guest's user turned it off.
+    is_scroll_inverted: AtomicBool,
     state: Mutex<State>,
     capture: Mutex<Option<Capture>>,
     /// Where frames arrive.
@@ -363,10 +373,11 @@ impl Shared {
                             last_key = Instant::now();
                         }
                         let screen = Arc::clone(screen);
+                        let is_inverted = self.is_scroll_inverted.load(Ordering::Acquire);
                         DispatchQueue::main().exec_async(move || {
                             // SAFETY: the main queue runs on the main thread.
                             let mtm = unsafe { MainThreadMarker::new_unchecked() };
-                            screen.get(mtm).input(&events);
+                            screen.get(mtm).input(&events, is_inverted);
                         });
                     }
                 }
@@ -861,7 +872,13 @@ impl Screen {
         self.window.setFrameOrigin(NSPoint::new(0.0, 0.0));
     }
 
-    fn input(&self, events: &[InputEvent]) {
+    /// Takes `events`, turning the wheel around for a guest that turns it
+    /// around itself, so that it scrolls as a Linux guest would.
+    fn input(&self, events: &[InputEvent], is_scroll_inverted: bool) {
+        let wheel = match is_scroll_inverted {
+            true => -1,
+            false => 1,
+        };
         let mut moved = false;
         for event in events {
             match (event.kind, event.code) {
@@ -880,8 +897,8 @@ impl Screen {
                     self.button(event.code, event.value != 0);
                 }
                 (EV_KEY, code) => self.key(code, event.value != 0),
-                (EV_REL, REL_WHEEL) => self.scroll(event.value, 0),
-                (EV_REL, REL_HWHEEL) => self.scroll(0, event.value),
+                (EV_REL, REL_WHEEL) => self.scroll(event.value * wheel, 0),
+                (EV_REL, REL_HWHEEL) => self.scroll(0, event.value * wheel),
                 _ => {}
             }
         }

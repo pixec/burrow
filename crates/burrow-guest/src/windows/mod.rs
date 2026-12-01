@@ -62,3 +62,9 @@ pub fn features() -> Vec<String> {
         "set-password".to_string(),
     ]
 }
+
+/// Windows scrolls the way the wheel turns.
+#[cfg(windows)]
+pub fn is_scroll_inverted() -> bool {
+    false
+}

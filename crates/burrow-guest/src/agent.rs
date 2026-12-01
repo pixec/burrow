@@ -58,6 +58,7 @@ impl Guest for AgentService {
         Ok(Response::new(guestpb::GuestHealthResponse {
             features: os::features(),
             agent_digest: os::self_digest().to_string(),
+            is_scroll_inverted: os::is_scroll_inverted(),
         }))
     }
 

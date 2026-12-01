@@ -31,6 +31,10 @@ pub(crate) trait Machine {
         None
     }
 
+    /// Tells the display which way the guest scrolls, for a display that
+    /// turns its wheel events around to match the other guests'.
+    fn set_scroll_inverted(&self, _is_inverted: bool) {}
+
     /// The VMM process, where this node spawned one.
     fn process(&self) -> Option<&VmmProcess> {
         None

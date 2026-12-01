@@ -448,6 +448,12 @@ impl crate::machine::Machine for VzVm {
         Some(self.display.as_ref()?.socket().to_path_buf())
     }
 
+    fn set_scroll_inverted(&self, is_inverted: bool) {
+        if let Some(display) = &self.display {
+            display.set_scroll_inverted(is_inverted);
+        }
+    }
+
     /// Host CPU the machine's service process has spent, in microseconds.
     fn cpu_usage_usec(&self) -> Option<u64> {
         self.process.as_ref()?.cpu_usage_usec()

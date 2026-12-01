@@ -13,6 +13,7 @@ mod directory;
 mod handshake;
 mod install;
 mod rootdisk;
+mod scroll;
 pub mod session;
 pub mod users;
 mod volumes;
@@ -20,6 +21,7 @@ mod vsock;
 
 pub use crate::unix::{exec, files, fs};
 pub use handshake::{handshake, is_clock_disciplined, set_clock};
+pub use scroll::is_inverted as is_scroll_inverted;
 pub use vsock::Arrival;
 
 use std::os::unix::fs::PermissionsExt as _;

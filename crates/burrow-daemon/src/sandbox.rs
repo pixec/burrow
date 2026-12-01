@@ -1330,6 +1330,7 @@ enum Handshake {
     Failed(String),
 }
 
+const SCROLL_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const CLOCK_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const CLOCK_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 /// How far the node's wall clock may move against its monotonic one between
@@ -2484,6 +2485,28 @@ impl RunningSandbox {
         Ok(features
             .as_ref()
             .is_some_and(|held| held.iter().any(|f| f == feature)))
+    }
+
+    /// Tells a macOS guest's display which way its user's scrolling setting
+    /// turns the wheel, asked each time since the user may change it. A
+    /// guest that does not answer within a second keeps the last answer.
+    async fn sync_scroll(&self) {
+        if !crate::macnode::is_macos(self.guest_os()) || *self.handshake.borrow() != Handshake::Done
+        {
+            return;
+        }
+        let Ok(mut agent) = self.reach_agent().await else {
+            return;
+        };
+        let health = agent.health(burrow_proto::guest::v1::GuestHealthRequest {});
+        let Ok(Ok(health)) = tokio::time::timeout(SCROLL_ASK_TIMEOUT, health).await else {
+            return;
+        };
+        if let Ok(vm) = self.vm.try_lock()
+            && let Some(vm) = vm.as_ref()
+        {
+            vm.set_scroll_inverted(health.into_inner().is_scroll_inverted);
+        }
     }
 
     /// Steps the guest's clock to the node's if the two have drifted apart,
@@ -6700,6 +6723,14 @@ impl SandboxManager {
         sandbox.base_record.lock().unwrap().display = Some(display.to_proto());
         self.persist(&sandbox).await;
         Ok(sandbox.record())
+    }
+
+    /// Has a macOS sandbox's display scroll the way its guest's setting
+    /// turns the wheel, before a viewer's input reaches it.
+    pub async fn sync_scroll(&self, id: &str) {
+        if let Ok(sandbox) = self.get(id).await {
+            sandbox.sync_scroll().await;
+        }
     }
 
     /// Where a sandbox's display is served, for a sandbox whose template

@@ -274,6 +274,13 @@ impl Vm {
         dispatch!(self, vm => vm.display())
     }
 
+    /// Tells the display the guest turns a wheel's scrolling around, so that
+    /// it turns its wheel events around and a scroll goes the way it goes on
+    /// every other guest.
+    pub fn set_scroll_inverted(&self, is_inverted: bool) {
+        dispatch!(self, vm => vm.set_scroll_inverted(is_inverted))
+    }
+
     /// Waits for a guest vsock listener to accept, which is the agent's
     /// readiness signal.
     pub async fn wait_for_vsock(&self, port: u32, timeout: Duration) -> Result<Duration> {

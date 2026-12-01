@@ -320,6 +320,7 @@ async fn screen_size(
 impl AccessApi {
     async fn viewer(&self, sandbox_id: &str) -> Result<crate::display::Viewer, Status> {
         let socket = self.api.sandboxes.display_socket(sandbox_id).await?;
+        self.api.sandboxes.sync_scroll(sandbox_id).await;
         crate::display::watch(&socket)
             .await
             .map_err(|err| Status::unavailable(format!("{sandbox_id}'s display: {err}")))

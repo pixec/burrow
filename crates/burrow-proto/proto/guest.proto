@@ -672,6 +672,10 @@ message GuestHealthResponse {
   repeated string features = 1;
   // SHA-256 of the running agent binary, as the handshake reports it.
   string agent_digest = 2;
+  // The guest turns a wheel's scrolling around, as macOS does with natural
+  // scrolling on. The host turns its scrolling around to match, so that a
+  // scroll means the same on every guest.
+  bool is_scroll_inverted = 3;
 }
 
 // One POSIX file operation, as the guest kernel performs it. What `fs` in

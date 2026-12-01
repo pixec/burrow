@@ -511,6 +511,11 @@ pub async fn main() {
     }
 }
 
+/// Linux scrolls the way the wheel turns.
+pub fn is_scroll_inverted() -> bool {
+    false
+}
+
 /// Remote Desktop is a Windows guest's.
 pub async fn enable_remote_desktop(_user: String) -> Result<(), tonic::Status> {
     Err(tonic::Status::unimplemented(
