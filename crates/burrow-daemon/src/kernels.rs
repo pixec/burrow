@@ -410,18 +410,13 @@ pub fn parse_default_kernel(value: &str) -> Result<(Hypervisor, String), String>
     Ok((hypervisor.parse()?, name.to_string()))
 }
 
-/// Where the node image puts the kernels it ships, and the names they go by.
-/// The first that boots under a hypervisor is its default.
-pub const SHIPPED: [(&str, &str); 2] = [
-    (
-        "burrow-linux",
-        "/usr/local/share/burrow/kernels/burrow-linux",
-    ),
-    (
-        "firecracker-ci",
-        "/usr/local/share/burrow/kernels/firecracker-ci",
-    ),
-];
+/// Where the node image puts its kernels. burrowd registers every file here
+/// under its file name, besides a `.config` beside an image.
+pub const KERNELS_DIR: &str = "/usr/local/share/burrow/kernels";
+
+/// The kernels the node image ships in [`KERNELS_DIR`]. The first that boots
+/// under a hypervisor is its default.
+pub const SHIPPED: [&str; 2] = ["burrow-linux", "firecracker-ci"];
 
 #[derive(Debug, Clone)]
 pub struct Kernel {
@@ -440,92 +435,44 @@ pub struct Kernels {
 }
 
 impl Kernels {
-    /// Reads the kernels the node image ships that are present, and every
-    /// kernel named on the command line, which replaces a shipped one of the
-    /// same name. A named kernel that cannot be read, is for another
-    /// architecture, or lacks what a guest needs refuses startup; so does one
-    /// asked to run under a hypervisor it cannot boot under.
+    /// Reads every kernel in [`KERNELS_DIR`], and every kernel named on the
+    /// command line, which replaces one of the same name there. A named or
+    /// shipped kernel that cannot be read, is for another architecture, or
+    /// lacks what a guest needs refuses startup; so does one asked to run
+    /// under a hypervisor it cannot boot under. Any other file there is
+    /// skipped with a warning.
     pub async fn load(
         args: &[KernelArg],
         defaults: &[(Hypervisor, String)],
         offered: &[Hypervisor],
     ) -> anyhow::Result<Self> {
-        let shipped: Vec<KernelArg> = SHIPPED
-            .iter()
-            .filter(|(name, path)| {
-                !args.iter().any(|arg| arg.name == *name) && Path::new(path).exists()
-            })
-            .map(|(name, path)| KernelArg {
-                name: name.to_string(),
-                hypervisors: Vec::new(),
-                path: path.into(),
-            })
-            .collect();
+        Self::load_from(Path::new(KERNELS_DIR), args, defaults, offered).await
+    }
+
+    async fn load_from(
+        dir: &Path,
+        args: &[KernelArg],
+        defaults: &[(Hypervisor, String)],
+        offered: &[Hypervisor],
+    ) -> anyhow::Result<Self> {
         let mut list: Vec<Kernel> = Vec::new();
-        for arg in shipped.iter().chain(args) {
+        for arg in in_kernels_dir(dir).await {
+            if args.iter().any(|a| a.name == arg.name) {
+                continue;
+            }
+            match read_kernel(&arg, offered).await {
+                Ok(kernel) => list.push(kernel),
+                Err(err) if SHIPPED.contains(&arg.name.as_str()) => return Err(err),
+                Err(err) => {
+                    tracing::warn!(path = %arg.path.display(), "not registering a kernel: {err:#}")
+                }
+            }
+        }
+        for arg in args {
             if list.iter().any(|k| k.name == arg.name) {
                 anyhow::bail!("--kernel {}: named twice", arg.name);
             }
-            let config = PathBuf::from(format!("{}.config", arg.path.display()));
-            let inspected = inspect_with(&arg.path, Some(&config))
-                .await
-                .map_err(|err| anyhow::anyhow!("--kernel {}: {err}", arg.name))?;
-            let detected = inspected.detected;
-            if detected.arch != std::env::consts::ARCH {
-                anyhow::bail!(
-                    "--kernel {}: an {} kernel, on an {} node",
-                    arg.name,
-                    detected.arch,
-                    std::env::consts::ARCH
-                );
-            }
-            let hypervisors = match arg.hypervisors.is_empty() {
-                false => {
-                    for hypervisor in &arg.hypervisors {
-                        if let Some(why) = detected.unbootable_under(*hypervisor) {
-                            anyhow::bail!(
-                                "--kernel {}: cannot boot a guest under {hypervisor}: {why}",
-                                arg.name
-                            );
-                        }
-                    }
-                    arg.hypervisors.clone()
-                }
-                true => offered
-                    .iter()
-                    .copied()
-                    .filter(|h| detected.unbootable_under(*h).is_none())
-                    .collect(),
-            };
-            if hypervisors.is_empty() {
-                anyhow::bail!(
-                    "--kernel {}: boots under none of the hypervisors offered here ({})",
-                    arg.name,
-                    offered
-                        .iter()
-                        .filter_map(|h| detected
-                            .unbootable_under(*h)
-                            .map(|why| format!("{h}: {why}")))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                );
-            }
-            tracing::info!(
-                kernel = arg.name,
-                path = %arg.path.display(),
-                version = detected.version,
-                from = detected.source.as_str(),
-                capabilities = ?detected.capabilities,
-                hypervisors = ?hypervisors,
-                "guest kernel"
-            );
-            list.push(Kernel {
-                name: arg.name.clone(),
-                path: arg.path.clone(),
-                digest: inspected.digest,
-                hypervisors,
-                detected,
-            });
+            list.push(read_kernel(arg, offered).await?);
         }
         let mut kernels = Self {
             list,
@@ -558,9 +505,9 @@ impl Kernels {
     /// With no `--default-kernel`: the first shipped kernel that boots under
     /// the hypervisor, else the only one it has.
     fn fallback_default(&self, hypervisor: Hypervisor) -> Option<String> {
-        if let Some((name, _)) = SHIPPED
+        if let Some(name) = SHIPPED
             .iter()
-            .find(|(name, _)| self.for_hypervisor(hypervisor, name).is_some())
+            .find(|name| self.for_hypervisor(hypervisor, name).is_some())
         {
             return Some(name.to_string());
         }
@@ -674,6 +621,102 @@ impl Kernels {
             })
             .collect()
     }
+}
+
+/// The files in `dir` as kernels named by their file names, in name order:
+/// none where there is no such directory.
+async fn in_kernels_dir(dir: &Path) -> Vec<KernelArg> {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let path = entry.path();
+        let is_file = tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|meta| meta.is_file());
+        if !is_file || name.ends_with(".config") || name.starts_with('.') {
+            continue;
+        }
+        if crate::template::validate_name(&name).is_err() {
+            tracing::warn!(path = %path.display(), "not registering a kernel: its file name is not a usable kernel name");
+            continue;
+        }
+        found.push(KernelArg {
+            name,
+            hypervisors: Vec::new(),
+            path,
+        });
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
+/// Reads the kernel `arg` names and the hypervisors it boots under here.
+async fn read_kernel(arg: &KernelArg, offered: &[Hypervisor]) -> anyhow::Result<Kernel> {
+    let config = PathBuf::from(format!("{}.config", arg.path.display()));
+    let inspected = inspect_with(&arg.path, Some(&config))
+        .await
+        .map_err(|err| anyhow::anyhow!("--kernel {}: {err}", arg.name))?;
+    let detected = inspected.detected;
+    if detected.arch != std::env::consts::ARCH {
+        anyhow::bail!(
+            "--kernel {}: an {} kernel, on an {} node",
+            arg.name,
+            detected.arch,
+            std::env::consts::ARCH
+        );
+    }
+    let hypervisors = match arg.hypervisors.is_empty() {
+        false => {
+            for hypervisor in &arg.hypervisors {
+                if let Some(why) = detected.unbootable_under(*hypervisor) {
+                    anyhow::bail!(
+                        "--kernel {}: cannot boot a guest under {hypervisor}: {why}",
+                        arg.name
+                    );
+                }
+            }
+            arg.hypervisors.clone()
+        }
+        true => offered
+            .iter()
+            .copied()
+            .filter(|h| detected.unbootable_under(*h).is_none())
+            .collect(),
+    };
+    if hypervisors.is_empty() {
+        anyhow::bail!(
+            "--kernel {}: boots under none of the hypervisors offered here ({})",
+            arg.name,
+            offered
+                .iter()
+                .filter_map(|h| detected
+                    .unbootable_under(*h)
+                    .map(|why| format!("{h}: {why}")))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    tracing::info!(
+        kernel = arg.name,
+        path = %arg.path.display(),
+        version = detected.version,
+        from = detected.source.as_str(),
+        capabilities = ?detected.capabilities,
+        hypervisors = ?hypervisors,
+        "guest kernel"
+    );
+    Ok(Kernel {
+        name: arg.name.clone(),
+        path: arg.path.clone(),
+        digest: inspected.digest,
+        hypervisors,
+        detected,
+    })
 }
 
 /// A kernel as a template or a sandbox reports it.
@@ -843,6 +886,63 @@ mod tests {
             parse_default_kernel("cloud-hypervisor=ch").unwrap(),
             (Hypervisor::CloudHypervisor, "ch".into())
         );
+    }
+
+    /// Every file in the kernels directory is registered under its name, the
+    /// shipped ones keeping their default role; a `.config` beside an image
+    /// is not a kernel, and a file that is not one is skipped.
+    #[tokio::test]
+    async fn every_kernel_in_the_directory_is_registered() {
+        let dir = std::env::temp_dir().join(format!("burrow-kernels-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = |tag: &str| {
+            let mut image = match std::env::consts::ARCH {
+                "x86_64" => {
+                    let mut elf = b"\x7fELF\x02".to_vec();
+                    elf.resize(64, 0);
+                    elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+                    elf
+                }
+                _ => arm64(b""),
+            };
+            image.extend_from_slice(tag.as_bytes());
+            image
+        };
+        for name in ["burrow-linux", "ch-linux"] {
+            std::fs::write(dir.join(name), image(name)).unwrap();
+            std::fs::write(dir.join(format!("{name}.config")), FULL).unwrap();
+        }
+        std::fs::write(dir.join("README"), b"not a kernel").unwrap();
+        std::fs::write(dir.join(".hidden"), image("hidden")).unwrap();
+
+        let offered = [Hypervisor::Firecracker];
+        let kernels = Kernels::load_from(&dir, &[], &[], &offered).await.unwrap();
+        let names: Vec<&str> = kernels.list.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, ["burrow-linux", "ch-linux"]);
+        assert_eq!(
+            kernels.defaults.get(&Hypervisor::Firecracker).unwrap(),
+            "burrow-linux"
+        );
+        assert!(
+            kernels
+                .choose(Hypervisor::Firecracker, "ch-linux", false)
+                .is_ok()
+        );
+
+        let replaced = KernelArg {
+            name: "ch-linux".into(),
+            hypervisors: Vec::new(),
+            path: dir.join("burrow-linux"),
+        };
+        let kernels = Kernels::load_from(&dir, &[replaced], &[], &offered)
+            .await
+            .unwrap();
+        let ch = kernels.list.iter().find(|k| k.name == "ch-linux").unwrap();
+        assert_eq!(ch.path, dir.join("burrow-linux"));
+
+        std::fs::write(dir.join("burrow-linux"), b"broken").unwrap();
+        assert!(Kernels::load_from(&dir, &[], &[], &offered).await.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn kernel(name: &str, hypervisors: &[Hypervisor]) -> Kernel {

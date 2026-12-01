@@ -514,9 +514,10 @@ pub struct ServeArgs {
     /// one, and a template records the one it was built with. Without a
     /// hypervisor list the kernel is offered to every hypervisor it can boot
     /// under. What it has built in is read from the image, and a `.config`
-    /// beside it is used when the image embeds none. Added to the kernels the
-    /// node image ships under /usr/local/share/burrow/kernels,
-    /// `burrow-linux` and `firecracker-ci`, and replaces one of the same name.
+    /// beside it is used when the image embeds none. Added to every kernel in
+    /// /usr/local/share/burrow/kernels, each named by its file name, where
+    /// the node image ships `burrow-linux` and `firecracker-ci`, and replaces
+    /// one of the same name.
     #[arg(long = "kernel", value_parser = crate::kernels::parse_kernel_arg)]
     pub kernels: Vec<crate::kernels::KernelArg>,
     /// The kernel a template gets when its build names none, as
