@@ -7569,6 +7569,7 @@ fn sandbox_json(sandbox: &common::Sandbox) -> String {
         "name": sandbox.name,
         "state": display_state(sandbox),
         "state_reason": sandbox.state_reason,
+        "placement_pending": sandbox.is_placement_pending,
         "unreachable": sandbox.is_unreachable,
         "durable": sandbox.is_durable,
         "agent_unconfirmed": sandbox.is_agent_unconfirmed,

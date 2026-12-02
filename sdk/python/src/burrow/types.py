@@ -368,6 +368,11 @@ class SandboxInfo:
     # The lessee it runs for, fixed at its create; empty for none. It is
     # placed only on nodes leased to this lessee.
     lessee: str = ""
+    # A start or move of it waits for a slot under its lessee; `state_reason`
+    # says which and why. A remove or a stop cancels it.
+    placement_pending: bool = False
+    # Why it is in its state, when the node or orchestrator says.
+    state_reason: str = ""
     arch: str = ""
     guest_os: str = ""
     # The build it was created from, "sha256:<hex>".

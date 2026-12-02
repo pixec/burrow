@@ -52,6 +52,50 @@ pub struct SlotRow {
     pub at_ms: i64,
 }
 
+/// A start or move waiting for a slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingPlacementRow {
+    pub sandbox_id: String,
+    pub lessee: String,
+    /// The node it was on when asked, empty for one no node holds.
+    pub source: String,
+    /// Where it was asked to go: a node, empty for anywhere it may, and the
+    /// labels that node must carry, as JSON.
+    pub node_id: String,
+    pub node_labels: String,
+    pub is_cpuset_dropped: bool,
+    /// Why it waits, as the last attempt was told.
+    pub reason: String,
+    pub requested_at_ms: i64,
+    pub attempted_at_ms: i64,
+}
+
+type PendingRaw = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    i64,
+    i64,
+);
+
+fn pending_row(r: PendingRaw) -> PendingPlacementRow {
+    PendingPlacementRow {
+        sandbox_id: r.0,
+        lessee: r.1,
+        source: r.2,
+        node_id: r.3,
+        node_labels: r.4,
+        is_cpuset_dropped: r.5 != 0,
+        reason: r.6,
+        requested_at_ms: r.7,
+        attempted_at_ms: r.8,
+    }
+}
+
 /// What a node allows: whether it takes only a leaseholder's sandboxes, and
 /// its caps, each a class and the most it holds. An empty class caps every
 /// slot on the node together.
@@ -409,6 +453,84 @@ impl Store {
             Claimed::Taken
         });
         Ok(claimed)
+    }
+
+    /// Records a placement waiting for a slot, replacing any the sandbox had.
+    pub async fn put_pending(&self, row: &PendingPlacementRow) -> Result<()> {
+        on_pool!(self, pool => sqlx::query(
+            "INSERT INTO pending_placements (sandbox_id, lessee, source, node_id, node_labels,
+                is_cpuset_dropped, reason, requested_at, attempted_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (sandbox_id) DO UPDATE SET lessee=excluded.lessee,
+                source=excluded.source, node_id=excluded.node_id,
+                node_labels=excluded.node_labels, is_cpuset_dropped=excluded.is_cpuset_dropped,
+                reason=excluded.reason, requested_at=excluded.requested_at,
+                attempted_at=excluded.attempted_at",
+        )
+        .bind(&row.sandbox_id)
+        .bind(&row.lessee)
+        .bind(&row.source)
+        .bind(&row.node_id)
+        .bind(&row.node_labels)
+        .bind(i64::from(row.is_cpuset_dropped))
+        .bind(&row.reason)
+        .bind(row.requested_at_ms)
+        .bind(row.attempted_at_ms)
+        .execute(pool)
+        .await
+        .map(drop))?;
+        Ok(())
+    }
+
+    /// Notes another attempt at a pending placement and why it still waits,
+    /// unless it was cancelled meanwhile.
+    pub async fn touch_pending(&self, sandbox_id: &str, reason: &str, at_ms: i64) -> Result<()> {
+        on_pool!(self, pool => sqlx::query(
+            "UPDATE pending_placements SET reason=$2, attempted_at=$3 WHERE sandbox_id=$1",
+        )
+        .bind(sandbox_id)
+        .bind(reason)
+        .bind(at_ms)
+        .execute(pool)
+        .await
+        .map(drop))?;
+        Ok(())
+    }
+
+    /// Drops a pending placement, returning it if there was one.
+    pub async fn remove_pending(&self, sandbox_id: &str) -> Result<Option<PendingPlacementRow>> {
+        let row: Option<PendingRaw> = on_pool!(self, pool => sqlx::query_as(
+            "DELETE FROM pending_placements WHERE sandbox_id=$1
+             RETURNING sandbox_id, lessee, source, node_id, node_labels, is_cpuset_dropped,
+                reason, requested_at, attempted_at",
+        )
+        .bind(sandbox_id)
+        .fetch_optional(pool)
+        .await)?;
+        Ok(row.map(pending_row))
+    }
+
+    /// Every pending placement, oldest first.
+    pub async fn list_pending(&self) -> Result<Vec<PendingPlacementRow>> {
+        let rows: Vec<PendingRaw> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT sandbox_id, lessee, source, node_id, node_labels, is_cpuset_dropped, reason,
+                requested_at, attempted_at
+             FROM pending_placements ORDER BY requested_at, sandbox_id",
+        )
+        .fetch_all(pool)
+        .await)?;
+        Ok(rows.into_iter().map(pending_row).collect())
+    }
+
+    /// What frees or adds room: the slots taken and the leases held. A change
+    /// in either is what a pending placement waits for.
+    pub async fn room_fingerprint(&self) -> Result<(i64, i64)> {
+        Ok(on_pool!(self, pool => sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM node_slots),
+                    (SELECT COUNT(*) FROM node_leases WHERE released_at=0)",
+        )
+        .fetch_one(pool)
+        .await)?)
     }
 
     /// Frees `holder`'s slot on `node_id`.
@@ -825,6 +947,43 @@ mod tests {
                 ("moving".to_string(), "n2".to_string()),
             ]
         );
+    }
+
+    /// A pending placement is kept until it is placed or cancelled, and a
+    /// sandbox's removal cancels it.
+    #[tokio::test]
+    async fn a_pending_placement_lives_until_placed_or_removed() {
+        let store = Store::open_in_memory().await.unwrap();
+        let row = PendingPlacementRow {
+            sandbox_id: "sbx_a".into(),
+            lessee: "acme".into(),
+            node_labels: "{}".into(),
+            reason: "no slot free".into(),
+            requested_at_ms: 1,
+            ..Default::default()
+        };
+        store.put_pending(&row).await.unwrap();
+        store.touch_pending("sbx_a", "still full", 5).await.unwrap();
+        let listed = store.list_pending().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            (listed[0].reason.as_str(), listed[0].attempted_at_ms),
+            ("still full", 5)
+        );
+        assert!(store.remove_pending("sbx_a").await.unwrap().is_some());
+        assert!(store.remove_pending("sbx_a").await.unwrap().is_none());
+
+        store
+            .insert_placement(&crate::PlacementRow {
+                id: "sbx_a".into(),
+                generation: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store.put_pending(&row).await.unwrap();
+        store.remove_placement("sbx_a").await.unwrap();
+        assert!(store.list_pending().await.unwrap().is_empty());
     }
 
     #[tokio::test]

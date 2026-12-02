@@ -694,6 +694,10 @@ message Sandbox {
   // leased to this lessee, and its snapshots and saved state never leave the
   // node that wrote them. A fork carries its source's.
   string lessee = 55;
+  // A start or move of it waits for a slot under its lessee, and goes ahead
+  // once one frees; `state_reason` says which and why. A remove cancels it,
+  // and so does a stop.
+  bool is_placement_pending = 56;
 }
 
 // A display's resolution in pixels, from 640x480 to 3840x2160.

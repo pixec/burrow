@@ -191,6 +191,8 @@ export function toSandboxInfo(raw: any): SandboxInfo {
     chosenKernel: raw.chosenKernel ?? "",
     nodeLabels: raw.nodeLabels ?? {},
     lessee: raw.lessee ?? "",
+    placementPending: Boolean(raw.isPlacementPending),
+    stateReason: raw.stateReason ?? "",
     guestOs: raw.guestOs ?? "",
     publicIps: (raw.publicIps ?? []).map(toPublicIp),
     checkpointAt: dateOrNull(raw.checkpointAtUnixMs),

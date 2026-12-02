@@ -169,3 +169,15 @@ def test_a_snapshot_names_its_lessee():
     [snapshot] = burrow.snapshots.list(lessee="acme")
     assert transport.requests["ListSnapshots"].lessee == "acme"
     assert snapshot.lessee == "acme"
+
+
+def test_a_sandbox_waiting_for_a_slot_says_so():
+    from burrow.sandbox import _to_sandbox_info
+
+    info = _to_sandbox_info(
+        common_pb2.Sandbox(
+            id="sbx_1", is_placement_pending=True, state_reason="waiting for a slot to start"
+        )
+    )
+    assert info.placement_pending
+    assert info.state_reason.startswith("waiting for a slot")

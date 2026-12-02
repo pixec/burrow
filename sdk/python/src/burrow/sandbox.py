@@ -128,6 +128,8 @@ def _to_sandbox_info(raw: common_pb2.Sandbox) -> SandboxInfo:
         chosen_kernel=raw.chosen_kernel,
         node_labels=dict(raw.node_labels),
         lessee=raw.lessee,
+        placement_pending=raw.is_placement_pending,
+        state_reason=raw.state_reason,
         arch=raw.arch,
         guest_os=raw.guest_os,
         public_ips=[to_public_ip(ip) for ip in raw.public_ips],

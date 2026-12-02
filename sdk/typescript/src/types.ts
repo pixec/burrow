@@ -693,6 +693,13 @@ export interface SandboxInfo {
   nodeLabels: Record<string, string>;
   /** The lessee it runs for, fixed at its create; empty for none. */
   lessee: string;
+  /**
+   * A start or move of it waits for a slot under its lessee; `stateReason`
+   * says which and why. A remove or a stop cancels it.
+   */
+  placementPending: boolean;
+  /** Why it is in its state, when the node or orchestrator says. */
+  stateReason: string;
   /** `linux`, `windows` or `macos`, from its template. */
   guestOs: string;
   /**

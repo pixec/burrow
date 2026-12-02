@@ -24,6 +24,8 @@ use crate::OrchestratorState;
 pub mod ips;
 #[path = "leases.rs"]
 pub mod leases;
+#[path = "pending.rs"]
+pub mod pending;
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 pub type NodeClient = NodeServiceClient<
@@ -2189,6 +2191,7 @@ impl ApiService {
             )));
         }
         let started = std::time::Instant::now();
+        let asked = current.clone();
         match self
             .move_placed(current, generation, "", HashMap::new(), false)
             .await
@@ -2202,6 +2205,12 @@ impl ApiService {
                     "moved a sandbox its node had no CPU to wake"
                 );
                 Ok(moved)
+            }
+            Err(MoveFailure::Refused(err)) if pending::is_slot_refusal(&err) => {
+                let queued = self
+                    .queue_placement(&asked, "", &HashMap::new(), false, err)
+                    .await;
+                Err(stays(queued.message().to_string()))
             }
             Err(MoveFailure::Refused(err)) => Err(stays(err.message().to_string())),
             Err(MoveFailure::Failed(err)) => Err(Status::new(
@@ -2527,6 +2536,17 @@ impl ApiService {
         }
     }
 
+    /// Starts a sandbox no node holds, placing it where its lessee has room,
+    /// or records the start as waiting for a slot when none has.
+    async fn take_up(&self, sandbox: common::Sandbox) -> Result<common::Sandbox, Status> {
+        match self.adopt(sandbox.clone(), "", HashMap::new()).await {
+            Err(err) if pending::is_slot_refusal(&err) => Err(self
+                .queue_placement(&sandbox, "", &HashMap::new(), false, err)
+                .await),
+            taken => taken,
+        }
+    }
+
     /// The unplaced sandbox `id` names, if that is what it is.
     ///
     /// A cached record saying so is checked against the store first: it may
@@ -2777,6 +2797,7 @@ impl Burrow for ApiService {
         // The registry holds the last state the node reported, which is a stale
         // guess once that node stops heartbeating.
         sandbox.is_unreachable = !sandbox.node_id.is_empty() && self.is_node_dead(&sandbox.node_id);
+        self.mark_pending(std::slice::from_mut(&mut sandbox)).await;
         Ok(Response::new(sandbox))
     }
 
@@ -2808,6 +2829,7 @@ impl Burrow for ApiService {
         if !req.lessee.is_empty() {
             sandboxes.retain(|sandbox| sandbox.lessee == req.lessee);
         }
+        self.mark_pending(&mut sandboxes).await;
         for sandbox in &mut sandboxes {
             sandbox.is_unreachable =
                 !sandbox.node_id.is_empty() && !healthy.contains(&sandbox.node_id);
@@ -2881,9 +2903,7 @@ impl Burrow for ApiService {
     ) -> Result<Response<common::Sandbox>, Status> {
         let id = self.resolve(&req.into_inner().sandbox_id).await;
         if let Some(sandbox) = self.unplaced(&id).await {
-            return Ok(Response::new(
-                self.adopt(sandbox, "", HashMap::new()).await?,
-            ));
+            return self.take_up(sandbox).await.map(Response::new);
         }
         Ok(Response::new(self.wake(&id, Wake::Resume).await?))
     }
@@ -2903,6 +2923,18 @@ impl Burrow for ApiService {
         req: Request<api::SandboxRef>,
     ) -> Result<Response<common::Sandbox>, Status> {
         let id = self.resolve(&req.into_inner().sandbox_id).await;
+        let cancelled = self
+            .0
+            .sandboxes
+            .store()
+            .remove_pending(&id)
+            .await
+            .map_err(|err| Status::unavailable(format!("reading pending placements: {err}")))?;
+        if cancelled.is_some_and(|pending| pending.source.is_empty())
+            && let Some(sandbox) = self.unplaced(&id).await
+        {
+            return Ok(Response::new(sandbox));
+        }
         let (mut client, _admitted) = self.admitted_node_for(&id).await?;
         let sandbox = client
             .stop_sandbox(nodepb::NodeSandboxRef { sandbox_id: id })
@@ -2925,9 +2957,7 @@ impl Burrow for ApiService {
                      boot it, shut it down, then boot it on the kernel it should run"
                 )));
             }
-            return Ok(Response::new(
-                self.adopt(sandbox, "", HashMap::new()).await?,
-            ));
+            return self.take_up(sandbox).await.map(Response::new);
         }
         let wake = Wake::Start {
             is_kernel_kept: req.is_kernel_kept,
@@ -3429,26 +3459,55 @@ impl Burrow for ApiService {
         // Read from the store rather than the cache: the sandbox may have
         // moved through another replica in the last second.
         let (mut current, generation) = self.0.sandboxes.placed(&id).await?;
+        let asked = current.clone();
         if current.node_id.is_empty() {
             if req.is_cpuset_dropped {
                 drop_cpuset(&mut current);
             }
-            let moved = self
-                .adopt_from(current, "", generation, &req.node_id, req.node_labels)
-                .await?;
-            return Ok(Response::new(moved));
+            return match self
+                .adopt_from(
+                    current,
+                    "",
+                    generation,
+                    &req.node_id,
+                    req.node_labels.clone(),
+                )
+                .await
+            {
+                Err(err) if pending::is_slot_refusal(&err) => Err(self
+                    .queue_placement(
+                        &asked,
+                        &req.node_id,
+                        &req.node_labels,
+                        req.is_cpuset_dropped,
+                        err,
+                    )
+                    .await),
+                moved => moved.map(Response::new),
+            };
         }
-        let moved = self
+        match self
             .move_placed(
                 current,
                 generation,
                 &req.node_id,
-                req.node_labels,
+                req.node_labels.clone(),
                 req.is_cpuset_dropped,
             )
             .await
-            .map_err(MoveFailure::into_status)?;
-        Ok(Response::new(moved))
+        {
+            Ok(moved) => Ok(Response::new(moved)),
+            Err(MoveFailure::Refused(err)) if pending::is_slot_refusal(&err) => Err(self
+                .queue_placement(
+                    &asked,
+                    &req.node_id,
+                    &req.node_labels,
+                    req.is_cpuset_dropped,
+                    err,
+                )
+                .await),
+            Err(failure) => Err(failure.into_status()),
+        }
     }
 
     async fn create_snapshot(

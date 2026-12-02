@@ -529,7 +529,7 @@ pub use builds::{BUILDING, DROPPED, FAILED, READY};
 pub use builds::{BuildRow, Finished, TagRow, TemplateRow};
 pub use leases::{
     Claimed, GRANTED, Granted, LeaseEventFilter, LeaseEventRow, LeaseRow, NodeRules,
-    RELEASE_REFUSED, RELEASED, Released, SlotClaim, SlotRow,
+    PendingPlacementRow, RELEASE_REFUSED, RELEASED, Released, SlotClaim, SlotRow,
 };
 
 #[cfg(unix)]
@@ -1254,6 +1254,10 @@ impl Store {
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
+            sqlx::query("DELETE FROM pending_placements WHERE sandbox_id=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query("DELETE FROM claims WHERE sandbox_id=$1")
                 .bind(id)
                 .execute(&mut *tx)

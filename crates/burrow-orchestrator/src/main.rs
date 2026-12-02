@@ -1328,6 +1328,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     }
     tokio::spawn(advertise_replica(Arc::clone(&state), advertise));
     tokio::spawn(ledger::run(Arc::clone(&state)));
+    api::pending::spawn(api::ApiService(Arc::clone(&state)));
     // Several replicas share a Postgres; each catches up with the others'
     // writes. One replica on SQLite has nobody to catch up with.
     if let Some(store) = &store

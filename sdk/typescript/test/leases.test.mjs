@@ -135,3 +135,9 @@ test("a snapshot names its lessee", async () => {
   assert.equal(requests.ListSnapshots.lessee, "acme");
   assert.equal(snapshot.lessee, "acme");
 });
+
+test("a sandbox waiting for a slot says so", () => {
+  const info = toSandboxInfo({ id: "s", isPlacementPending: true, stateReason: "waiting for a slot to move" });
+  assert.equal(info.placementPending, true);
+  assert.match(info.stateReason, /waiting for a slot/);
+});

@@ -625,8 +625,65 @@ mod tests {
         fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
             let node = self.clone();
             Box::pin(async move {
-                let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-                Ok(grpc.unary(node, req).await)
+                let path = req.uri().path().to_string();
+                Ok(match path.rsplit('/').next() {
+                    Some("AdoptSandbox") => {
+                        tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                            .unary(Adopt(node), req)
+                            .await
+                    }
+                    Some("ReleaseSandbox") => {
+                        tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                            .unary(Release, req)
+                            .await
+                    }
+                    _ => {
+                        tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                            .unary(node, req)
+                            .await
+                    }
+                })
+            })
+        }
+    }
+
+    /// Takes up whatever it is handed, running.
+    struct Adopt(Node);
+
+    impl tonic::server::UnaryService<nodepb::NodeAdoptRequest> for Adopt {
+        type Response = common::Sandbox;
+        type Future = BoxFuture<Response<common::Sandbox>, Status>;
+
+        fn call(&mut self, req: Request<nodepb::NodeAdoptRequest>) -> Self::Future {
+            let node = self.0.id.clone();
+            Box::pin(async move {
+                let record = req.into_inner().record.unwrap_or_default();
+                Ok(Response::new(common::Sandbox {
+                    node_id: node,
+                    state: common::SandboxState::Running as i32,
+                    ..record
+                }))
+            })
+        }
+    }
+
+    /// Lets go of whatever it is asked to, suspended in the object store.
+    struct Release;
+
+    impl tonic::server::UnaryService<nodepb::NodeSandboxRef> for Release {
+        type Response = common::Sandbox;
+        type Future = BoxFuture<Response<common::Sandbox>, Status>;
+
+        fn call(&mut self, req: Request<nodepb::NodeSandboxRef>) -> Self::Future {
+            Box::pin(async move {
+                Ok(Response::new(common::Sandbox {
+                    id: req.into_inner().sandbox_id,
+                    state: common::SandboxState::Suspended as i32,
+                    is_durable: true,
+                    hypervisor: "firecracker".into(),
+                    lessee: "acme".into(),
+                    ..Default::default()
+                }))
             })
         }
     }
@@ -645,6 +702,7 @@ mod tests {
                     template: req.template,
                     state: common::SandboxState::Running as i32,
                     lessee: req.lessee,
+                    hypervisor: "firecracker".into(),
                     ..Default::default()
                 }))
             })
@@ -1353,5 +1411,163 @@ mod tests {
             .snapshots;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "snap_acme");
+    }
+
+    fn capped(max: u32) -> common::NodeInfo {
+        common::NodeInfo {
+            max_sandboxes: max,
+            ..Default::default()
+        }
+    }
+
+    /// A start of a sandbox no node holds, refused for want of a slot, waits
+    /// recorded in the store, shows as waiting, is cancelled by a stop, and
+    /// goes ahead once a slot frees.
+    #[tokio::test]
+    async fn a_start_without_a_slot_waits_and_goes_ahead_once_one_frees() {
+        let api = fleet(&[("small", &["firecracker"], capped(1))]).await;
+        let held = api
+            .create_sandbox(create("linux", ""))
+            .await
+            .unwrap()
+            .into_inner();
+        api.0
+            .sandboxes
+            .put(common::Sandbox {
+                id: "sbx_lost".into(),
+                hypervisor: "firecracker".into(),
+                build_digest: LINUX.into(),
+                state: common::SandboxState::Suspended as i32,
+                is_durable: true,
+                ..Default::default()
+            })
+            .await;
+        let start = || {
+            Request::new(api::StartSandboxRequest {
+                sandbox_id: "sbx_lost".into(),
+                ..Default::default()
+            })
+        };
+        let waits = api.start_sandbox(start()).await.unwrap_err();
+        assert_eq!(waits.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            waits.message().contains("waits for a slot"),
+            "{}",
+            waits.message()
+        );
+        let shown = api
+            .get_sandbox(Request::new(api::SandboxRef {
+                sandbox_id: "sbx_lost".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(shown.is_placement_pending);
+        assert!(
+            shown
+                .state_reason
+                .starts_with("waiting for a slot to start"),
+            "{}",
+            shown.state_reason
+        );
+
+        api.stop_sandbox(Request::new(api::SandboxRef {
+            sandbox_id: "sbx_lost".into(),
+        }))
+        .await
+        .unwrap();
+        let store = Arc::clone(api.0.sandboxes.store());
+        assert!(store.list_pending().await.unwrap().is_empty());
+
+        api.start_sandbox(start()).await.unwrap_err();
+        let pending = store.list_pending().await.unwrap();
+        api.retry_pending(pending.clone()).await;
+        assert_eq!(store.list_pending().await.unwrap().len(), 1);
+        store.release_slots(&held.id).await.unwrap();
+        api.retry_pending(pending).await;
+        assert!(store.list_pending().await.unwrap().is_empty());
+        let (started, _) = api.0.sandboxes.placed("sbx_lost").await.unwrap();
+        assert_eq!(started.node_id, "small");
+    }
+
+    /// A move to a full node waits where it is, and goes once a slot frees
+    /// there; a remove cancels a waiting move.
+    #[tokio::test]
+    async fn a_move_to_a_full_node_waits_and_completes_once_a_slot_frees() {
+        let api = fleet(&[
+            ("acme-1", &["firecracker"], plain()),
+            ("acme-2", &["firecracker"], capped(1)),
+        ])
+        .await;
+        lease(&api, "acme-1", "acme").await;
+        lease(&api, "acme-2", "acme").await;
+        let store = Arc::clone(api.0.sandboxes.store());
+        let rules = api.0.nodes.rules("acme-2");
+        store
+            .claim_slot(
+                &burrow_store::SlotClaim {
+                    holder: "sbx_other".into(),
+                    node_id: "acme-2".into(),
+                    class: "firecracker".into(),
+                    lessee: "acme".into(),
+                    at_ms: 1,
+                },
+                &rules,
+            )
+            .await
+            .unwrap();
+        let mover = loop {
+            let created = api
+                .create_sandbox(create("linux", "acme"))
+                .await
+                .unwrap()
+                .into_inner();
+            if created.node_id == "acme-1" {
+                break created;
+            }
+        };
+        let moving = || {
+            Request::new(api::MoveSandboxRequest {
+                sandbox_id: mover.id.clone(),
+                node_id: "acme-2".into(),
+                ..Default::default()
+            })
+        };
+        let waits = api.move_sandbox(moving()).await.unwrap_err();
+        assert_eq!(
+            waits.code(),
+            tonic::Code::ResourceExhausted,
+            "{}",
+            waits.message()
+        );
+        assert!(
+            waits.message().contains("the move waits"),
+            "{}",
+            waits.message()
+        );
+        let (stays, _) = api.0.sandboxes.placed(&mover.id).await.unwrap();
+        assert_eq!(stays.node_id, "acme-1");
+
+        store.release_slots("sbx_other").await.unwrap();
+        api.retry_pending(store.list_pending().await.unwrap()).await;
+        assert!(store.list_pending().await.unwrap().is_empty());
+        let (moved, _) = api.0.sandboxes.placed(&mover.id).await.unwrap();
+        assert_eq!(moved.node_id, "acme-2");
+
+        let other = api
+            .create_sandbox(create("linux", "acme"))
+            .await
+            .unwrap()
+            .into_inner();
+        api.move_sandbox(Request::new(api::MoveSandboxRequest {
+            sandbox_id: other.id.clone(),
+            node_id: "acme-2".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+        assert_eq!(store.list_pending().await.unwrap().len(), 1);
+        api.0.sandboxes.remove(&other.id).await.unwrap();
+        assert!(store.list_pending().await.unwrap().is_empty());
     }
 }
