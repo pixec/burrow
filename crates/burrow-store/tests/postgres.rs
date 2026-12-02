@@ -987,3 +987,99 @@ async fn racing_slot_claims_never_pass_a_cap_on_postgres() {
     }
     stores[0].release_lease(&node, "acme", 2, "").await.unwrap();
 }
+
+/// The lease, slot and pending-placement statements on Postgres: a lease is
+/// refused on a node a sandbox occupies however many rows name it, a
+/// recovered sandbox moves its slot, and a pending placement round-trips.
+#[tokio::test]
+#[ignore]
+async fn leases_slots_and_pending_placements_on_postgres() {
+    use burrow_store::{Claimed, Granted, NodeRules, PendingPlacementRow, Released, SlotClaim};
+    let url = std::env::var("BURROW_TEST_DATABASE_URL").unwrap();
+    let store = Store::connect_postgres(&url).await.unwrap();
+    let run = format!("p{}", std::process::id());
+    let (dead, live, sandbox) = (
+        format!("{run}_dead"),
+        format!("{run}_live"),
+        format!("{run}_s"),
+    );
+    let claim = |node: &str| SlotClaim {
+        holder: sandbox.clone(),
+        node_id: node.into(),
+        class: "fc".into(),
+        lessee: String::new(),
+        at_ms: 1,
+    };
+    store
+        .insert_placement(&PlacementRow {
+            id: sandbox.clone(),
+            node_id: dead.clone(),
+            generation: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let rules = NodeRules::default();
+    assert_eq!(
+        store.claim_slot(&claim(&dead), &rules).await.unwrap(),
+        Claimed::Taken
+    );
+    assert_eq!(
+        store.grant_lease(&dead, "acme", 1, 1, "").await.unwrap(),
+        Granted::Occupied(1)
+    );
+    assert!(
+        store
+            .unplace_placement(&sandbox, &dead, 1, &[])
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.claim_slot(&claim(&live), &rules).await.unwrap(),
+        Claimed::Taken
+    );
+    assert!(store.list_slots(Some(&dead)).await.unwrap().is_empty());
+
+    let pending = PendingPlacementRow {
+        sandbox_id: sandbox.clone(),
+        lessee: "acme".into(),
+        node_labels: "{}".into(),
+        reason: "no slot free".into(),
+        requested_at_ms: 1,
+        ..Default::default()
+    };
+    store.put_pending(&pending).await.unwrap();
+    store.put_pending(&pending).await.unwrap();
+    store.touch_pending(&sandbox, "still", 2).await.unwrap();
+    assert!(
+        store
+            .list_pending()
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.sandbox_id == sandbox && row.reason == "still")
+    );
+    store.remove_placement(&sandbox).await.unwrap();
+    assert!(store.remove_pending(&sandbox).await.unwrap().is_none());
+    assert!(store.list_slots(Some(&live)).await.unwrap().is_empty());
+    store.room_fingerprint().await.unwrap();
+
+    assert_eq!(
+        store.grant_lease(&dead, "acme", 1, 1, "").await.unwrap(),
+        Granted::Granted
+    );
+    let volume = format!("{run}_v");
+    store
+        .insert_volume_of(&volume, &dead, "acme", 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.release_lease(&dead, "acme", 2, "").await.unwrap(),
+        Released::Refused(_)
+    ));
+    store.remove_volume(&volume).await.unwrap();
+    assert_eq!(
+        store.release_lease(&dead, "acme", 2, "").await.unwrap(),
+        Released::Released
+    );
+}
