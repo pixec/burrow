@@ -68,8 +68,12 @@ pub use vz::{MacOsBoot, Requirements, VzConfig};
 /// soon as it arrives, there being no udev in the guest to do it, and in
 /// ZONE_MOVABLE, which the kernel keeps its own allocations out of so that the
 /// memory can be emptied and unplugged again.
+/// `i8042.dumbkbd` binds Firecracker's keyboard controller without probing
+/// it: the controller answers none of the keyboard's commands, and waiting
+/// out each one held the boot for half a second. It is a no-op on a guest
+/// without one.
 pub const DEFAULT_BOOT_ARGS: &str =
-    "console=ttyS0 reboot=k panic=1 memhp_default_state=online_movable";
+    "console=ttyS0 reboot=k panic=1 memhp_default_state=online_movable i8042.dumbkbd";
 
 /// What a guest's memory moves in, the virtio-mem block size both backends
 /// use.
