@@ -1570,4 +1570,40 @@ mod tests {
         api.0.sandboxes.remove(&other.id).await.unwrap();
         assert!(store.list_pending().await.unwrap().is_empty());
     }
+
+    /// A durable snapshot whose node is full for its lessee restores on
+    /// another node of the lessee instead.
+    #[tokio::test]
+    async fn a_snapshot_on_a_full_node_restores_on_the_lessees_other_node() {
+        let api = fleet(&[
+            ("acme-1", &["firecracker"], capped(1)),
+            ("acme-2", &["firecracker"], plain()),
+        ])
+        .await;
+        lease(&api, "acme-1", "acme").await;
+        lease(&api, "acme-2", "acme").await;
+        snapshot_of(&api, "snap_acme", "acme-1", "acme", "firecracker").await;
+        let rules = api.0.nodes.rules("acme-1");
+        api.0
+            .sandboxes
+            .store()
+            .claim_slot(
+                &burrow_store::SlotClaim {
+                    holder: "sbx_full".into(),
+                    node_id: "acme-1".into(),
+                    class: "firecracker".into(),
+                    lessee: "acme".into(),
+                    at_ms: 1,
+                },
+                &rules,
+            )
+            .await
+            .unwrap();
+        let restored = api
+            .create_sandbox(restore("snap_acme", "acme"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(restored.node_id, "acme-2");
+    }
 }

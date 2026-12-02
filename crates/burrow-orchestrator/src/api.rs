@@ -1558,6 +1558,34 @@ impl ApiService {
         if holder.is_none() && !snapshot.is_durable && self.refresh_durable(id).await {
             snapshot.is_durable = true;
         }
+        // A durable snapshot whose node has no slot for its lessee restores
+        // on another of the lessee's nodes instead, as though its node were
+        // gone. A macOS guest's stays on its Mac.
+        let mut early = None;
+        let holder = match holder {
+            Some(node_id)
+                if snapshot.is_durable && snapshot.hypervisor != Hypervisor::Vz.as_str() =>
+            {
+                match self
+                    .claim_slot(
+                        &node_id,
+                        sandbox_id,
+                        &want.lessee,
+                        &snapshot.hypervisor,
+                        &snapshot.build_digest,
+                    )
+                    .await
+                {
+                    Ok(slot) => {
+                        early = Some(slot);
+                        Some(node_id)
+                    }
+                    Err(leases::SlotRefused::Full(_) | leases::SlotRefused::NotLeased(_)) => None,
+                    Err(refused) => return Err(refused.into_status()),
+                }
+            }
+            held => held,
+        };
         let (node_id, placed) = match holder {
             Some(node_id) => {
                 self.require_labels(&node_id, &want.node_labels)?;
@@ -1656,9 +1684,10 @@ impl ApiService {
             .get(&endpoint, &node_id, self.0.node_key.as_ref())
             .await
             .map_err(|err| Status::unavailable(format!("cannot reach node {node_id}: {err}")))?;
-        let slot = match placed {
-            Some(_) => None,
-            None => Some(
+        let slot = match (placed.is_some(), early) {
+            (true, _) => None,
+            (false, Some(slot)) => Some(slot),
+            (false, None) => Some(
                 self.claim_pinned_until(
                     &node_id,
                     sandbox_id,
