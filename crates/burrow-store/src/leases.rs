@@ -202,8 +202,8 @@ impl Store {
                 return Ok(Granted::Leased(holder));
             }
             let (occupied,): (i64,) = sqlx::query_as(
-                "SELECT (SELECT COUNT(*) FROM placements WHERE node_id=$1)
-                      + (SELECT COUNT(*) FROM node_slots WHERE node_id=$1)
+                "SELECT (SELECT COUNT(*) FROM (SELECT id FROM placements WHERE node_id=$1
+                         UNION SELECT holder FROM node_slots WHERE node_id=$1) AS held)
                       + (SELECT COUNT(*) FROM snapshots WHERE node_id=$1 AND lessee <> $2)
                       + (SELECT COUNT(*) FROM volumes WHERE node_id=$1 AND lessee <> $2)",
             )
@@ -805,7 +805,20 @@ mod tests {
             store.grant_lease("n1", "acme", 1, 1, "").await.unwrap(),
             Granted::Occupied(1)
         );
-        store.release_slots("a").await.unwrap();
+        store
+            .insert_placement(&crate::PlacementRow {
+                id: "a".into(),
+                node_id: "n1".into(),
+                generation: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.grant_lease("n1", "acme", 1, 1, "").await.unwrap(),
+            Granted::Occupied(1)
+        );
+        store.remove_placement("a").await.unwrap();
         store
             .insert_snapshot_of("s", "n1", "other", 1)
             .await
