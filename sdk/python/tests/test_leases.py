@@ -155,3 +155,17 @@ def test_a_volume_names_its_lessee():
     volume = burrow.volumes.create("data", lessee="acme")
     assert transport.requests["CreateVolume"].lessee == "acme"
     assert volume.lessee == "acme"
+
+
+def test_a_snapshot_names_its_lessee():
+    burrow, transport = _burrow(
+        {
+            "ListSnapshots": api_pb2.ListSnapshotsResponse(
+                snapshots=[common_pb2.Snapshot(id="snap_1", lessee="acme")]
+            )
+        }
+    )
+    burrow.snapshots._transport = transport
+    [snapshot] = burrow.snapshots.list(lessee="acme")
+    assert transport.requests["ListSnapshots"].lessee == "acme"
+    assert snapshot.lessee == "acme"

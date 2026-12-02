@@ -225,7 +225,7 @@ export class Snapshots {
   async list(options: ListSnapshotsOptions = {}): Promise<Snapshot[]> {
     const res = await this.transport.unary<any, any>(
       "ListSnapshots",
-      { sandboxId: options.sandboxId ?? "" },
+      { sandboxId: options.sandboxId ?? "", lessee: options.lessee ?? "" },
       options.timeoutMs,
       options.signal,
     );

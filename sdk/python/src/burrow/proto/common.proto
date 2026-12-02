@@ -901,6 +901,9 @@ message Snapshot {
   int64 expires_at_unix_ms = 19;
   // The build its sandbox ran, `sha256:<hex>`.
   string build_digest = 22;
+  // The lessee of the sandbox it was taken of, empty for none. Filled in by
+  // the orchestrator. Only a create for the same lessee restores it.
+  string lessee = 23;
 }
 
 message NodeInfo {

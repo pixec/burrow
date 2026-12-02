@@ -489,6 +489,16 @@ impl Store {
         Ok(done == 1)
     }
 
+    /// Each recorded snapshot's lessee, by id.
+    pub async fn snapshot_lessees(&self) -> Result<std::collections::HashMap<String, String>> {
+        let rows: Vec<(String, String)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT id, lessee FROM snapshots",
+        )
+        .fetch_all(pool)
+        .await)?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Each recorded volume's lessee, by name.
     pub async fn volume_lessees(&self) -> Result<std::collections::HashMap<String, String>> {
         let rows: Vec<(String, String)> = on_pool!(self, pool => sqlx::query_as(

@@ -224,8 +224,9 @@ impl Manifest {
             sandbox_id: self.sandbox_id.clone(),
             template: self.template.clone(),
             build_digest: self.build_digest.clone(),
-            // The orchestrator stamps this from its own view of the fleet.
+            // The orchestrator stamps these from its own view of the fleet.
             node_id: String::new(),
+            lessee: String::new(),
             resources: Some(self.resources(Default::default())),
             created_at_unix_ms: self.created_unix_ms,
             size_bytes: self.size_bytes,

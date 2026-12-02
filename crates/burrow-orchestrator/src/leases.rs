@@ -1326,4 +1326,32 @@ mod tests {
             refused.message()
         );
     }
+
+    /// A snapshot shows the lessee of the sandbox it was taken of, and a
+    /// listing filters by it.
+    #[tokio::test]
+    async fn a_snapshot_shows_and_filters_by_its_lessee() {
+        let api = fleet(&[("n1", &["firecracker"], plain())]).await;
+        snapshot_of(&api, "snap_acme", "n1", "acme", "firecracker").await;
+        snapshot_of(&api, "snap_none", "n1", "", "firecracker").await;
+        let got = api
+            .get_snapshot(Request::new(api::SnapshotRef {
+                id: "snap_acme".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.lessee, "acme");
+        let listed = api
+            .list_snapshots(Request::new(api::ListSnapshotsRequest {
+                lessee: "acme".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .snapshots;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "snap_acme");
+    }
 }

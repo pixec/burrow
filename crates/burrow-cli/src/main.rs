@@ -2223,6 +2223,9 @@ enum SnapshotCommand {
     Ls {
         /// Only snapshots taken of this sandbox.
         sandbox: Option<String>,
+        /// Only snapshots of this lessee's sandboxes.
+        #[arg(long)]
+        lessee: Option<String>,
     },
     /// Delete snapshots, freeing their disk on the node holding them.
     #[command(alias = "delete")]
@@ -3953,10 +3956,11 @@ async fn main() -> anyhow::Result<()> {
             sandbox,
             expiration_secs,
         }) => create_snapshot(&mut client, sandbox, expiration_secs).await?,
-        Command::Snapshot(SnapshotCommand::Ls { sandbox }) => {
+        Command::Snapshot(SnapshotCommand::Ls { sandbox, lessee }) => {
             let resp = client
                 .list_snapshots(api::ListSnapshotsRequest {
                     sandbox_id: sandbox.unwrap_or_default(),
+                    lessee: lessee.unwrap_or_default(),
                 })
                 .await?
                 .into_inner();
@@ -3964,8 +3968,8 @@ async fn main() -> anyhow::Result<()> {
                 println!("no snapshots");
             } else {
                 println!(
-                    "{:<38} {:<24} {:<16} {:>8}  {:<21} {:<21} EXPIRES",
-                    "SNAPSHOT", "SANDBOX", "TEMPLATE", "SIZE", "CREATED", "WHERE"
+                    "{:<38} {:<24} {:<16} {:>8}  {:<21} {:<21} {:<16} EXPIRES",
+                    "SNAPSHOT", "SANDBOX", "TEMPLATE", "SIZE", "CREATED", "WHERE", "LESSEE"
                 );
                 for snapshot in resp.snapshots {
                     let location = match (snapshot.node_id.is_empty(), snapshot.is_durable) {
@@ -3974,13 +3978,17 @@ async fn main() -> anyhow::Result<()> {
                         (true, _) => "object store".to_string(),
                     };
                     println!(
-                        "{:<38} {:<24} {:<16} {:>7}M  {:<21} {:<21} {}",
+                        "{:<38} {:<24} {:<16} {:>7}M  {:<21} {:<21} {:<16} {}",
                         snapshot.id,
                         truncate(&snapshot.sandbox_id, 24),
                         truncate(&snapshot.template, 16),
                         snapshot.size_bytes / (1024 * 1024),
                         rfc3339_from_unix_ms(snapshot.created_at_unix_ms),
                         truncate(&location, 21),
+                        match snapshot.lessee.as_str() {
+                            "" => "-".to_string(),
+                            lessee => truncate(&sanitize(lessee), 16),
+                        },
                         match snapshot.expires_at_unix_ms {
                             0 => "never".to_string(),
                             at => rfc3339_from_unix_ms(at),

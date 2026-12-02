@@ -828,8 +828,14 @@ pub async fn named_snapshots(
     state: &OrchestratorState,
     mut listed: Vec<burrow_proto::common::v1::Snapshot>,
 ) -> burrow_store::Result<Vec<burrow_proto::common::v1::Snapshot>> {
-    let named = state.sandboxes.store().snapshot_ids().await?;
-    listed.retain(|snapshot| named.contains(&snapshot.id));
+    let named = state.sandboxes.store().snapshot_lessees().await?;
+    listed.retain_mut(|snapshot| match named.get(&snapshot.id) {
+        Some(lessee) => {
+            snapshot.lessee = lessee.clone();
+            true
+        }
+        None => false,
+    });
     Ok(listed)
 }
 

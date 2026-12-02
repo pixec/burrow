@@ -42,6 +42,9 @@ class Snapshot:
         # The sandbox the state was taken from. It may since have been deleted.
         self.sandbox_id = raw.sandbox_id
         self.template = raw.template
+        # The lessee of the sandbox it was taken of, empty for none. Only a
+        # create for the same lessee restores it.
+        self.lessee = raw.lessee
         # The node holding it locally. Empty when only the object store holds
         # it.
         self.node_id = raw.node_id

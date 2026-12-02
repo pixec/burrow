@@ -273,11 +273,11 @@ class Snapshots:
         raw = self._transport.unary("GetSnapshot", api_pb2.SnapshotRef(id=snapshot_id))
         return Snapshot(self._transport.retain(), raw)
 
-    def list(self, *, sandbox_id: str = "") -> List[Snapshot]:
+    def list(self, *, sandbox_id: str = "", lessee: str = "") -> List[Snapshot]:
         """Lists snapshots, newest first, optionally only those taken of one
-        sandbox (by id or name)."""
+        sandbox (by id or name), or of one lessee's sandboxes."""
         res = self._transport.unary(
-            "ListSnapshots", api_pb2.ListSnapshotsRequest(sandbox_id=sandbox_id)
+            "ListSnapshots", api_pb2.ListSnapshotsRequest(sandbox_id=sandbox_id, lessee=lessee)
         )
         return [Snapshot(self._transport.retain(), raw) for raw in res.snapshots]
 

@@ -19,6 +19,8 @@ export interface SnapshotOptions extends CallOptions {
 export interface ListSnapshotsOptions extends CallOptions {
   /** Only snapshots taken of this sandbox, by id or name. */
   sandboxId?: string;
+  /** Only snapshots of this lessee's sandboxes. */
+  lessee?: string;
 }
 
 /**
@@ -47,6 +49,8 @@ export class Snapshot {
   /** The sandbox the state was taken from. It may since have been deleted. */
   readonly sandboxId: string;
   readonly template: string;
+  /** The lessee of the sandbox it was taken of, `""` for none. */
+  readonly lessee: string;
   /**
    * The node holding it locally. Empty when only the object store holds it.
    */
@@ -80,6 +84,7 @@ export class Snapshot {
     this.id = String(raw.id);
     this.sandboxId = String(raw.sandboxId ?? "");
     this.template = String(raw.template ?? "");
+    this.lessee = String(raw.lessee ?? "");
     this.nodeId = String(raw.nodeId ?? "");
     this.resources = fromResourcePolicy(raw.resources);
     this.createdAt = dateOf(raw.createdAtUnixMs);

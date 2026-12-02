@@ -1332,6 +1332,8 @@ message CreateSnapshotRequest {
 message ListSnapshotsRequest {
   // Only snapshots taken of this sandbox; empty lists every one in the fleet.
   string sandbox_id = 1;
+  // Only snapshots of this lessee's sandboxes.
+  string lessee = 2;
 }
 
 message ListSnapshotsResponse {

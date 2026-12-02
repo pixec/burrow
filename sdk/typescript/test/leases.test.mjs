@@ -126,3 +126,12 @@ test("a volume names its lessee", async () => {
   assert.equal(requests.CreateVolume.lessee, "acme");
   assert.equal(volume.lessee, "acme");
 });
+
+test("a snapshot names its lessee", async () => {
+  const { requests, transport } = recorded({ ListSnapshots: { snapshots: [{ id: "snap_1", lessee: "acme" }] } });
+  const burrow = fakeBurrow(transport);
+  burrow.snapshots.transport = transport;
+  const [snapshot] = await burrow.snapshots.list({ lessee: "acme" });
+  assert.equal(requests.ListSnapshots.lessee, "acme");
+  assert.equal(snapshot.lessee, "acme");
+});

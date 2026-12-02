@@ -3518,16 +3518,19 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::ListSnapshotsRequest>,
     ) -> Result<Response<api::ListSnapshotsResponse>, Status> {
-        let sandbox = req.into_inner().sandbox_id;
-        let sandbox = if sandbox.is_empty() {
+        let req = req.into_inner();
+        let sandbox = if req.sandbox_id.is_empty() {
             None
         } else {
-            Some(self.resolve(&sandbox).await)
+            Some(self.resolve(&req.sandbox_id).await)
         };
         let listed = self.0.snapshots.list(sandbox.as_deref());
-        let snapshots = crate::named_snapshots(&self.0, listed)
+        let mut snapshots = crate::named_snapshots(&self.0, listed)
             .await
             .map_err(|err| Status::unavailable(format!("reading snapshots: {err}")))?;
+        if !req.lessee.is_empty() {
+            snapshots.retain(|snapshot| snapshot.lessee == req.lessee);
+        }
         Ok(Response::new(api::ListSnapshotsResponse { snapshots }))
     }
 
@@ -3536,8 +3539,14 @@ impl Burrow for ApiService {
         req: Request<api::SnapshotRef>,
     ) -> Result<Response<common::Snapshot>, Status> {
         let id = req.into_inner().id;
-        self.snapshot(&id)
+        let snapshot = self
+            .snapshot(&id)
             .await
+            .ok_or_else(|| Status::not_found(format!("no snapshot {id}")))?;
+        crate::named_snapshots(&self.0, vec![snapshot])
+            .await
+            .map_err(|err| Status::unavailable(format!("reading snapshots: {err}")))?
+            .pop()
             .map(Response::new)
             .ok_or_else(|| Status::not_found(format!("no snapshot {id}")))
     }
