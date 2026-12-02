@@ -355,6 +355,9 @@ pub struct NodeConfig {
     /// Whether a suspended or stopped sandbox's CPU charge is released while
     /// it has no VM (`--cpu-suspend-release`).
     pub cpu_suspend_release: bool,
+    /// The most sandboxes, and VMs of any kind, the node holds at once
+    /// (`--max-sandboxes`).
+    pub slot_caps: crate::slots::SlotCaps,
     /// What this node itself reaches beyond the control plane: its object
     /// store, its registries and its resolver, which the pool must not hold.
     pub depends_on: Vec<std::net::IpAddr>,
@@ -3854,8 +3857,8 @@ pub struct SandboxManager {
     /// The userspace network stacks of sandboxes without a tap, which the
     /// firewall sync drives instead of nftables.
     usernets: crate::macnode::UserNets,
-    /// The macOS guests starting on this Mac, held against Apple's limit.
-    mac_slots: crate::macnode::Slots,
+    /// The node's slot caps and the VMs starting against them.
+    slots: crate::slots::Slots,
     /// Tailcat servers for the sandboxes shared here.
     shares: Arc<crate::share::Shares>,
     /// Source-address -> egress policy, consulted by the proxy.
@@ -4180,6 +4183,7 @@ impl SandboxManager {
         vault: burrow_common::vault::Vault,
     ) -> Self {
         crate::keys::install(&config.data_keys);
+        let slot_caps = config.slot_caps.clone();
         Self {
             vault: Arc::new(vault),
             inspection_ca: Arc::new(std::sync::Mutex::new(None)),
@@ -4234,7 +4238,7 @@ impl SandboxManager {
             ipam: Default::default(),
             ports: Arc::new(Mutex::new(HashMap::new())),
             usernets: Default::default(),
-            mac_slots: Default::default(),
+            slots: crate::slots::Slots::new(slot_caps),
             proxy_policies,
             resolutions,
             denied,
@@ -6769,6 +6773,14 @@ impl SandboxManager {
         Ok(sandbox.record())
     }
 
+    /// Records the lessee a sandbox runs for.
+    pub async fn set_lessee(&self, id: &str, lessee: String) -> Result<common::Sandbox, Status> {
+        let sandbox = self.get(id).await?;
+        sandbox.base_record.lock().unwrap().lessee = lessee;
+        self.persist(&sandbox).await;
+        Ok(sandbox.record())
+    }
+
     /// Has a Windows guest that carries an activation activate, installing
     /// `product_key` first when one is given, and records how it went. Off
     /// this task: activation against a KMS host that does not answer takes
@@ -7897,27 +7909,33 @@ impl SandboxManager {
         *self.inspection_ca.lock().unwrap() = Some(InspectionRoot { pem, fingerprint });
     }
 
-    /// Holds one of the Mac's macOS guest slots for `id` while its VM starts,
-    /// or nothing for any other guest.
-    pub(crate) async fn reserve_mac_slot(
+    /// Holds a slot of `class`, a hypervisor, for `id` while its VM starts,
+    /// or for a VM that is not a sandbox while it runs, refusing one past the
+    /// node's caps. Every sandbox the node holds counts, whatever its state.
+    pub(crate) async fn hold_slot(
         &self,
         id: &str,
-        guest_os: burrow_vmm::GuestOs,
-    ) -> Result<Option<crate::macnode::Slot>, Status> {
-        if !crate::macnode::is_macos(guest_os) {
-            return Ok(None);
-        }
+        class: &str,
+    ) -> Result<crate::slots::Slot, Status> {
+        self.reserve_slot(id, class, false).await
+    }
+
+    async fn reserve_slot(
+        &self,
+        id: &str,
+        class: &str,
+        is_unrecorded: bool,
+    ) -> Result<crate::slots::Slot, Status> {
         let sandboxes = self.sandboxes.lock().await;
-        let running = sandboxes
+        let held = sandboxes
             .values()
-            .filter(|sandbox| {
-                sandbox.is_running()
-                    && burrow_vmm::GuestOs::from_record(
-                        &sandbox.base_record.lock().unwrap().guest_os,
-                    ) == Some(guest_os)
-            })
-            .map(|sandbox| sandbox.id().to_string());
-        self.mac_slots.reserve(id, running).map(Some)
+            .map(|sandbox| (sandbox.id().to_string(), sandbox.hypervisor.to_string()));
+        self.slots.reserve(id, class, held, is_unrecorded)
+    }
+
+    /// The slots warm builds hold, which no orchestrator row records.
+    pub fn unrecorded_slots(&self) -> HashMap<String, u32> {
+        self.slots.unrecorded()
     }
 
     /// The audit log node-side policy events are written to.
@@ -8424,6 +8442,9 @@ impl SandboxManager {
             )));
         }
         let _charged = self.admit_disk("", "warm a template", estimate).await?;
+        let _slot = self
+            .reserve_slot(&format!("warm:{template}"), &hypervisor.to_string(), true)
+            .await?;
         let trust = self.warm_trust(template).await;
         let pool = self.ipam().await?.pool();
         crate::warm::build_warm_snapshot(
@@ -9551,10 +9572,11 @@ impl SandboxManager {
         };
         // Held until the sandbox is registered running, so a create racing
         // this one sees it either starting or running.
-        let slot = match self.seeded_environment(&template, seed).await.machine() {
-            Ok((_, guest_os)) => self.reserve_mac_slot(&id, guest_os).await,
-            Err(_) => Ok(None),
+        let class = match self.seeded_environment(&template, seed).await.machine() {
+            Ok((hypervisor, _)) => hypervisor.to_string(),
+            Err(_) => String::new(),
         };
+        let slot = self.hold_slot(&id, &class).await;
         let _slot = match slot {
             Ok(slot) => slot,
             Err(err) => {
@@ -10808,6 +10830,7 @@ impl SandboxManager {
                 &reshape.applied(shape.clone()),
             )
             .await?;
+        let _slot = self.hold_slot(&id, &hypervisor.to_string()).await?;
 
         {
             let sandboxes = self.sandboxes.lock().await;
@@ -11059,7 +11082,9 @@ impl SandboxManager {
         if let Some(wanted) = &wanted {
             plan_reshape("a fork", &source.restored_shape(), wanted)?;
         }
-        let _slot = self.reserve_mac_slot(&child_id, source.guest_os()).await?;
+        let _slot = self
+            .hold_slot(&child_id, &source.hypervisor.to_string())
+            .await?;
         let staged = self
             .config
             .sandbox_dir(&format!(".fork-{child_id}"), source.hypervisor);
@@ -11859,7 +11884,7 @@ impl SandboxManager {
         };
         let record = sandbox.record();
         let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
-        let _slot = self.reserve_mac_slot(id, guest_os).await?;
+        let _slot = self.hold_slot(id, &sandbox.hypervisor.to_string()).await?;
         // Sent again, so a guest given another root before this node's
         // changed has the one its leaves now chain to. A guest that already
         // holds it has nothing to do.
@@ -12124,7 +12149,7 @@ impl SandboxManager {
             None
         };
         let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
-        let _slot = self.reserve_mac_slot(id, guest_os).await?;
+        let _slot = self.hold_slot(id, &sandbox.hypervisor.to_string()).await?;
         match (&take, &named) {
             (KernelTake::Build, _) => self.take_template_kernel(&sandbox).await?,
             (_, Some(named)) => self.take_node_kernel(&sandbox, named).await?,
@@ -13549,6 +13574,7 @@ impl SandboxManager {
         }
         let mut record = record;
         self.unseal_from_store(&mut record, &manifest.secrets)?;
+        let _slot = self.hold_slot(&id, &hypervisor.to_string()).await?;
         {
             let sandboxes = self.sandboxes.lock().await;
             let mut creating = self.creating.lock().await;
@@ -15484,6 +15510,7 @@ pub(crate) mod tests {
                 },
                 cpu_overcommit: 1.0,
                 cpu_suspend_release: false,
+                slot_caps: Default::default(),
                 cold_boots: 0,
                 cold_boot_wait: std::time::Duration::ZERO,
                 depends_on: Vec::new(),

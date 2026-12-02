@@ -47,6 +47,7 @@ mod rootdisk;
 mod sandbox;
 mod serve;
 mod share;
+mod slots;
 mod snapshot;
 mod spec;
 mod staged;

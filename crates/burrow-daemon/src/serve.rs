@@ -314,6 +314,20 @@ pub struct ServeArgs {
     /// while the sandbox stays suspended or stopped and its state is kept.
     #[arg(long, default_value_t = false, env = "BURROWD_CPU_SUSPEND_RELEASE")]
     pub cpu_suspend_release: bool,
+    /// Take only sandboxes whose lessee holds this node's lease. A node
+    /// offering vz requires a lease whether or not this is given.
+    #[arg(
+        long = "require-lease",
+        default_value_t = false,
+        env = "BURROWD_REQUIRE_LEASE"
+    )]
+    pub is_lease_required: bool,
+    /// The most sandboxes the node holds at once, in any state: a total
+    /// (`10`), or a hypervisor's cap (`vz=2`), repeatable or comma-separated.
+    /// Builds and warm builds hold a slot while their VM runs. A node offering
+    /// vz caps vz at 2, Apple's licence, and refuses a higher value.
+    #[arg(long, value_delimiter = ',', env = "BURROWD_MAX_SANDBOXES")]
+    pub max_sandboxes: Vec<String>,
     /// Sandboxes that may boot cold at once; more wait their turn. Booting
     /// keeps a guest's vCPUs busy until its agent accepts, so under
     /// `--cpu-overcommit` a burst of boots can take every host CPU. Creates,
@@ -908,6 +922,11 @@ fn local_node_info(args: &ServeArgs) -> anyhow::Result<NodeInfo> {
             .map(|n| n.get() as u32)
             .unwrap_or(1),
         cpu_overcommit: args.cpu_overcommit,
+        // Filled in once the hypervisors are known, as their caps depend on
+        // them.
+        is_lease_required: false,
+        max_sandboxes: 0,
+        max_sandboxes_by_hypervisor: Default::default(),
         total_mem_mib: sys.total_memory() / (1024 * 1024),
         hostname: sysinfo::System::host_name().unwrap_or_default(),
         labels,
@@ -1162,6 +1181,7 @@ async fn current_status(sandboxes: &SandboxManager, data_dir: &std::path::Path) 
         // them; either way a resume re-admits before the VM starts.
         committed_cpu_millis,
         sleeping_cpu_millis,
+        unrecorded_slots: sandboxes.unrecorded_slots(),
         volumes: sandboxes.volumes().list().await,
         gc_succeeded_at_unix_ms: sandboxes.metrics().collector.succeeded_at() * 1000,
         gc_error: sandboxes.metrics().collector.error().unwrap_or_default(),
@@ -2142,6 +2162,17 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         })
         .collect();
     node_info.hypervisors = hypervisors.iter().map(|h| h.to_string()).collect();
+    let slot_caps = crate::slots::SlotCaps::parse(&args.max_sandboxes)
+        .map_err(|err| anyhow::anyhow!("--max-sandboxes: {err}"))?
+        .offering(&hypervisors);
+    node_info.max_sandboxes = slot_caps.total;
+    node_info.max_sandboxes_by_hypervisor = slot_caps
+        .by_hypervisor
+        .iter()
+        .map(|(class, max)| (class.clone(), *max))
+        .collect();
+    node_info.is_lease_required =
+        args.is_lease_required || hypervisors.contains(&burrow_vmm::Hypervisor::Vz);
     warn_if_firecracker_lacks_huge_pages(&hypervisors);
     warn_unless_encrypted_at_rest(&args.data_dir);
     node_info.is_nested_virt_supported = hypervisors
@@ -2320,6 +2351,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             },
             cpu_overcommit: args.cpu_overcommit,
             cpu_suspend_release: args.cpu_suspend_release,
+            slot_caps,
             cold_boots: args
                 .cold_boots
                 .unwrap_or_else(crate::coldboot::default_limit),

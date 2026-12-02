@@ -39,6 +39,10 @@ impl Hypervisor {
 /// reporting `written` took. Burrow builds each VMM from an upstream release
 /// with its own patch series, `<release>-burrow.<patches>+<digest>`, and
 /// only the build that wrote a snapshot is known to read it back.
+/// The most macOS guests a Mac runs at once under vz: Apple's licence allows
+/// two macOS virtual machines per Mac.
+pub const VZ_MAX_SANDBOXES: u32 = 2;
+
 pub fn restores_under(written: &str, running: &str) -> bool {
     written == running || crate::migrate_0_1::restores_under(written, running)
 }

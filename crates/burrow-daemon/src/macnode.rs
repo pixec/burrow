@@ -151,65 +151,6 @@ pub fn apply(spec: &mut MachineSpec, resources: &common::ResourcePolicy) -> Resu
     }
 }
 
-/// macOS guests one Mac may run at once, by Apple's licence.
-#[cfg(target_os = "macos")]
-const MAX_RUNNING: usize = burrow_vmm::vz::MAX_RUNNING;
-#[cfg(not(target_os = "macos"))]
-const MAX_RUNNING: usize = 2;
-
-/// The macOS guests starting on this Mac, each holding one of its slots.
-///
-/// A guest counts against the limit from the moment its create, boot or
-/// resume is admitted rather than once it runs, so two that start together
-/// cannot both see a free slot.
-#[derive(Clone, Default)]
-pub struct Slots {
-    starting: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-}
-
-/// One slot, held while a guest starts and given back when dropped. By then
-/// a guest that started counts as running instead.
-pub struct Slot {
-    starting: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    id: String,
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.starting.lock().unwrap().remove(&self.id);
-    }
-}
-
-impl Slots {
-    /// Takes a slot for `id`, refusing a third guest. `running` is every
-    /// macOS sandbox running now, read under the lock its state changes
-    /// under, which the caller holds until this returns: a guest cannot
-    /// stop counting as starting before it counts as running.
-    #[allow(clippy::result_large_err)]
-    pub fn reserve(
-        &self,
-        id: &str,
-        running: impl IntoIterator<Item = String>,
-    ) -> Result<Slot, Status> {
-        let mut starting = self.starting.lock().unwrap();
-        let mut held: std::collections::HashSet<String> = running.into_iter().collect();
-        held.extend(starting.iter().cloned());
-        held.remove(id);
-        if held.len() >= MAX_RUNNING {
-            return Err(Status::resource_exhausted(format!(
-                "this Mac already runs or is starting {} macOS guests, the most Apple's \
-                 licence allows",
-                held.len()
-            )));
-        }
-        starting.insert(id.to_string());
-        Ok(Slot {
-            starting: std::sync::Arc::clone(&self.starting),
-            id: id.to_string(),
-        })
-    }
-}
-
 /// The smallest disk macOS installs onto.
 pub const MIN_DISK_MIB: u32 = 28 * 1024;
 /// A `from_ipsw` build's disk when none is asked for.
@@ -603,7 +544,7 @@ async fn install(
         crate::template::BUILD_SANDBOX_PREFIX,
         burrow_common::SandboxId::generate()
     );
-    let _slot = manager.reserve_mac_slot(&build_id, GuestOs::MacOs).await?;
+    let _slot = manager.hold_slot(&build_id, VZ).await?;
     let ipsw = match ipsw {
         Ipsw::Path(path) => {
             if !tokio::fs::try_exists(path).await.unwrap_or(false) {
@@ -1410,47 +1351,6 @@ mod tests {
         seed_disk(&Path::new(&workdir).join(burrow_vmm::VZ_DISK_FILE), &pem)
             .await
             .unwrap();
-    }
-
-    /// Apple's licence caps a Mac at two running macOS guests; the third
-    /// is refused before anything is cloned or booted, whether the other two
-    /// run already or are still starting.
-    #[test]
-    fn a_third_macos_guest_is_refused() {
-        let slots = Slots::default();
-        let none = || std::iter::empty::<String>();
-        let first = slots.reserve("sbx_a", none()).unwrap();
-        let _second = slots.reserve("sbx_b", none()).unwrap();
-        let refused = slots.reserve("sbx_c", none()).err().unwrap();
-        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
-
-        // A started guest gives its slot back and counts as running.
-        drop(first);
-        assert!(slots.reserve("sbx_c", ["sbx_a".to_string()]).is_err());
-        assert!(slots.reserve("sbx_c", none()).is_ok());
-        // Restarting a guest is not a guest more.
-        assert!(slots.reserve("sbx_b", ["sbx_a".to_string()]).is_ok());
-    }
-
-    /// Creates racing for the last slot: exactly as many win as there are
-    /// slots, however they interleave.
-    #[test]
-    fn concurrent_reservations_never_exceed_the_limit() {
-        let slots = Slots::default();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        let won: Vec<_> = (0..8)
-            .map(|i| {
-                let (slots, barrier) = (slots.clone(), std::sync::Arc::clone(&barrier));
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    slots.reserve(&format!("sbx_{i}"), std::iter::empty()).ok()
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .filter_map(|thread| thread.join().unwrap())
-            .collect();
-        assert_eq!(won.len(), MAX_RUNNING);
     }
 
     fn request(name: &str) -> api::BuildTemplateRequest {
