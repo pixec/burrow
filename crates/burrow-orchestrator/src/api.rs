@@ -216,6 +216,12 @@ struct PlacementGuard<'a> {
 impl PlacementGuard<'_> {
     fn keep(mut self) {
         self.is_kept = true;
+        self.keep_slot();
+    }
+
+    /// Keeps the slot whatever becomes of the capacity: for a node that may
+    /// have built the sandbox anyway, whose heartbeats free the slot if not.
+    fn keep_slot(&mut self) {
         if let Some(slot) = self.slot.take() {
             slot.keep();
         }
@@ -422,7 +428,7 @@ impl ApiService {
                 .as_ref()
                 .and_then(|p| p.network.as_ref())
                 .is_some_and(|n| n.is_tls_inspected);
-            let (snapshot, node_id, mut client, placed, slot) = self
+            let (snapshot, node_id, mut client, placed, mut slot) = self
                 .node_for_snapshot(
                     &req.snapshot,
                     &placement,
@@ -437,7 +443,7 @@ impl ApiService {
             let shape = snapshot.resources.clone().unwrap_or_default();
             let pick = |want: u32, have: u32| if want == 0 { have } else { want };
             let is_placed = placed.is_some();
-            let held = match placed {
+            let mut held = match placed {
                 Some(guard) => guard,
                 None => self
                     .hold_growth(
@@ -523,6 +529,12 @@ impl ApiService {
                     lessee: lessee.clone(),
                 })
                 .await;
+            if created.as_ref().is_err_and(is_outcome_unknown) {
+                held.keep_slot();
+                if let Some(slot) = slot.take() {
+                    slot.keep();
+                }
+            }
             let (mut sandbox, reserved) = answered(created, reserved)?;
             held.keep();
             if let Some(slot) = slot {
@@ -720,7 +732,7 @@ impl ApiService {
         // Placement charged the node for this sandbox; every failure from here
         // has to give that back, or a run of failed creates makes a healthy
         // node look full. Nothing to give back on the pinned path.
-        let placed = charged.then(|| self.place_guard(&node_id, &want, Some(&sandbox_id)));
+        let mut placed = charged.then(|| self.place_guard(&node_id, &want, Some(&sandbox_id)));
         let mut client = self.node_client(&node_id).await?;
         self.bring_volumes(
             &node_id,
@@ -778,6 +790,14 @@ impl ApiService {
                 lessee,
             })
             .await;
+        if created.as_ref().is_err_and(is_outcome_unknown) {
+            if let Some(placed) = placed.as_mut() {
+                placed.keep_slot();
+            }
+            if let Some(slot) = pinned_slot.take() {
+                slot.keep();
+            }
+        }
         let (mut sandbox, reserved) = answered(created, reserved)?;
         if let Some(slot) = pinned_slot {
             slot.keep();
@@ -2040,6 +2060,13 @@ impl ApiService {
             Err(err) => {
                 if target_let_go(&err) {
                     self.0.sandboxes.unplace(sandbox, &target, next).await?;
+                } else {
+                    if let Some(placed) = placed {
+                        placed.keep();
+                    }
+                    if let Some(slot) = slot {
+                        slot.keep();
+                    }
                 }
                 return Err(err);
             }
@@ -3352,9 +3379,12 @@ impl Burrow for ApiService {
                 node_labels: req.node_labels,
             })
             .await;
+        match &forked {
+            Err(err) if !is_outcome_unknown(err) => drop(slot),
+            _ => slot.keep(),
+        }
         let (sandbox, reserved) = answered(forked, reserved)?;
         held.keep();
-        slot.keep();
         self.0.nodes.charge_cpu(&node_id, cpu_millis);
         self.settle_created(&sandbox, reserved).await?;
         tracing::info!(
