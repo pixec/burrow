@@ -299,6 +299,10 @@ macro_rules! settle_lost {
                         .bind(&row.id)
                         .execute(&mut *$tx)
                         .await?;
+                    sqlx::query("DELETE FROM node_slots WHERE holder=$1")
+                        .bind(&row.id)
+                        .execute(&mut *$tx)
+                        .await?;
                 }
                 done
             }
@@ -361,6 +365,9 @@ pub struct NodeReport {
     /// Reported rows still pending since before this are returned as
     /// unanswered.
     pub unanswered_before_ms: i64,
+    /// Slots taken before this whose holder is neither placed on the node,
+    /// moving, reported by it nor a build still running are freed.
+    pub slots_before_ms: i64,
     /// Every snapshot the node holds, and every volume but those a sandbox
     /// owns, which go with it.
     pub snapshots: Vec<String>,
@@ -513,8 +520,13 @@ pub struct Store {
 }
 
 mod builds;
+mod leases;
 pub use builds::{BUILDING, DROPPED, FAILED, READY};
 pub use builds::{BuildRow, Finished, TagRow, TemplateRow};
+pub use leases::{
+    Claimed, GRANTED, Granted, LeaseEventFilter, LeaseEventRow, LeaseRow, NodeRules,
+    RELEASE_REFUSED, RELEASED, Released, SlotClaim, SlotRow,
+};
 
 #[cfg(unix)]
 fn precreate(path: &Path, mode: u32) {
@@ -1239,6 +1251,10 @@ impl Store {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query("DELETE FROM node_slots WHERE holder=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
             row
         });
@@ -1267,6 +1283,10 @@ impl Store {
             .rows_affected();
             if done == 1 {
                 sqlx::query("DELETE FROM claims WHERE sandbox_id=$1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM node_slots WHERE holder=$1")
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
@@ -1301,8 +1321,7 @@ impl Store {
     /// Writes a snapshot's row ahead of asking `node_id` to take it. False
     /// when one exists.
     pub async fn insert_snapshot(&self, id: &str, node_id: &str, at_ms: i64) -> Result<bool> {
-        self.insert_named("snapshots", "id", id, node_id, at_ms)
-            .await
+        self.insert_snapshot_of(id, node_id, "", at_ms).await
     }
 
     /// Deletes a snapshot's row, returning whether there was one.
@@ -1981,6 +2000,18 @@ impl Store {
                 .bind(&node.id)
                 .bind(report.unanswered_before_ms)
                 .fetch_all(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "DELETE FROM node_slots WHERE node_id=$1 AND at_ms < $2
+                       AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.id = node_slots.holder
+                          AND (p.node_id = $1 OR p.pending_since_ms > 0))
+                       AND NOT EXISTS (SELECT 1 FROM reported r WHERE r.id = node_slots.holder)
+                       AND NOT EXISTS (SELECT 1 FROM template_builds b
+                          WHERE 'build:' || b.id = node_slots.holder AND b.status = 'building')",
+                )
+                .bind(&node.id)
+                .bind(report.slots_before_ms)
+                .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
                 Reconciled::Applied(NodeReconciled {
@@ -3622,6 +3653,7 @@ mod tests {
             pending_after_ms: 100,
             usage_before_ms: 0,
             unanswered_before_ms: 50,
+            slots_before_ms: 50,
             snapshots: Vec::new(),
             swept_snapshots: Vec::new(),
             volumes: Vec::new(),

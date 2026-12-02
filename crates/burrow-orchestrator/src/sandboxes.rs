@@ -1039,6 +1039,7 @@ impl SandboxRegistry {
             pending_after_ms: now - PENDING_DEADLINE_MS,
             usage_before_ms: now - USAGE_WRITE_INTERVAL_MS,
             unanswered_before_ms: now - UNANSWERED_AFTER_MS,
+            slots_before_ms: now - PENDING_DEADLINE_MS,
             snapshots,
             swept_snapshots,
             volumes,

@@ -513,6 +513,7 @@ fn beat(node: &str, seq: i64, entries: &[(&str, i64)]) -> NodeReport {
         pending_after_ms: 0,
         usage_before_ms: 0,
         unanswered_before_ms: 0,
+        slots_before_ms: 0,
         snapshots: Vec::new(),
         swept_snapshots: Vec::new(),
         volumes: Vec::new(),
@@ -925,4 +926,64 @@ async fn builds_and_tags_round_trip_on_postgres() {
     store.replace_node_builds(&run, &[], 10).await.unwrap();
     assert!(store.delete_template(&run, 11).await.unwrap());
     assert_eq!(store.resolve_tag(&run, "latest").await.unwrap(), None);
+}
+
+/// Replicas racing for the last slots under a node's cap and lease: the
+/// advisory lock on the node lets exactly as many win as the cap allows, and
+/// none of another lessee.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn racing_slot_claims_never_pass_a_cap_on_postgres() {
+    use burrow_store::{Claimed, NodeRules, SlotClaim};
+    let url = std::env::var("BURROW_TEST_DATABASE_URL").unwrap();
+    let run = format!("l{}", std::process::id());
+    let node = format!("{run}_mac");
+    let mut stores = Vec::new();
+    for _ in 0..8 {
+        stores.push(Store::connect_postgres(&url).await.unwrap());
+    }
+    stores[0]
+        .grant_lease(&node, "acme", 1, 1, "")
+        .await
+        .unwrap();
+    let rules = NodeRules {
+        caps: vec![("vz".into(), 2)],
+        ..Default::default()
+    };
+    let claims = futures::future::join_all((0..32).map(|i| {
+        let store = &stores[i % stores.len()];
+        let rules = &rules;
+        let node = &node;
+        let run = &run;
+        async move {
+            let lessee = if i % 4 == 3 { "other" } else { "acme" };
+            store
+                .claim_slot(
+                    &SlotClaim {
+                        holder: format!("{run}_s{i}"),
+                        node_id: node.clone(),
+                        class: "vz".into(),
+                        lessee: lessee.into(),
+                        at_ms: 1,
+                    },
+                    rules,
+                )
+                .await
+                .unwrap()
+        }
+    }))
+    .await;
+    assert_eq!(claims.iter().filter(|c| **c == Claimed::Taken).count(), 2);
+    assert!(
+        claims
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i % 4 != 3 || matches!(c, Claimed::NotLeased(_)))
+    );
+    let held = stores[0].list_slots(Some(&node)).await.unwrap();
+    assert_eq!(held.len(), 2);
+    for slot in held {
+        stores[0].release_slots(&slot.holder).await.unwrap();
+    }
+    stores[0].release_lease(&node, "acme", 2, "").await.unwrap();
 }
