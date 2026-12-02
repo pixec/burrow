@@ -50,6 +50,10 @@ const VANISHED_AFTER_MS: i64 = 120_000;
 /// passed, and the VM stopped somewhere after that heartbeat.
 const DETAIL_LOST: &str = "lost";
 
+/// The detail of the `stopped` event a node logs as it lets go of a sandbox
+/// for a move, its state in the object store.
+const DETAIL_RELEASED: &str = "released";
+
 const HOUR_MS: i64 = 3_600_000;
 const BATCH: usize = 500;
 
@@ -100,10 +104,19 @@ fn places(event: &EventRow) -> bool {
     )
 }
 
+/// The node holding the sandbox after `event`: none once its node released
+/// it for a move, until a node takes it up.
+fn holder(event: &EventRow) -> &str {
+    match kind(event) {
+        EventKind::Stopped if event.detail == DETAIL_RELEASED => "",
+        _ => &event.node_id,
+    }
+}
+
 fn open_at(event: &EventRow, state: i32) -> OpenUsageRow {
     OpenUsageRow {
         sandbox_id: event.sandbox_id.clone(),
-        node_id: event.node_id.clone(),
+        node_id: holder(event).to_string(),
         template: event.template.clone(),
         metadata_json: event.metadata_json.clone(),
         state,
@@ -207,7 +220,7 @@ fn step(
         Effect::End => None,
     };
     let unchanged = next_state == Some(open.state)
-        && event.node_id == open.node_id
+        && holder(event) == open.node_id
         && event.vcpus == open.vcpus
         && event.mem_mib == open.mem_mib;
     if unchanged {
@@ -459,17 +472,29 @@ async fn drain_all(store: &Store) -> burrow_store::Result<()> {
 }
 
 /// Checkpoints long intervals and closes those whose sandbox is gone.
+///
+/// A sandbox no node holds, released for a move and not yet taken up,
+/// has no heartbeat to read it. Each sweep reads it instead while it is
+/// still placed, at the totals it was released with, since it runs nowhere.
 async fn sweep_open(
-    state: &OrchestratorState,
     store: &Store,
+    now: i64,
+    is_cached: impl Fn(&str) -> bool,
 ) -> burrow_store::Result<(usize, usize)> {
+    let mut unheld = Vec::new();
+    for open in store.list_open_usage(Some("")).await? {
+        if store.get_placement(&open.sandbox_id).await?.is_some() {
+            let (cpu, rx, tx) = seen(&open);
+            unheld.push((open.sandbox_id, cpu, rx, tx));
+        }
+    }
+    store.observe_usage("", now, &unheld).await?;
     let (mut split, mut vanished) = (0, 0);
-    let now = burrow_common::unix_now_ms();
     for open in store.list_open_usage(None).await? {
         let (row, next) = if let Some((row, next)) = checkpoint(&open) {
             (row, Some(next))
         } else if open.seen_at_ms < now - VANISHED_AFTER_MS
-            && state.sandboxes.get(&open.sandbox_id).is_none()
+            && !is_cached(&open.sandbox_id)
             && store.get_placement(&open.sandbox_id).await?.is_none()
         {
             (
@@ -551,7 +576,8 @@ pub async fn run(state: Arc<OrchestratorState>) {
         }
         if last_checkpoint.elapsed() >= Duration::from_secs(60) {
             last_checkpoint = tokio::time::Instant::now();
-            match sweep_open(&state, &store).await {
+            let now = burrow_common::unix_now_ms();
+            match sweep_open(&store, now, |id| state.sandboxes.get(id).is_some()).await {
                 Ok((0, 0)) => {}
                 Ok((split, vanished)) => {
                     tracing::info!(
@@ -1545,6 +1571,192 @@ mod tests {
         let cpu: u64 = rows.iter().map(|row| row.cpu_usage_usec).sum();
         assert_eq!(cpu, 2 * 4_000);
         assert_eq!(meter_put_back(store, "n1", 90_000, &back).await.unwrap(), 0);
+    }
+
+    fn released(at: i64, cpu: u64, rx: u64) -> EventRow {
+        EventRow {
+            detail: DETAIL_RELEASED.into(),
+            ..event(EventKind::Stopped, SandboxState::Suspended, at, cpu, rx)
+        }
+    }
+
+    /// A sandbox leaves its node's interval as the node lets go of it for a
+    /// move, is counted suspended with no node until another takes it up,
+    /// and a late report from the node it left moves nothing.
+    #[test]
+    fn a_released_sandbox_is_suspended_on_no_node_until_taken_up() {
+        use SandboxState::*;
+        let mut adopted = event(EventKind::Started, Running, 200_000, 3_000, 70);
+        adopted.node_id = "node_b".into();
+        let (rows, open) = replay(&[
+            event(EventKind::Started, Running, 1_000, 0, 0),
+            released(60_000, 3_000, 70),
+            event(EventKind::Stopped, Suspended, 70_000, 3_000, 70),
+            adopted,
+        ]);
+        let spans: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.node_id.as_str(),
+                    row.state,
+                    row.started_at_ms,
+                    row.ended_at_ms,
+                )
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                ("node_a", RUNNING, 1_000, 60_000),
+                ("", SUSPENDED, 60_000, 200_000),
+            ]
+        );
+        assert_eq!((rows[0].cpu_usage_usec, rows[1].cpu_usage_usec), (3_000, 0));
+        let open = open.unwrap();
+        assert_eq!((open.node_id.as_str(), open.state), ("node_b", RUNNING));
+        // Handed back to the node it left.
+        let (rows, open) = replay(&[
+            event(EventKind::Started, Running, 1_000, 0, 0),
+            released(60_000, 3_000, 70),
+            event(EventKind::Started, Running, 61_000, 3_000, 70),
+        ]);
+        assert_eq!(rows.last().unwrap().node_id, "");
+        assert_eq!(open.unwrap().node_id, "node_a");
+    }
+
+    /// A move that left the sandbox unplaced, its start waiting for a slot,
+    /// keeps no interval open on the node it left. The sweep reads the
+    /// unheld interval, so it checkpoints hourly, and it ends when a node
+    /// takes the sandbox up, or as vanished at the last sweep that found it
+    /// placed once it is removed.
+    #[tokio::test]
+    async fn a_sandbox_left_unplaced_by_a_move_is_metered_suspended_on_no_node() {
+        let store = Store::open_in_memory().await.unwrap();
+        for id in ["sbx_waits", "sbx_removed"] {
+            store
+                .insert_placement(&burrow_store::PlacementRow {
+                    id: id.into(),
+                    generation: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .put_pending(&burrow_store::PendingPlacementRow {
+                sandbox_id: "sbx_waits".into(),
+                lessee: String::new(),
+                source: String::new(),
+                node_id: String::new(),
+                node_labels: "{}".into(),
+                is_cpuset_dropped: false,
+                reason: "no slot free".into(),
+                requested_at_ms: 61_000,
+                attempted_at_ms: 61_000,
+            })
+            .await
+            .unwrap();
+        let mut seq = 0;
+        let mut append = |id: &str, node: &str, event: EventRow| {
+            seq += 1;
+            EventRow {
+                sandbox_id: id.into(),
+                node_id: node.into(),
+                node_seq: seq,
+                ..event
+            }
+        };
+        let mut logged = Vec::new();
+        for id in ["sbx_waits", "sbx_removed"] {
+            logged.push(append(
+                id,
+                "n1",
+                event(EventKind::Started, SandboxState::Running, 1_000, 0, 0),
+            ));
+            logged.push(append(id, "n1", released(60_000, 3_000, 70)));
+        }
+        for event in &logged {
+            store.append_event(event).await.unwrap();
+        }
+        drain(&store, "n1").await.unwrap();
+        assert!(store.list_open_usage(Some("n1")).await.unwrap().is_empty());
+        assert_eq!(store.list_open_usage(Some("")).await.unwrap().len(), 2);
+        // A heartbeat from the node it left reads nothing of it.
+        let beat = [("sbx_waits".to_string(), 9_999u64, 9_999u64, 9_999u64)];
+        store.observe_usage("n1", 90_000, &beat).await.unwrap();
+
+        store.remove_placement("sbx_removed").await.unwrap();
+        let hour = HOUR_MS;
+        for now in [120_000, hour + 1_000, hour + 61_000] {
+            sweep_open(&store, now, |_| false).await.unwrap();
+        }
+        let waits = store.open_usage("sbx_waits").await.unwrap().unwrap();
+        assert_eq!(
+            (waits.node_id.as_str(), waits.state, waits.started_at_ms),
+            ("", SUSPENDED, hour + 1_000)
+        );
+        assert_eq!(waits.seen_at_ms, hour + 61_000);
+        assert!(store.open_usage("sbx_removed").await.unwrap().is_none());
+
+        store.remove_pending("sbx_waits").await.unwrap();
+        let taken_up = EventRow {
+            node_seq: 1,
+            sandbox_id: "sbx_waits".into(),
+            node_id: "n2".into(),
+            ..event(
+                EventKind::Started,
+                SandboxState::Running,
+                hour + 90_000,
+                3_000,
+                70,
+            )
+        };
+        store.append_event(&taken_up).await.unwrap();
+        drain(&store, "n2").await.unwrap();
+        let rows = store
+            .list_usage(&burrow_store::UsageFilter {
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let of = |id: &str| -> Vec<_> {
+            rows.iter()
+                .filter(|row| row.sandbox_id == id)
+                .map(|row| {
+                    (
+                        row.node_id.as_str(),
+                        row.state,
+                        row.started_at_ms,
+                        row.ended_at_ms,
+                        row.closed_by.as_str(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            of("sbx_waits"),
+            [
+                ("n1", RUNNING, 1_000, 60_000, "stopped"),
+                ("", SUSPENDED, 60_000, hour + 1_000, CLOSED_BY_CHECKPOINT),
+                ("", SUSPENDED, hour + 1_000, hour + 90_000, "started"),
+            ]
+        );
+        assert_eq!(
+            of("sbx_removed"),
+            [
+                ("n1", RUNNING, 1_000, 60_000, "stopped"),
+                ("", SUSPENDED, 60_000, 60_000, CLOSED_BY_VANISHED),
+            ]
+        );
+        assert!(
+            rows.iter()
+                .filter(|row| row.node_id.is_empty())
+                .all(|row| row.cpu_usage_usec == 0)
+        );
+        let open = store.open_usage("sbx_waits").await.unwrap().unwrap();
+        assert_eq!((open.node_id.as_str(), open.state), ("n2", RUNNING));
     }
 
     #[tokio::test]
