@@ -358,6 +358,10 @@ pub struct NodeConfig {
     /// The most sandboxes, and VMs of any kind, the node holds at once
     /// (`--max-sandboxes`).
     pub slot_caps: crate::slots::SlotCaps,
+    /// The node takes only a leaseholder's sandboxes (`--require-lease`, and
+    /// always with vz). The orchestrator checks the lease; the node refuses
+    /// anything without a lessee at all.
+    pub is_lease_required: bool,
     /// What this node itself reaches beyond the control plane: its object
     /// store, its registries and its resolver, which the pool must not hold.
     pub depends_on: Vec<std::net::IpAddr>,
@@ -6772,6 +6776,17 @@ impl SandboxManager {
         sandbox.base_record.lock().unwrap().node_labels = node_labels;
         self.persist(&sandbox).await;
         Ok(sandbox.record())
+    }
+
+    /// Refuses a sandbox or build without a lessee on a node that requires
+    /// a lease.
+    pub fn require_lessee(&self, lessee: &str) -> Result<(), Status> {
+        if self.config.is_lease_required && lessee.is_empty() {
+            return Err(Status::failed_precondition(
+                "this node requires a lease and takes only sandboxes and builds of its lessee",
+            ));
+        }
+        Ok(())
     }
 
     /// Records the lessee a sandbox runs for.
@@ -14929,6 +14944,34 @@ pub(crate) mod tests {
         assert_eq!(manager.committed_cpu_millis().await, 1000);
     }
 
+    /// A Mac's two vz slots are held by whatever VMs it runs: a template
+    /// build and a warm build leave no room for a sandbox, and the node
+    /// reports the warm build's slot, which no orchestrator row records.
+    #[tokio::test]
+    async fn builds_and_warm_builds_hold_the_nodes_slots() {
+        let mut manager = manager().await;
+        manager.slots =
+            crate::slots::Slots::new(crate::slots::SlotCaps::default().offering(&[Hypervisor::Vz]));
+        let _build = manager.hold_slot("bld_mac", "vz").await.unwrap();
+        let warm = manager.reserve_slot("warm:t", "vz", true).await.unwrap();
+        assert_eq!(manager.unrecorded_slots()["vz"], 1);
+        let refused = manager.hold_slot("sbx_a", "vz").await.err().unwrap();
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        drop(warm);
+        assert!(manager.hold_slot("sbx_a", "vz").await.is_ok());
+    }
+
+    /// A node requiring a lease refuses anything without a lessee.
+    #[tokio::test]
+    async fn a_node_requiring_a_lease_refuses_what_has_no_lessee() {
+        let mut manager = manager().await;
+        assert!(manager.require_lessee("").is_ok());
+        manager.config.is_lease_required = true;
+        let refused = manager.require_lessee("").unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(manager.require_lessee("acme").is_ok());
+    }
+
     /// With --cpu-suspend-release on, a sleeping sandbox leaves the placement
     /// ledger, and a resume has to take its charge back before it runs.
     #[tokio::test]
@@ -15512,6 +15555,7 @@ pub(crate) mod tests {
                 cpu_overcommit: 1.0,
                 cpu_suspend_release: false,
                 slot_caps: Default::default(),
+                is_lease_required: false,
                 cold_boots: 0,
                 cold_boot_wait: std::time::Duration::ZERO,
                 depends_on: Vec::new(),

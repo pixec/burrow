@@ -2352,6 +2352,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             cpu_overcommit: args.cpu_overcommit,
             cpu_suspend_release: args.cpu_suspend_release,
             slot_caps,
+            is_lease_required: node_info.is_lease_required,
             cold_boots: args
                 .cold_boots
                 .unwrap_or_else(crate::coldboot::default_limit),

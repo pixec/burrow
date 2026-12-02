@@ -582,6 +582,7 @@ impl NodeService for NodeApi {
             check_exec(&policy)?;
         }
         self.sandboxes.require_checkpointable(&policy)?;
+        self.sandboxes.require_lessee(&req.lessee)?;
         burrow_common::tags::validate(&req.tags)?;
         let build = match req.snapshot.is_empty() {
             true => self.held_build(&req.build_digest).await?,
@@ -1094,6 +1095,7 @@ impl NodeService for NodeApi {
         let record = req
             .record
             .ok_or_else(|| Status::invalid_argument("adopting needs the sandbox's record"))?;
+        self.sandboxes.require_lessee(&record.lessee)?;
         let sandbox = self
             .sandboxes
             .detached(move |sandboxes| async move {
@@ -1527,6 +1529,7 @@ impl NodeService for NodeApi {
         &self,
         req: Request<api::BuildTemplateRequest>,
     ) -> Result<Response<Self::BuildTemplateStream>, Status> {
+        self.sandboxes.require_lessee(&req.get_ref().lessee)?;
         // Bounded: a chatty build must not let log production outrun the
         // client reading it.
         let (tx, rx) = tokio::sync::mpsc::channel(64);
