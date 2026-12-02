@@ -8,7 +8,6 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use burrow_display::Rect;
 use burrow_display::client::Frame;
 use burrow_display::gpu::Format;
 use objc2::msg_send;
@@ -231,30 +230,29 @@ fn copy(
     (width, height): (u32, u32),
 ) -> io::Result<()> {
     let mode = frame.mode();
-    let mut raw = Vec::new();
-    frame.copy_rect(Rect::new(0, 0, mode.width, mode.height), &mut raw);
-    if !matches!(mode.format, Format::B8G8R8A8 | Format::B8G8R8X8) {
-        let [r, g, b] = mode.format.rgb_offsets();
-        for px in raw.as_chunks_mut::<4>().0 {
-            *px = [px[b], px[g], px[r], 0xff];
-        }
-    }
+    let row = mode.width as usize * 4;
+    let swizzle = (!matches!(mode.format, Format::B8G8R8A8 | Format::B8G8R8X8))
+        .then(|| mode.format.rgb_offsets());
     let flags = CVPixelBufferLockFlags(0);
     if unsafe { CVPixelBufferLockBaseAddress(pixels, flags) } != 0 {
         return Err(io::Error::other("cannot write a pixel buffer"));
     }
     let base = CVPixelBufferGetBaseAddress(pixels).cast::<u8>();
     let stride = CVPixelBufferGetBytesPerRow(pixels);
-    let row = mode.width as usize * 4;
-    for y in 0..height as usize {
-        let from = &raw[y.min(mode.height as usize - 1) * row..][..row];
+    for y in 0..height {
         // SAFETY: the locked buffer holds `height` rows of `stride` bytes,
         // each at least `width` pixels.
-        let to =
-            unsafe { std::slice::from_raw_parts_mut(base.add(y * stride), width as usize * 4) };
-        to[..row].copy_from_slice(from);
+        let to = unsafe {
+            std::slice::from_raw_parts_mut(base.add(y as usize * stride), width as usize * 4)
+        };
+        frame.copy_row(y.min(mode.height - 1), &mut to[..row]);
+        if let Some([r, g, b]) = swizzle {
+            for px in to[..row].as_chunks_mut::<4>().0 {
+                *px = [px[b], px[g], px[r], 0xff];
+            }
+        }
         if width > mode.width {
-            let last: [u8; 4] = from[row - 4..].try_into().expect("four bytes");
+            let last: [u8; 4] = to[row - 4..row].try_into().expect("four bytes");
             to[row..].copy_from_slice(&last);
         }
     }

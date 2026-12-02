@@ -219,6 +219,20 @@ impl Frame {
         }
     }
 
+    /// Copies the visible pixels of row `y` into `out`, which holds as many
+    /// bytes as the row is wide, four bytes a pixel. A row outside the
+    /// frame copies nothing.
+    pub fn copy_row(&self, y: u32, out: &mut [u8]) {
+        let row = self.mode.width as usize * 4;
+        if y >= self.mode.height || out.len() < row {
+            return;
+        }
+        let start = self.mode.offset as usize + y as usize * self.mode.stride as usize;
+        // SAFETY: `map` checked that every visible row lies inside the
+        // mapping, and `out` holds the row.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(start), out.as_mut_ptr(), row) };
+    }
+
     /// The visible frame as packed 8-bit RGB, row by row.
     pub fn to_rgb(&self) -> Vec<u8> {
         let Mode {
