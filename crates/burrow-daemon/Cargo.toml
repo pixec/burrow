@@ -23,7 +23,7 @@ tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 # TLS for the Access listener, which clients reach directly.
-tonic = { workspace = true, features = ["tls-ring"] }
+tonic = { workspace = true, features = ["transport", "router", "tls-ring"] }
 prost = { workspace = true }
 tonic-prost = { workspace = true }
 tower = { workspace = true }

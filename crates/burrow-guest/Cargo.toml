@@ -12,7 +12,7 @@ path = "src/main.rs"
 burrow-proto = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
-tonic = { workspace = true }
+tonic = { workspace = true, features = ["transport", "router"] }
 futures = { workspace = true }
 anyhow = { workspace = true }
 sha2 = { workspace = true }
