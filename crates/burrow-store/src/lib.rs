@@ -370,7 +370,9 @@ pub struct NodeReport {
     /// unanswered.
     pub unanswered_before_ms: i64,
     /// Slots taken before this whose holder is neither placed on the node,
-    /// moving, reported by it nor a build still running are freed.
+    /// moving, reported by it nor a build still running are freed, and so are
+    /// such slots taken before `unanswered_before_ms` whose holder is placed
+    /// on another node.
     pub slots_before_ms: i64,
     /// Every snapshot the node holds, and every volume but those a sandbox
     /// owns, which go with it.
@@ -1990,15 +1992,18 @@ impl Store {
                 .fetch_all(&mut *tx)
                 .await?;
                 sqlx::query(
-                    "DELETE FROM node_slots WHERE node_id=$1 AND at_ms < $2
+                    "DELETE FROM node_slots WHERE node_id=$1
                        AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.id = node_slots.holder
                           AND (p.node_id = $1 OR p.pending_since_ms > 0))
                        AND NOT EXISTS (SELECT 1 FROM reported r WHERE r.id = node_slots.holder)
                        AND NOT EXISTS (SELECT 1 FROM template_builds b
-                          WHERE 'build:' || b.id = node_slots.holder AND b.status = 'building')",
+                          WHERE 'build:' || b.id = node_slots.holder AND b.status = 'building')
+                       AND (at_ms < $2 OR (at_ms < $3
+                          AND EXISTS (SELECT 1 FROM placements p WHERE p.id = node_slots.holder)))",
                 )
                 .bind(&node.id)
                 .bind(report.slots_before_ms)
+                .bind(report.unanswered_before_ms)
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
@@ -3694,7 +3699,8 @@ mod tests {
 
     /// A slot is freed once its holder has left the node: not placed there,
     /// not moving, not reported by the node and not a build still running,
-    /// and older than a create's grace. A deleted sandbox's goes at once.
+    /// and older than a create's grace, or than a minute once it is placed
+    /// on another node. A deleted sandbox's goes at once.
     #[tokio::test]
     async fn a_heartbeat_frees_the_slots_of_what_left_the_node() {
         let store = Store::open_in_memory().await.unwrap();
@@ -3722,6 +3728,12 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(
+            store
+                .insert_placement(&placed("moved", "n2", 2))
+                .await
+                .unwrap()
+        );
         for (holder, at_ms) in [
             ("placed", 1),
             ("reported", 1),
@@ -3729,6 +3741,7 @@ mod tests {
             ("young", 1_000),
             ("build:b1", 1),
             ("deleted", 1_000),
+            ("moved", 10),
         ] {
             store
                 .claim_slot(&claim(holder, at_ms), &rules)
