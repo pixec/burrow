@@ -76,6 +76,7 @@ def build_template(
     kernel: str = "",
     allow_domains: Optional[List[str]] = None,
     systemd: bool = False,
+    lessee: str = "",
     on_build_logs: Optional[Callable[[BuildLogEvent], Any]] = None,
     timeout: float = 30 * 60.0,
 ) -> BuiltTemplate:
@@ -123,6 +124,9 @@ def build_template(
         # Boot the image's own systemd under the agent. The image has to ship
         # systemd.
         is_systemd=systemd,
+        # The build's VM holds a slot on a node leased to this lessee while
+        # it runs. A macOS build needs one.
+        lessee=lessee,
     )
     result: Optional[BuiltTemplate] = None
     # Builds install packages; minutes, not seconds.

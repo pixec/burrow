@@ -159,6 +159,7 @@ test("usage maps the query and the report", async () => {
         toUnixMs: 1_793_491_200_000,
         sandboxId: "",
         tags: { customer: "acme" },
+        lessee: "",
         groupBy: "USAGE_GROUP_TAG",
         groupByTag: "customer",
         afterId: 0,
@@ -185,5 +186,6 @@ test("usage maps the query and the report", async () => {
     txBytes: 20,
     closedBy: "stopped",
     open: false,
+    lessee: "",
   });
 });

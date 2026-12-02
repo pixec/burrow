@@ -57,6 +57,26 @@ class BurrowStub:
                 request_serializer=api__pb2.RevokeNodeRequest.SerializeToString,
                 response_deserializer=api__pb2.RevokeNodeResponse.FromString,
                 _registered_method=True)
+        self.LeaseNode = channel.unary_unary(
+                '/burrow.api.v1.Burrow/LeaseNode',
+                request_serializer=api__pb2.LeaseNodeRequest.SerializeToString,
+                response_deserializer=api__pb2.Lease.FromString,
+                _registered_method=True)
+        self.ReleaseNode = channel.unary_unary(
+                '/burrow.api.v1.Burrow/ReleaseNode',
+                request_serializer=api__pb2.ReleaseNodeRequest.SerializeToString,
+                response_deserializer=api__pb2.ReleaseNodeResponse.FromString,
+                _registered_method=True)
+        self.ListLeases = channel.unary_unary(
+                '/burrow.api.v1.Burrow/ListLeases',
+                request_serializer=api__pb2.ListLeasesRequest.SerializeToString,
+                response_deserializer=api__pb2.ListLeasesResponse.FromString,
+                _registered_method=True)
+        self.ListLeaseEvents = channel.unary_unary(
+                '/burrow.api.v1.Burrow/ListLeaseEvents',
+                request_serializer=api__pb2.ListLeaseEventsRequest.SerializeToString,
+                response_deserializer=api__pb2.ListLeaseEventsResponse.FromString,
+                _registered_method=True)
         self.CreateSandbox = channel.unary_unary(
                 '/burrow.api.v1.Burrow/CreateSandbox',
                 request_serializer=api__pb2.CreateSandboxRequest.SerializeToString,
@@ -452,6 +472,38 @@ class BurrowServicer:
     def RevokeNode(self, request, context):
         """Revokes a node's own credential. Operators only. The node is refused
         until it joins again with the join token.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def LeaseNode(self, request, context):
+        """Leases a node to one lessee, operators only: from then on only that
+        lessee's sandboxes are placed on it, and the lessee's sandboxes go
+        nowhere else. Refused while the node holds sandboxes of anyone, or is
+        leased already.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ReleaseNode(self, request, context):
+        """Ends a lease, operators only. Refused before its earliest release, and
+        while any sandbox or snapshot of the lessee is still on the node.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListLeases(self, request, context):
+        """Every current lease, with each lessee's slots in use on its node.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListLeaseEvents(self, request, context):
+        """Leases granted and released, and releases refused, newest first.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -998,6 +1050,26 @@ def add_BurrowServicer_to_server(servicer, server):
                     request_deserializer=api__pb2.RevokeNodeRequest.FromString,
                     response_serializer=api__pb2.RevokeNodeResponse.SerializeToString,
             ),
+            'LeaseNode': grpc.unary_unary_rpc_method_handler(
+                    servicer.LeaseNode,
+                    request_deserializer=api__pb2.LeaseNodeRequest.FromString,
+                    response_serializer=api__pb2.Lease.SerializeToString,
+            ),
+            'ReleaseNode': grpc.unary_unary_rpc_method_handler(
+                    servicer.ReleaseNode,
+                    request_deserializer=api__pb2.ReleaseNodeRequest.FromString,
+                    response_serializer=api__pb2.ReleaseNodeResponse.SerializeToString,
+            ),
+            'ListLeases': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListLeases,
+                    request_deserializer=api__pb2.ListLeasesRequest.FromString,
+                    response_serializer=api__pb2.ListLeasesResponse.SerializeToString,
+            ),
+            'ListLeaseEvents': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListLeaseEvents,
+                    request_deserializer=api__pb2.ListLeaseEventsRequest.FromString,
+                    response_serializer=api__pb2.ListLeaseEventsResponse.SerializeToString,
+            ),
             'CreateSandbox': grpc.unary_unary_rpc_method_handler(
                     servicer.CreateSandbox,
                     request_deserializer=api__pb2.CreateSandboxRequest.FromString,
@@ -1474,6 +1546,114 @@ class Burrow:
             '/burrow.api.v1.Burrow/RevokeNode',
             api__pb2.RevokeNodeRequest.SerializeToString,
             api__pb2.RevokeNodeResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def LeaseNode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/LeaseNode',
+            api__pb2.LeaseNodeRequest.SerializeToString,
+            api__pb2.Lease.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ReleaseNode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/ReleaseNode',
+            api__pb2.ReleaseNodeRequest.SerializeToString,
+            api__pb2.ReleaseNodeResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListLeases(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/ListLeases',
+            api__pb2.ListLeasesRequest.SerializeToString,
+            api__pb2.ListLeasesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListLeaseEvents(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/ListLeaseEvents',
+            api__pb2.ListLeaseEventsRequest.SerializeToString,
+            api__pb2.ListLeaseEventsResponse.FromString,
             options,
             channel_credentials,
             insecure,

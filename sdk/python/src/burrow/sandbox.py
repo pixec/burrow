@@ -127,6 +127,7 @@ def _to_sandbox_info(raw: common_pb2.Sandbox) -> SandboxInfo:
         kernel=to_kernel(raw.kernel),
         chosen_kernel=raw.chosen_kernel,
         node_labels=dict(raw.node_labels),
+        lessee=raw.lessee,
         arch=raw.arch,
         guest_os=raw.guest_os,
         public_ips=[to_public_ip(ip) for ip in raw.public_ips],
@@ -493,6 +494,12 @@ class Sandbox(ShutilMixin, SubprocessMixin):
     @property
     def guest_ip(self) -> str:
         return self._info.guest_ip
+
+    @property
+    def lessee(self) -> str:
+        """The lessee the sandbox runs for, fixed at its create; empty for
+        none."""
+        return self._info.lessee
 
     @property
     def unreachable(self) -> bool:

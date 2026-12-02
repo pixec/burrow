@@ -687,6 +687,10 @@ message Sandbox {
   // or a move for want of CPU, holds to as its create did. A fork carries
   // its source's, together with any the fork asked for.
   map<string, string> node_labels = 54;
+  // The lessee it runs for, fixed at its create. It is placed only on nodes
+  // leased to this lessee, and its snapshots and saved state never leave the
+  // node that wrote them. A fork carries its source's.
+  string lessee = 55;
 }
 
 // A display's resolution in pixels, from 640x480 to 3840x2160.
@@ -965,6 +969,15 @@ message NodeInfo {
   // How far CPU committed to sandboxes may exceed `total_vcpus`
   // (--cpu-overcommit). 0 is 1.0, which never overcommits.
   double cpu_overcommit = 29;
+  // The node takes only sandboxes whose lessee holds its lease
+  // (--require-lease). Always set on a node offering vz.
+  bool is_lease_required = 30;
+  // The most sandboxes the node holds at once, in any state, 0 for no cap
+  // (--max-sandboxes N).
+  uint32 max_sandboxes = 31;
+  // The most it holds at once under each hypervisor named
+  // (--max-sandboxes vz=2). A node offering vz caps vz at 2 when unset.
+  map<string, uint32> max_sandboxes_by_hypervisor = 32;
 }
 
 // A guest kernel, named on a node and identified by content.
@@ -1090,6 +1103,9 @@ message NodeStatus {
   // Informational: placement uses `committed_cpu_millis`, which excludes
   // them only when `--cpu-suspend-release` is on.
   uint64 sleeping_cpu_millis = 22;
+  // Slots held by VMs the node starts on its own, warm builds, by
+  // hypervisor. Counted against the node's caps with everything placed.
+  map<string, uint32> unrecorded_slots = 23;
 }
 
 enum WarmState {
@@ -1194,4 +1210,6 @@ message Event {
   uint64 tx_bytes = 13;
   uint32 vcpus = 14;
   uint32 mem_mib = 15;
+  // The lessee the sandbox runs for, empty for none.
+  string lessee = 16;
 }

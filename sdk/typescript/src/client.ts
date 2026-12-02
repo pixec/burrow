@@ -21,6 +21,11 @@ import type {
   EventsOptions,
   GetOptions,
   GetOrCreateOptions,
+  Lease,
+  LeaseEvent,
+  LeaseEventsQuery,
+  LeaseNodeOptions,
+  LeasesQuery,
   LifecycleEvent,
   ListOptions,
   NodeInfo,
@@ -181,7 +186,7 @@ export class Sandboxes {
     const iterate = async function* (): AsyncGenerator<Sandbox> {
       const res = await transport.unary<any, any>(
         "ListSandboxes",
-        { tag: options.tag ?? "" },
+        { tag: options.tag ?? "", lessee: options.lessee ?? "" },
         options.timeoutMs,
         options.signal,
       );
@@ -339,6 +344,26 @@ function usageStateOf(raw: unknown): UsageState {
   return enumOf(raw, "USAGE_STATE_", USAGE_STATES);
 }
 
+const LEASE_EVENT_KINDS: readonly Exclude<LeaseEvent["kind"], "unknown">[] = ["granted", "released", "release_refused"];
+
+function leaseEventKindOf(raw: unknown): LeaseEvent["kind"] {
+  return enumOf(raw, "LEASE_EVENT_KIND_", LEASE_EVENT_KINDS);
+}
+
+function toLease(raw: any): Lease {
+  return {
+    nodeId: raw.nodeId ?? "",
+    lessee: raw.lessee ?? "",
+    startedAt: dateOf(raw.startedAtUnixMs),
+    minReleaseAt: dateOf(raw.minReleaseAtUnixMs),
+    slots: (raw.slots ?? []).map((slot: any) => ({
+      class: slot.class ?? "",
+      used: Number(slot.used ?? 0),
+      max: Number(slot.max ?? 0),
+    })),
+  };
+}
+
 /**
  * A connection to a burrow control plane.
  *
@@ -483,6 +508,7 @@ export class Burrow {
         toUnixMs: msOf(query.to),
         sandboxId: query.sandboxId ?? "",
         tags: query.tags ?? {},
+        lessee: query.lessee ?? "",
         groupBy: `USAGE_GROUP_${group}`,
         groupByTag: tag,
         afterId: query.afterId ?? 0,
@@ -510,6 +536,7 @@ export class Burrow {
           txBytes: Number(raw.txBytes ?? 0),
           closedBy: raw.closedBy ?? "",
           open: Boolean(raw.isOpen),
+          lessee: raw.lessee ?? "",
         }),
       ),
       sums: (res.sums ?? []).map(
@@ -574,6 +601,67 @@ export class Burrow {
       { nodeId },
       options.timeoutMs,
       options.signal,
+    );
+  }
+
+  /**
+   * Leases a node to `lessee`. From then on only that lessee's sandboxes are
+   * placed on it, and the lessee's go nowhere else. Refused while the node
+   * holds anything of anyone else's. Operators only.
+   */
+  async leaseNode(nodeId: string, lessee: string, options: LeaseNodeOptions = {}): Promise<Lease> {
+    const raw = await this.transport.unary<any, any>(
+      "LeaseNode",
+      { nodeId, lessee, minDurationSecs: options.minDurationSecs ?? 0 },
+      options.timeoutMs,
+      options.signal,
+    );
+    return toLease(raw);
+  }
+
+  /**
+   * Ends `lessee`'s lease on a node. Refused before its earliest release, and
+   * while any sandbox or snapshot of the lessee is on the node. Operators only.
+   */
+  async releaseNode(nodeId: string, lessee: string, options: CallOptions = {}): Promise<void> {
+    await this.transport.unary("ReleaseNode", { nodeId, lessee }, options.timeoutMs, options.signal);
+  }
+
+  /** Every current lease, with the lessee's slots in use on its node. */
+  async leases(query: LeasesQuery = {}): Promise<Lease[]> {
+    const res = await this.transport.unary<any, any>(
+      "ListLeases",
+      { lessee: query.lessee ?? "", nodeId: query.nodeId ?? "" },
+      query.timeoutMs,
+      query.signal,
+    );
+    return (res.leases ?? []).map(toLease);
+  }
+
+  /** Leases granted and released, and releases refused, newest first. */
+  async leaseEvents(query: LeaseEventsQuery = {}): Promise<LeaseEvent[]> {
+    const res = await this.transport.unary<any, any>(
+      "ListLeaseEvents",
+      {
+        lessee: query.lessee ?? "",
+        nodeId: query.nodeId ?? "",
+        fromUnixMs: msOf(query.from),
+        toUnixMs: msOf(query.to),
+        limit: query.limit ?? 0,
+      },
+      query.timeoutMs,
+      query.signal,
+    );
+    return (res.events ?? []).map(
+      (raw: any): LeaseEvent => ({
+        id: Number(raw.id ?? 0),
+        at: dateOf(raw.atUnixMs),
+        nodeId: raw.nodeId ?? "",
+        lessee: raw.lessee ?? "",
+        kind: leaseEventKindOf(raw.kind),
+        reason: raw.reason ?? "",
+        actor: raw.actor ?? "",
+      }),
     );
   }
 
@@ -670,6 +758,11 @@ export class Burrow {
             }
           : undefined,
         diskLow: Boolean(n.status?.isDiskLow),
+        leaseRequired: Boolean(n.info?.isLeaseRequired),
+        maxSandboxes: Number(n.info?.maxSandboxes ?? 0),
+        maxSandboxesByHypervisor: Object.fromEntries(
+          Object.entries(n.info?.maxSandboxesByHypervisor ?? {}).map(([k, v]) => [k, Number(v)]),
+        ),
       };
     });
   }

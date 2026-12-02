@@ -21,9 +21,12 @@ from .types import (
     DiskCapacity,
     DrainResult,
     Health,
+    Lease,
+    LeaseEvent,
     LifecycleEvent,
     NodeInfo,
     SecretInfo,
+    SlotUsage,
     TemplateInfo,
     UsageInterval,
     UsageReport,
@@ -34,6 +37,19 @@ from .volume import Volume
 # How many times `get_or_create` looks before giving up. Only a lost race gets
 # this far, waiting on another caller's create to finish.
 _GET_OR_CREATE_ATTEMPTS = 10
+
+
+def _to_lease(raw: api_pb2.Lease) -> Lease:
+    return Lease(
+        node_id=raw.node_id,
+        lessee=raw.lessee,
+        started_at=at(raw.started_at_unix_ms),
+        min_release_at=at(raw.min_release_at_unix_ms),
+        slots=[
+            SlotUsage(cls=getattr(slot, "class"), used=slot.used, max=slot.max)
+            for slot in raw.slots
+        ],
+    )
 
 
 class Sandboxes:
@@ -56,6 +72,8 @@ class Sandboxes:
         display_resolution: Optional[Tuple[int, int]] = None,
         tags: Optional[Dict[str, str]] = None,
         node_labels: Optional[Dict[str, str]] = None,
+        lessee: str = "",
+        wait_for_slot: float = 0,
         public_ips: Optional[List[str]] = None,
         resources: Any = None,
         lifetime: Any = None,
@@ -101,6 +119,11 @@ class Sandboxes:
 
         `display_resolution` offers the sandbox's display a (width, height) in
         place of its template's, for a template with a display.
+
+        `lessee` places the sandbox only on a node leased to that lessee, and
+        never on the shared pool; a macOS template requires one. When every
+        node of the lessee is full the create fails with `resource_exhausted`,
+        unless `wait_for_slot` gives the seconds to wait for a slot.
         """
         # A snapshot carries its own template, and one that disagrees is an
         # error, so nothing is sent as if the caller had asked for it. Without
@@ -120,6 +143,8 @@ class Sandboxes:
             template=template,
             tags=tags or {},
             node_labels=node_labels or {},
+            lessee=lessee,
+            wait_for_slot_secs=int(wait_for_slot),
             policy=to_policy(
                 resources=resources,
                 lifetime=lifetime,
@@ -229,10 +254,12 @@ class Sandboxes:
         raw = self._transport.unary("GetSandbox", api_pb2.SandboxRef(sandbox_id=sandbox))
         return Sandbox(self._transport.retain(), _to_sandbox_info(raw), True, auto_resume, env)
 
-    def list(self, *, tag: str = "") -> List[Sandbox]:
+    def list(self, *, tag: str = "", lessee: str = "") -> List[Sandbox]:
         """Lists sandboxes, newest state first, optionally only those carrying
-        a `key=value` tag."""
-        res = self._transport.unary("ListSandboxes", api_pb2.ListSandboxesRequest(tag=tag))
+        a `key=value` tag, or run for one lessee."""
+        res = self._transport.unary(
+            "ListSandboxes", api_pb2.ListSandboxesRequest(tag=tag, lessee=lessee)
+        )
         return [Sandbox(self._transport.retain(), _to_sandbox_info(raw)) for raw in res.sandboxes]
 
 
@@ -316,10 +343,12 @@ class Templates:
         kernel: str = "",
         allow_domains: Optional[List[str]] = None,
         systemd: bool = False,
+        lessee: str = "",
         on_build_logs: Optional[Callable[[BuildLogEvent], Any]] = None,
         timeout: float = 30 * 60.0,
     ) -> BuiltTemplate:
-        """Builds a template and publishes it under `name`."""
+        """Builds a template and publishes it under `name`. `lessee` runs the
+        build on a node leased to that lessee, which a macOS build needs."""
         return build_template(
             self._transport,
             template,
@@ -331,6 +360,7 @@ class Templates:
             kernel=kernel,
             allow_domains=allow_domains,
             systemd=systemd,
+            lessee=lessee,
             on_build_logs=on_build_logs,
             timeout=timeout,
         )
@@ -472,6 +502,7 @@ class Burrow:
         end: Optional[datetime] = None,
         sandbox_id: str = "",
         tags: Optional[Dict[str, str]] = None,
+        lessee: str = "",
         group_by: Optional[str] = None,
         after_id: int = 0,
         limit: int = 0,
@@ -481,8 +512,9 @@ class Burrow:
         one shape, or with `group_by` their sums per group and state.
 
         An interval belongs to the window `[start, end)` it started in. The
-        ledger outlives the sandboxes and nodes it describes. `group_by` is
-        `"sandbox"`, `"template"`, `"node"`, `"state"` or `"tag:<key>"`. Pass
+        ledger outlives the sandboxes and nodes it describes. `lessee` keeps
+        only sandboxes run for that lessee. `group_by` is `"sandbox"`,
+        `"template"`, `"node"`, `"state"`, `"lessee"` or `"tag:<key>"`. Pass
         a report's `next_after_id` as `after_id` to continue an export.
 
         ```python
@@ -511,6 +543,7 @@ class Burrow:
                 after_id=after_id,
                 limit=limit,
                 is_open_included=include_open,
+                lessee=lessee,
             ),
         )
         state = lambda raw: label(api_pb2.UsageState, raw, "USAGE_STATE_")
@@ -532,6 +565,7 @@ class Burrow:
                     tx_bytes=raw.tx_bytes,
                     closed_by=raw.closed_by,
                     open=raw.is_open,
+                    lessee=raw.lessee,
                 )
                 for raw in res.intervals
             ],
@@ -580,6 +614,68 @@ class Burrow:
         """Revokes a node's own credential. The node is refused until it joins
         again with the join token. Operators only."""
         self._transport.unary("RevokeNode", api_pb2.RevokeNodeRequest(node_id=node_id))
+
+    def lease_node(self, node_id: str, lessee: str, *, min_duration: float = 0) -> Lease:
+        """Leases a node to `lessee` for at least `min_duration` seconds. From
+        then on only that lessee's sandboxes are placed on it, and the
+        lessee's go nowhere else. Refused while the node holds anything of
+        anyone else's. Operators only."""
+        raw = self._transport.unary(
+            "LeaseNode",
+            api_pb2.LeaseNodeRequest(
+                node_id=node_id, lessee=lessee, min_duration_secs=int(min_duration)
+            ),
+        )
+        return _to_lease(raw)
+
+    def release_node(self, node_id: str, lessee: str) -> None:
+        """Ends `lessee`'s lease on a node. Refused before its earliest release,
+        and while any sandbox or snapshot of the lessee is on the node.
+        Operators only."""
+        self._transport.unary(
+            "ReleaseNode", api_pb2.ReleaseNodeRequest(node_id=node_id, lessee=lessee)
+        )
+
+    def leases(self, *, lessee: str = "", node_id: str = "") -> List[Lease]:
+        """Every current lease, with the lessee's slots in use on its node."""
+        res = self._transport.unary(
+            "ListLeases", api_pb2.ListLeasesRequest(lessee=lessee, node_id=node_id)
+        )
+        return [_to_lease(raw) for raw in res.leases]
+
+    def lease_events(
+        self,
+        *,
+        lessee: str = "",
+        node_id: str = "",
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+        limit: int = 0,
+    ) -> List[LeaseEvent]:
+        """Leases granted and released, and releases refused with the reason,
+        newest first."""
+        res = self._transport.unary(
+            "ListLeaseEvents",
+            api_pb2.ListLeaseEventsRequest(
+                lessee=lessee,
+                node_id=node_id,
+                from_unix_ms=unix_ms(start),
+                to_unix_ms=unix_ms(end),
+                limit=limit,
+            ),
+        )
+        return [
+            LeaseEvent(
+                id=raw.id,
+                at=at(raw.at_unix_ms),
+                node_id=raw.node_id,
+                lessee=raw.lessee,
+                kind=label(api_pb2.LeaseEventKind, raw.kind, "LEASE_EVENT_KIND_"),
+                reason=raw.reason,
+                actor=raw.actor,
+            )
+            for raw in res.events
+        ]
 
     def set_secret(
         self,
@@ -658,6 +754,9 @@ class Burrow:
                 ),
                 disk_low=n.status.is_disk_low,
                 last_heartbeat_at=at_or_none(n.last_heartbeat_at_unix_ms),
+                lease_required=n.info.is_lease_required,
+                max_sandboxes=n.info.max_sandboxes,
+                max_sandboxes_by_hypervisor=dict(n.info.max_sandboxes_by_hypervisor),
             )
             for n in res.nodes
         ]

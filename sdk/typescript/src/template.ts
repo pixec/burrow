@@ -51,6 +51,11 @@ export interface BuildOptions extends CallOptions {
    * ship systemd.
    */
   systemd?: boolean;
+  /**
+   * The lessee the build runs for: its VM holds a slot on a node leased to
+   * this lessee while it runs. A macOS build needs one.
+   */
+  lessee?: string;
   /** Called for every build log line. */
   onBuildLogs?: (log: BuildLogEvent) => void;
 }
@@ -296,6 +301,7 @@ export class TemplateBuilder {
       hypervisor: options.hypervisor ?? "",
       kernel: options.kernel ?? "",
       diskMib: options.diskMib ?? 0,
+      lessee: options.lessee ?? "",
     };
   }
 }

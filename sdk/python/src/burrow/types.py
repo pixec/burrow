@@ -365,6 +365,9 @@ class SandboxInfo:
     # The labels its create asked for, which every later placement of it on
     # another node holds to. A fork carries its source's.
     node_labels: Dict[str, str] = field(default_factory=dict)
+    # The lessee it runs for, fixed at its create; empty for none. It is
+    # placed only on nodes leased to this lessee.
+    lessee: str = ""
     arch: str = ""
     guest_os: str = ""
     # The build it was created from, "sha256:<hex>".
@@ -707,6 +710,12 @@ class NodeInfo:
     disk: DiskCapacity = field(default_factory=DiskCapacity)
     disk_low: bool = False
     last_heartbeat_at: Optional[datetime] = None
+    # Takes only sandboxes whose lessee holds its lease; always on a Mac.
+    lease_required: bool = False
+    # The most sandboxes it holds at once, 0 for no cap, and each
+    # hypervisor's cap. A Mac caps "vz" at 2.
+    max_sandboxes: int = 0
+    max_sandboxes_by_hypervisor: Dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -831,6 +840,47 @@ class UsageInterval:
     # or "write_off" for a node that went silent. Empty while open.
     closed_by: str
     open: bool
+    # The lessee the sandbox ran for, empty for none.
+    lessee: str = ""
+
+
+@dataclass
+class SlotUsage:
+    """Slots in use against one cap on a node. `cls` is the hypervisor of a
+    per-hypervisor cap, and empty for the node's total."""
+
+    cls: str
+    used: int
+    max: int
+
+
+@dataclass
+class Lease:
+    """A node leased to one lessee."""
+
+    node_id: str
+    lessee: str
+    started_at: datetime
+    # The earliest a release is accepted.
+    min_release_at: datetime
+    # The lessee's slots in use on the node, one per capped class.
+    slots: List[SlotUsage] = field(default_factory=list)
+
+
+@dataclass
+class LeaseEvent:
+    """A lease granted or released, or a release refused."""
+
+    id: int
+    at: datetime
+    node_id: str
+    lessee: str
+    # "granted", "released" or "release_refused".
+    kind: str
+    # Why a release was refused.
+    reason: str
+    # A digest of the operator token that asked.
+    actor: str
 
 
 @dataclass

@@ -16,6 +16,18 @@ service Burrow {
   // Revokes a node's own credential. Operators only. The node is refused
   // until it joins again with the join token.
   rpc RevokeNode(RevokeNodeRequest) returns (RevokeNodeResponse);
+  // Leases a node to one lessee, operators only: from then on only that
+  // lessee's sandboxes are placed on it, and the lessee's sandboxes go
+  // nowhere else. Refused while the node holds sandboxes of anyone, or is
+  // leased already.
+  rpc LeaseNode(LeaseNodeRequest) returns (Lease);
+  // Ends a lease, operators only. Refused before its earliest release, and
+  // while any sandbox or snapshot of the lessee is still on the node.
+  rpc ReleaseNode(ReleaseNodeRequest) returns (ReleaseNodeResponse);
+  // Every current lease, with each lessee's slots in use on its node.
+  rpc ListLeases(ListLeasesRequest) returns (ListLeasesResponse);
+  // Leases granted and released, and releases refused, newest first.
+  rpc ListLeaseEvents(ListLeaseEventsRequest) returns (ListLeaseEventsResponse);
 
   // Sandboxes
   rpc CreateSandbox(CreateSandboxRequest) returns (burrow.common.v1.Sandbox);
@@ -520,6 +532,8 @@ message QueryUsageRequest {
   bool is_open_included = 8;
   // The tag key to group by, with USAGE_GROUP_TAG.
   string group_by_tag = 9;
+  // Only intervals of sandboxes run for this lessee.
+  string lessee = 10;
 }
 
 enum UsageGroup {
@@ -530,6 +544,8 @@ enum UsageGroup {
   USAGE_GROUP_STATE = 4;
   // By the value of the tag `group_by_tag` names.
   USAGE_GROUP_TAG = 5;
+  // By the lessee the sandbox ran for, empty for none.
+  USAGE_GROUP_LESSEE = 6;
 }
 
 // What a sandbox was doing over an interval. Coarser than SandboxState: paused
@@ -564,6 +580,8 @@ message UsageInterval {
   // silent.
   string closed_by = 14;
   bool is_open = 15;
+  // The lessee the sandbox ran for, empty for none.
+  string lessee = 16;
 }
 
 message UsageSum {
@@ -679,10 +697,14 @@ message BuildTemplateRequest {
   bool is_tpm = 16;
   // Each sandbox of the build gets a display of this resolution, with a
   // keyboard and a tablet: a Windows `from_disk` import, a Linux build,
-  // whose kernel then needs virtio-gpu and virtio-input, or a macOS build,
-  // whose node then needs a GUI session. Unset builds a headless template,
-  // or one with its base's display. Recorded with the build.
+  // whose kernel then needs virtio-gpu and virtio-input, or a macOS build.
+  // Unset builds a headless template, or one with its base's display.
+  // Recorded with the build.
   burrow.common.v1.Display display = 17;
+  // The lessee the build runs for. Its VM holds a slot on a node leased to
+  // this lessee for as long as it runs; empty runs it on an unleased node. A
+  // macOS build requires one, since every Mac node is leased.
+  string lessee = 18;
 }
 
 message BuildDone {
@@ -903,6 +925,87 @@ message DrainNodeRequest {
 
 message RevokeNodeRequest {
   string node_id = 1;
+}
+
+message LeaseNodeRequest {
+  string node_id = 1;
+  // Who the node is leased to: an opaque string the caller chooses, matched
+  // exactly against a sandbox's `lessee`.
+  string lessee = 2;
+  // The shortest the lease runs, in seconds. A release before then is
+  // refused.
+  uint64 min_duration_secs = 3;
+}
+
+message ReleaseNodeRequest {
+  string node_id = 1;
+  // The lessee the lease must be held by.
+  string lessee = 2;
+}
+
+message ReleaseNodeResponse {}
+
+message ListLeasesRequest {
+  // Only leases held by this lessee; empty lists every one.
+  string lessee = 1;
+  // Only the lease on this node; empty lists every one.
+  string node_id = 2;
+}
+
+message ListLeasesResponse {
+  repeated Lease leases = 1;
+}
+
+// A node leased to one lessee.
+message Lease {
+  string node_id = 1;
+  string lessee = 2;
+  int64 started_at_unix_ms = 3;
+  // The earliest a release is accepted.
+  int64 min_release_at_unix_ms = 4;
+  // The lessee's slots in use on the node, one per capped class.
+  repeated SlotUsage slots = 5;
+}
+
+// Slots in use against one cap on a node. `class` is a hypervisor for a
+// per-hypervisor cap, and empty for the node's total.
+message SlotUsage {
+  string class = 1;
+  uint32 used = 2;
+  uint32 max = 3;
+}
+
+message ListLeaseEventsRequest {
+  string node_id = 1;
+  string lessee = 2;
+  // Events in [from, to), unix milliseconds. 0 leaves that end open.
+  int64 from_unix_ms = 3;
+  int64 to_unix_ms = 4;
+  // Cap on returned events; 0 selects a server default.
+  uint32 limit = 5;
+}
+
+message ListLeaseEventsResponse {
+  repeated LeaseEvent events = 1;
+}
+
+enum LeaseEventKind {
+  LEASE_EVENT_KIND_UNSPECIFIED = 0;
+  LEASE_EVENT_KIND_GRANTED = 1;
+  LEASE_EVENT_KIND_RELEASED = 2;
+  LEASE_EVENT_KIND_RELEASE_REFUSED = 3;
+}
+
+message LeaseEvent {
+  uint64 id = 1;
+  int64 at_unix_ms = 2;
+  string node_id = 3;
+  string lessee = 4;
+  LeaseEventKind kind = 5;
+  // Why a release was refused.
+  string reason = 6;
+  // The operator credential that asked, as a digest of its token.
+  string actor = 7;
 }
 
 message RevokeNodeResponse {}
@@ -1380,6 +1483,13 @@ message CreateSandboxRequest {
   // A resolution for the sandbox's display in place of its template's. The
   // guest is offered it once it is up. Only for a template with a display.
   burrow.common.v1.Display display_resolution = 13;
+  // The lessee the sandbox runs for, kept as its `lessee`. It is placed only
+  // on a node leased to this lessee, never on the shared pool; empty places
+  // it only on nodes no one leases. A macOS template requires one.
+  string lessee = 14;
+  // How long to wait, in seconds, for a slot on one of the lessee's nodes
+  // when every one is full. 0 refuses at once with RESOURCE_EXHAUSTED.
+  uint32 wait_for_slot_secs = 15;
 }
 
 message ActivationRequest {
@@ -1448,6 +1558,8 @@ message ListSandboxesRequest {
   // Return only sandboxes carrying this tag, as "key=value". One tag at a
   // time, matched exactly; empty lists everything.
   string tag = 1;
+  // Only sandboxes of this lessee.
+  string lessee = 2;
 }
 message ListSandboxesResponse {
   repeated burrow.common.v1.Sandbox sandboxes = 1;

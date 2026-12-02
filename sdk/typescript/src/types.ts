@@ -691,6 +691,8 @@ export interface SandboxInfo {
    * another node holds to. A fork carries its source's.
    */
   nodeLabels: Record<string, string>;
+  /** The lessee it runs for, fixed at its create; empty for none. */
+  lessee: string;
   /** `linux`, `windows` or `macos`, from its template. */
   guestOs: string;
   /**
@@ -933,6 +935,17 @@ export interface CreateOptions extends CallOptions, HandleOptions {
    */
   nodeLabels?: Record<string, string>;
   /**
+   * The lessee the sandbox runs for. It is placed only on a node leased to
+   * this lessee, and never on the shared pool; a macOS template requires
+   * one. Fixed once the sandbox exists.
+   */
+  lessee?: string;
+  /**
+   * Seconds to wait for a slot on one of the lessee's nodes when every one
+   * is full. Omitted fails at once with `resource_exhausted`.
+   */
+  waitForSlotSecs?: number;
+  /**
    * Allocated public IPs to attach once it is up. A static address places the
    * sandbox on the node it reaches.
    */
@@ -979,6 +992,8 @@ export interface GetOrCreateOptions extends CreateOptions {
 export interface ListOptions extends CallOptions, HandleOptions {
   /** One tag as `"key=value"`, matched exactly. Omitted lists everything. */
   tag?: string;
+  /** Only sandboxes run for this lessee. */
+  lessee?: string;
 }
 
 /**
@@ -1418,6 +1433,65 @@ export interface NodeInfo {
   disk?: DiskCapacity;
   /** Free disk is below the reserve; the node refuses creates until it is not. */
   diskLow: boolean;
+  /** Takes only sandboxes whose lessee holds its lease; always on a Mac. */
+  leaseRequired: boolean;
+  /** The most sandboxes it holds at once, 0 for no cap. */
+  maxSandboxes: number;
+  /** Each hypervisor's cap. A Mac caps `vz` at 2. */
+  maxSandboxesByHypervisor: Record<string, number>;
+}
+
+/** Slots in use against one cap on a node. */
+export interface SlotUsage {
+  /** The hypervisor of a per-hypervisor cap; empty for the node's total. */
+  class: string;
+  used: number;
+  max: number;
+}
+
+/** A node leased to one lessee. */
+export interface Lease {
+  nodeId: string;
+  lessee: string;
+  startedAt: Date;
+  /** The earliest a release is accepted. */
+  minReleaseAt: Date;
+  /** The lessee's slots in use on the node, one per capped class. */
+  slots: SlotUsage[];
+}
+
+/** A lease granted or released, or a release refused. */
+export interface LeaseEvent {
+  id: number;
+  at: Date;
+  nodeId: string;
+  lessee: string;
+  kind: "granted" | "released" | "release_refused" | "unknown";
+  /** Why a release was refused. */
+  reason: string;
+  /** A digest of the operator token that asked. */
+  actor: string;
+}
+
+/** Options for {@link Burrow.leaseNode}. */
+export interface LeaseNodeOptions extends CallOptions {
+  /** The shortest the lease runs, in seconds. A release before then is refused. */
+  minDurationSecs?: number;
+}
+
+/** Options for {@link Burrow.leases}. */
+export interface LeasesQuery extends CallOptions {
+  lessee?: string;
+  nodeId?: string;
+}
+
+/** Options for {@link Burrow.leaseEvents}. */
+export interface LeaseEventsQuery extends CallOptions {
+  lessee?: string;
+  nodeId?: string;
+  from?: Date | number;
+  to?: Date | number;
+  limit?: number;
 }
 
 /** Options for {@link Sandbox.start}. */
@@ -1541,7 +1615,7 @@ export interface EventsOptions extends CallOptions {
 export type UsageState = "running" | "suspended" | "stopped" | "unknown";
 
 /** What {@link Burrow.usage} sums by. `tag:<key>` groups by that tag's value. */
-export type UsageGroup = "sandbox" | "template" | "node" | "state" | `tag:${string}`;
+export type UsageGroup = "sandbox" | "template" | "node" | "state" | "lessee" | `tag:${string}`;
 
 /** Options for {@link Burrow.usage}. */
 export interface UsageQuery extends CallOptions {
@@ -1553,6 +1627,8 @@ export interface UsageQuery extends CallOptions {
   sandboxId?: string;
   /** Only sandboxes that carried every one of these tags. */
   tags?: Record<string, string>;
+  /** Only sandboxes run for this lessee. */
+  lessee?: string;
   /** Given, the report holds sums per group and state instead of intervals. */
   groupBy?: UsageGroup;
   /** Continue an export after this interval id, from `nextAfterId`. */
@@ -1593,6 +1669,8 @@ export interface UsageInterval {
    */
   closedBy: string;
   open: boolean;
+  /** The lessee the sandbox ran for, empty for none. */
+  lessee: string;
 }
 
 /** Intervals summed for one group in one state. */
