@@ -2207,7 +2207,8 @@ impl Store {
 
 impl Store {
     /// Records a node registering, choosing its address slice, and returns
-    /// the slice.
+    /// the slice. A written-off node's outage ends at the registration's
+    /// heartbeat.
     ///
     /// A returning node keeps its slice; a node that claims one keeps the
     /// claim unless another node holds it; anything else gets the lowest free
@@ -2268,7 +2269,17 @@ impl Store {
             .await
             .map(drop));
             match written {
-                Ok(()) => return Ok(Some(index)),
+                Ok(()) => {
+                    on_pool!(self, pool => sqlx::query(
+                        "UPDATE node_outages SET to_ms=$2 WHERE node_id=$1 AND to_ms IS NULL",
+                    )
+                    .bind(&row.id)
+                    .bind(row.last_heartbeat_ms)
+                    .execute(pool)
+                    .await
+                    .map(drop))?;
+                    return Ok(Some(index));
+                }
                 // Another replica took the slice between the read and the
                 // write; read again and choose again.
                 Err(sqlx::Error::Database(err)) if err.is_unique_violation() => continue,
@@ -2338,9 +2349,9 @@ impl Store {
     /// transaction: `lose` gives the record of one the object store can
     /// bring back, which is kept with no node, and `None` for one only the
     /// node holds, which stays placed on it for its return. Every placement
-    /// comes back, one that stayed with `unplaced` as `None`. `None`
-    /// when the node has been heard from since, or a later leader has taken
-    /// over.
+    /// comes back, one that stayed with `unplaced` as `None`. An outage
+    /// opens from its last heartbeat. `None` when the node has been heard
+    /// from since, or a later leader has taken over.
     pub async fn write_off_node(
         &self,
         id: &str,
@@ -2351,17 +2362,25 @@ impl Store {
         let lock = self.row_lock();
         let lost = on_pool!(self, pool => {
             let mut tx = pool.begin_write().await?;
-            let done = sqlx::query(
+            let silent: Option<(i64,)> = sqlx::query_as(
                 "DELETE FROM nodes WHERE id=$1 AND last_heartbeat_ms < $2
-                   AND (SELECT epoch FROM leader_epoch WHERE id=1) = $3",
+                   AND (SELECT epoch FROM leader_epoch WHERE id=1) = $3
+                 RETURNING last_heartbeat_ms",
             )
             .bind(id)
             .bind(before_ms)
             .bind(epoch)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if done == 1 {
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((silent_since,)) = silent {
+                sqlx::query(
+                    "INSERT INTO node_outages (node_id, from_ms) VALUES ($1, $2)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(id)
+                .bind(silent_since)
+                .execute(&mut *tx)
+                .await?;
                 sqlx::query("DELETE FROM node_credentials WHERE node_id=$1")
                     .bind(id)
                     .execute(&mut *tx)
@@ -2641,6 +2660,21 @@ pub struct OpenUsageRow {
     pub lessee: String,
 }
 
+/// A stretch a node spent written off: from its last heartbeat before the
+/// write-off to the heartbeat it registered again with, `None` until then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outage {
+    pub node_id: String,
+    pub from_ms: i64,
+    pub to_ms: Option<i64>,
+}
+
+impl Outage {
+    pub fn covers(&self, at_ms: i64) -> bool {
+        at_ms >= self.from_ms && self.to_ms.is_none_or(|to| at_ms < to)
+    }
+}
+
 /// A change to one sandbox's open interval, applied only if the interval is
 /// still the one it was computed from: `expected` is the `started_at_ms` read,
 /// `None` for no open interval at all.
@@ -2799,7 +2833,8 @@ impl Store {
     ///
     /// Only ever moves a reading forward, and never onto an interval that
     /// began after it, so a heartbeat racing the event that reopened an
-    /// interval cannot pull it back.
+    /// interval cannot pull it back, nor onto one that began before an
+    /// outage of the node, whose reading must stay ahead of the outage.
     pub async fn observe_usage(
         &self,
         node_id: &str,
@@ -2831,7 +2866,9 @@ impl Store {
                 seen_tx_bytes=x.tx
              FROM ({source}) AS x
              WHERE usage_open.sandbox_id = x.id AND usage_open.node_id=$1
-               AND usage_open.seen_at < $2 AND usage_open.started_at <= $2"
+               AND usage_open.seen_at < $2 AND usage_open.started_at <= $2
+               AND NOT EXISTS (SELECT 1 FROM node_outages o
+                  WHERE o.node_id = $1 AND o.from_ms > usage_open.started_at)"
         );
         on_pool!(self, pool => sqlx::query(AssertSqlSafe(&*sql))
             .bind(node_id)
@@ -3015,6 +3052,23 @@ impl Store {
     }
 
     /// The latest ledger row of a sandbox.
+    /// Every node's outages, oldest first.
+    pub async fn list_outages(&self) -> Result<Vec<Outage>> {
+        let rows: Vec<(String, i64, Option<i64>)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT node_id, from_ms, to_ms FROM node_outages ORDER BY from_ms, node_id",
+        )
+        .fetch_all(pool)
+        .await)?;
+        Ok(rows
+            .into_iter()
+            .map(|(node_id, from_ms, to_ms)| Outage {
+                node_id,
+                from_ms,
+                to_ms,
+            })
+            .collect())
+    }
+
     pub async fn last_usage(&self, sandbox_id: &str) -> Result<Option<UsageRow>> {
         let row: Option<UsageRaw> = on_pool!(self, pool => sqlx::query_as(
             "SELECT id, sandbox_id, node_id, template, metadata_json, state, vcpus, mem_mib,

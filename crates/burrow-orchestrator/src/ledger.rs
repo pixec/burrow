@@ -13,6 +13,12 @@
 //! time after the node went silent is attributed to anyone. A sandbox that
 //! stays on such a node, or is placed back on it, logs nothing when the node
 //! returns, so its first heartbeat after that opens its interval again.
+//!
+//! No time inside a node's outage, from its last heartbeat before its
+//! write-off until it registers again, is billed. An event dated inside one,
+//! which the node logged while written off and delivered once back, moves
+//! nothing, and an interval that began before one closes at its last
+//! reading, which no heartbeat moves past the outage's start.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,7 +27,7 @@ use std::time::Duration;
 use burrow_proto::api::v1 as api;
 use burrow_proto::common::v1::{EventKind, SandboxState};
 use burrow_proto::node::v1 as nodepb;
-use burrow_store::{EventRow, OpenUsageChange, OpenUsageRow, Store, UsageCommit, UsageRow};
+use burrow_store::{EventRow, OpenUsageChange, OpenUsageRow, Outage, Store, UsageCommit, UsageRow};
 
 use crate::OrchestratorState;
 
@@ -144,12 +150,43 @@ fn seen(open: &OpenUsageRow) -> (u64, u64, u64) {
     )
 }
 
+/// Whether `open` began before an outage of its node that started by `at`.
+/// Its last reading is from before that outage.
+fn straddles(open: &OpenUsageRow, at: i64, outages: &[Outage]) -> bool {
+    outages.iter().any(|outage| {
+        outage.node_id == open.node_id
+            && open.started_at_ms < outage.from_ms
+            && outage.from_ms <= at
+    })
+}
+
 /// One event applied to a sandbox's open interval: the row it closed, if
-/// any, and the open interval after it.
+/// any, and the open interval after it. An interval that began before an
+/// outage of its node closes at its last reading before the event applies,
+/// and an event dated inside an outage of its own node moves nothing.
 pub fn advance(
     open: Option<&OpenUsageRow>,
     event: &EventRow,
+    outages: &[Outage],
 ) -> (Option<UsageRow>, Option<OpenUsageRow>) {
+    if let Some(stale) = open.filter(|open| straddles(open, event.at_unix_ms, outages)) {
+        let (_, next) = step(None, event, outages);
+        return (Some(write_off(stale)), next);
+    }
+    step(open, event, outages)
+}
+
+fn step(
+    open: Option<&OpenUsageRow>,
+    event: &EventRow,
+    outages: &[Outage],
+) -> (Option<UsageRow>, Option<OpenUsageRow>) {
+    if outages
+        .iter()
+        .any(|outage| outage.node_id == event.node_id && outage.covers(event.at_unix_ms))
+    {
+        return (None, open.cloned());
+    }
     let effect = effect(event);
     let Some(open) = open else {
         let state = match effect {
@@ -261,27 +298,32 @@ pub fn put_back(
 
 /// Opens an interval at `at` for each sandbox a heartbeat reports that the
 /// store places on the node at the reported generation, that has no open
-/// interval, and whose last one a write-off closed. Returns how many it
-/// opened. Opening is conditional on there being no open interval, so a
-/// repeated beat or an event the ledger reads meanwhile opens nothing twice.
+/// interval, and whose last one a write-off closed. One whose open interval
+/// began before an outage of the node is closed at its last reading and
+/// opened again the same way. Returns how many it opened. Opening is
+/// conditional on the open interval being the one read, so a repeated beat
+/// or an event the ledger reads meanwhile opens nothing twice.
 pub async fn meter_put_back(
     store: &Store,
     node_id: &str,
     at: i64,
     reported: &[nodepb::SandboxStateReport],
 ) -> burrow_store::Result<usize> {
-    let open: HashSet<String> = store
+    let outages = store.list_outages().await?;
+    let open: HashMap<String, OpenUsageRow> = store
         .list_open_usage(Some(node_id))
         .await?
         .into_iter()
-        .map(|open| open.sandbox_id)
+        .map(|open| (open.sandbox_id.clone(), open))
         .collect();
     let mut opened = 0;
     for report in reported {
-        if report.is_in_flight
-            || open.contains(&report.sandbox_id)
-            || counted(report.state).is_none()
-        {
+        let stale = match open.get(&report.sandbox_id) {
+            None => None,
+            Some(open) if straddles(open, at, &outages) => Some(open),
+            Some(_) => continue,
+        };
+        if report.is_in_flight || counted(report.state).is_none() {
             continue;
         }
         let placed = store.get_placement(&report.sandbox_id).await?;
@@ -290,20 +332,23 @@ pub async fn meter_put_back(
         {
             continue;
         }
-        let Some(next) = store
-            .last_usage(&report.sandbox_id)
-            .await?
-            .and_then(|last| put_back(&last, node_id, report, at))
+        let last = match stale {
+            Some(open) => Some(write_off(open)),
+            None => store.last_usage(&report.sandbox_id).await?,
+        };
+        let Some(next) = last
+            .as_ref()
+            .and_then(|last| put_back(last, node_id, report, at))
         else {
             continue;
         };
         opened += store
             .commit_usage(&UsageCommit {
                 cursor: None,
-                rows: Vec::new(),
+                rows: stale.map(write_off).into_iter().collect(),
                 changes: vec![OpenUsageChange {
                     sandbox_id: report.sandbox_id.clone(),
-                    expected: None,
+                    expected: stale.map(|open| open.started_at_ms),
                     next: Some(next),
                 }],
             })
@@ -319,6 +364,7 @@ async fn drain_batch(store: &Store, node_id: &str, cursor: u64) -> burrow_store:
     let Some(last) = events.last().map(|event| event.node_seq) else {
         return Ok(false);
     };
+    let outages = store.list_outages().await?;
     // Each touched sandbox's interval as stored, and as this batch leaves it.
     let mut touched: HashMap<String, (Option<OpenUsageRow>, Option<OpenUsageRow>)> = HashMap::new();
     let mut lessees: HashMap<String, String> = HashMap::new();
@@ -355,7 +401,7 @@ async fn drain_batch(store: &Store, node_id: &str, cursor: u64) -> burrow_store:
             touched.insert(event.sandbox_id.clone(), (stored.clone(), stored));
         }
         let (_, current) = touched.get_mut(&event.sandbox_id).expect("inserted above");
-        let (row, next) = advance(current.as_ref(), event);
+        let (row, next) = advance(current.as_ref(), event, &outages);
         rows.extend(row);
         *current = next;
     }
@@ -700,7 +746,7 @@ mod tests {
         let mut open = None;
         let mut rows = Vec::new();
         for event in events {
-            let (row, next) = advance(open.as_ref(), event);
+            let (row, next) = advance(open.as_ref(), event, &[]);
             rows.extend(row);
             open = next;
         }
@@ -827,6 +873,7 @@ mod tests {
                 8_000,
                 100,
             ),
+            &[],
         );
         let closed = closed.unwrap();
         assert_eq!((closed.cpu_usage_usec, closed.rx_bytes), (3_000, 30));
@@ -1001,7 +1048,7 @@ mod tests {
             detail: DETAIL_LOST.into(),
             ..event(EventKind::Stopped, SandboxState::Stopped, 900_000, 100, 0)
         };
-        let (row, next) = advance(Some(&open), &lost);
+        let (row, next) = advance(Some(&open), &lost, &[]);
         let row = row.unwrap();
         assert_eq!((row.started_at_ms, row.ended_at_ms), (1_000, 50_000));
         assert_eq!((row.cpu_usage_usec, row.rx_bytes), (8_900, 70));
@@ -1011,6 +1058,7 @@ mod tests {
         let (row, _) = advance(
             Some(&next),
             &event(EventKind::Started, SandboxState::Running, 950_000, 100, 0),
+            &[],
         );
         assert_eq!(row.unwrap().cpu_usage_usec, 0);
     }
@@ -1269,6 +1317,234 @@ mod tests {
         ] {
             assert!(put_back(&closed(closed_by), "n1", &report, 1).is_none());
         }
+    }
+
+    fn outage(from_ms: i64, to_ms: Option<i64>) -> Outage {
+        Outage {
+            node_id: "node_a".into(),
+            from_ms,
+            to_ms,
+        }
+    }
+
+    /// Whether any closed row or open interval bills time inside `from..to`.
+    fn bills_inside(rows: &[UsageRow], open: Option<&OpenUsageRow>, from: i64, to: i64) -> bool {
+        rows.iter()
+            .map(|row| (row.started_at_ms, row.ended_at_ms))
+            .chain(open.map(|open| (open.started_at_ms, open.seen_at_ms.max(open.started_at_ms))))
+            .any(|(start, end)| start < to && end > from)
+    }
+
+    fn replay_through(
+        events: &[EventRow],
+        outages: &[Outage],
+    ) -> (Vec<UsageRow>, Option<OpenUsageRow>) {
+        let mut open = None;
+        let mut rows = Vec::new();
+        for event in events {
+            let (row, next) = advance(open.as_ref(), event, outages);
+            rows.extend(row);
+            open = next;
+        }
+        (rows, open)
+    }
+
+    /// An event the node logged while written off, delivered once it was
+    /// back, opens nothing inside the outage; one dated after it applies.
+    #[test]
+    fn an_event_inside_an_outage_moves_nothing() {
+        use SandboxState::*;
+        let outages = [outage(10_000, Some(50_000))];
+        let late = [
+            event(EventKind::Started, Running, 20_000, 500, 0),
+            event(EventKind::Stopped, Suspended, 30_000, 900, 0),
+            event(EventKind::Recovered, Suspended, 49_999, 900, 0),
+        ];
+        assert_eq!(replay_through(&late, &outages), (Vec::new(), None));
+        let mut events = late.to_vec();
+        events.push(event(EventKind::Started, Running, 50_000, 900, 0));
+        let (rows, open) = replay_through(&events, &outages);
+        assert!(rows.is_empty());
+        assert_eq!(open.unwrap().started_at_ms, 50_000);
+        // An outage that has not ended takes everything after its start.
+        let (rows, open) = replay_through(&events, &[outage(10_000, None)]);
+        assert!(rows.is_empty() && open.is_none());
+        // Another node's outage is not this one's.
+        let elsewhere = Outage {
+            node_id: "node_b".into(),
+            ..outage(10_000, None)
+        };
+        let (rows, _) = replay_through(&late, &[elsewhere]);
+        assert_eq!(rows[0].started_at_ms, 20_000);
+    }
+
+    /// An interval a late event opened before the outage closes at its last
+    /// reading, never across the outage, and the amount it carried is kept.
+    #[test]
+    fn an_interval_begun_before_an_outage_closes_at_its_last_reading() {
+        use SandboxState::*;
+        let outages = [outage(10_000, Some(50_000))];
+        let events = [
+            event(EventKind::Stopped, Suspended, 7_000, 400, 30),
+            event(EventKind::Started, Running, 30_000, 900, 30),
+            event(EventKind::Started, Running, 60_000, 900, 30),
+            event(EventKind::Destroyed, Running, 70_000, 2_900, 90),
+        ];
+        let (rows, open) = replay_through(&events, &outages);
+        assert!(open.is_none());
+        assert!(!bills_inside(&rows, None, 10_000, 50_000), "{rows:?}");
+        let spans: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.state,
+                    row.started_at_ms,
+                    row.ended_at_ms,
+                    row.closed_by.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (SUSPENDED, 7_000, 7_000, CLOSED_BY_WRITE_OFF),
+                (RUNNING, 60_000, 70_000, "destroyed"),
+            ]
+        );
+        assert_eq!(rows[1].cpu_usage_usec, 2_000);
+        // The same log replayed, and the in-outage event replayed, change
+        // nothing.
+        let mut doubled = events.to_vec();
+        doubled.insert(2, events[1].clone());
+        doubled.insert(4, events[2].clone());
+        assert_eq!(replay_through(&doubled, &outages), (rows, None));
+    }
+
+    /// The write-off opens an outage at the node's last heartbeat and its
+    /// registration ends it. Events the node logged meanwhile, read before
+    /// or after its first heartbeat back, bill nothing inside it, and the
+    /// heartbeat meters what the node holds from then on.
+    #[tokio::test]
+    async fn nothing_is_billed_inside_a_nodes_outage() {
+        use SandboxState::*;
+        let registry = crate::sandboxes::SandboxRegistry::in_memory().await;
+        let store = registry.store().as_ref();
+        let node = |heartbeat: i64| burrow_store::NodeRow {
+            id: "n1".into(),
+            last_heartbeat_ms: heartbeat,
+            ..Default::default()
+        };
+        store.register_node(&node(8_000), None, 8).await.unwrap();
+        let mut seq = 0;
+        let mut log = |sandbox: &str, event: EventRow| {
+            seq += 1;
+            EventRow {
+                node_id: "n1".into(),
+                node_seq: seq,
+                sandbox_id: sandbox.into(),
+                ..event
+            }
+        };
+        let mut logged = Vec::new();
+        for id in ["sbx_late", "sbx_quiet"] {
+            placed(
+                &registry,
+                common::Sandbox {
+                    id: id.into(),
+                    node_id: "n1".into(),
+                    state: Running as i32,
+                    ..Default::default()
+                },
+            )
+            .await;
+            logged.push(log(id, event(EventKind::Started, Running, 1_000, 0, 0)));
+        }
+        for event in &logged {
+            store.append_event(event).await.unwrap();
+        }
+        drain(store, "n1").await.unwrap();
+        let beat = |cpu| {
+            ["sbx_late", "sbx_quiet"]
+                .map(|id| (id.to_string(), cpu, 0u64, 0u64))
+                .to_vec()
+        };
+        store
+            .observe_usage("n1", 5_000, &beat(4_000))
+            .await
+            .unwrap();
+
+        let epoch = store.next_leader_epoch().await.unwrap();
+        registry
+            .write_off("n1", &common::NodeInfo::default(), i64::MAX, epoch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(close_node(store, "n1").await.unwrap(), 2);
+        assert_eq!(
+            store.list_outages().await.unwrap(),
+            [Outage {
+                node_id: "n1".into(),
+                from_ms: 8_000,
+                to_ms: None
+            }]
+        );
+        store.register_node(&node(80_000), None, 8).await.unwrap();
+        assert_eq!(store.list_outages().await.unwrap()[0].to_ms, Some(80_000));
+
+        // Logged before the node went silent and pushed once it was back.
+        let late = [
+            log(
+                "sbx_late",
+                event(EventKind::Stopped, Suspended, 7_000, 4_500, 0),
+            ),
+            log(
+                "sbx_quiet",
+                event(EventKind::Stopped, Suspended, 7_000, 4_500, 0),
+            ),
+            // Logged while it was written off.
+            log(
+                "sbx_late",
+                event(EventKind::Started, Running, 30_000, 4_600, 0),
+            ),
+            log(
+                "sbx_late",
+                event(EventKind::Recovered, Running, 40_000, 4_700, 0),
+            ),
+        ];
+        for event in &late {
+            store.append_event(event).await.unwrap();
+        }
+        drain(store, "n1").await.unwrap();
+        // A heartbeat after its return moves no reading taken before the
+        // outage.
+        store
+            .observe_usage("n1", 85_000, &beat(9_000))
+            .await
+            .unwrap();
+        let quiet = store.open_usage("sbx_quiet").await.unwrap().unwrap();
+        assert_eq!((quiet.started_at_ms, quiet.seen_at_ms), (7_000, 7_000));
+
+        let back = vec![
+            report("sbx_late", Running, 1),
+            report("sbx_quiet", Suspended, 1),
+        ];
+        assert_eq!(meter_put_back(store, "n1", 85_000, &back).await.unwrap(), 2);
+        let rows = store
+            .list_usage(&burrow_store::UsageFilter {
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for open in store.list_open_usage(None).await.unwrap() {
+            assert_eq!(open.started_at_ms, 85_000, "{}", open.sandbox_id);
+            assert!(!bills_inside(&rows, Some(&open), 8_000, 80_000), "{rows:?}");
+        }
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| row.closed_by == CLOSED_BY_WRITE_OFF));
+        let cpu: u64 = rows.iter().map(|row| row.cpu_usage_usec).sum();
+        assert_eq!(cpu, 2 * 4_000);
+        assert_eq!(meter_put_back(store, "n1", 90_000, &back).await.unwrap(), 0);
     }
 
     #[tokio::test]
