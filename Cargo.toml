@@ -116,6 +116,10 @@ memchr = "2"
 tar = "0.4"
 sha-crypt = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
 
+# Enough for backtraces with file and line, at a fraction of full debug info.
+[profile.dev]
+debug = "line-tables-only"
+
 # The guest agent runs from a restored snapshot, where every page it touches
 # for the first time costs a fault: a smaller binary touches fewer of them.
 [profile.release.package.burrow-guest]
