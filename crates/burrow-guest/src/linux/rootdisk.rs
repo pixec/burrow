@@ -120,12 +120,20 @@ fn thaw_points(points: &[&str]) -> std::io::Result<()> {
     first.map_or(Ok(()), Err)
 }
 
-/// Bytes of the block device `/` is mounted from, from sysfs.
-fn device_bytes() -> std::io::Result<u64> {
+/// The sysfs directory of the block device `/` is mounted from.
+fn root_device() -> std::io::Result<String> {
     use std::os::unix::fs::MetadataExt as _;
     let dev = std::fs::metadata("/")?.dev();
-    let (major, minor) = (libc::major(dev), libc::minor(dev));
-    let sectors = std::fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/size"))?;
+    Ok(format!(
+        "/sys/dev/block/{}:{}",
+        libc::major(dev),
+        libc::minor(dev)
+    ))
+}
+
+/// Bytes of the block device `/` is mounted from, from sysfs.
+fn device_bytes() -> std::io::Result<u64> {
+    let sectors = std::fs::read_to_string(format!("{}/size", root_device()?))?;
     sectors
         .trim()
         .parse::<u64>()
@@ -133,14 +141,27 @@ fn device_bytes() -> std::io::Result<u64> {
         .map_err(std::io::Error::other)
 }
 
+/// The root filesystem's size in bytes, from its superblock on the device.
+fn root_size() -> std::io::Result<u64> {
+    use std::os::unix::fs::FileExt as _;
+    let uevent = std::fs::read_to_string(format!("{}/uevent", root_device()?))?;
+    let name = uevent
+        .lines()
+        .find_map(|line| line.strip_prefix("DEVNAME="))
+        .ok_or_else(|| std::io::Error::other("the root device has no name"))?;
+    let mut superblock = [0u8; 1024];
+    std::fs::File::open(format!("/dev/{name}"))?.read_exact_at(&mut superblock, 1024)?;
+    superblock_size(&superblock).map(|(_, size)| size)
+}
+
 /// The device size the root was last grown to. Kept across a snapshot, so a
 /// restored guest whose disk did not change skips the resize.
 static GROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Grows an ext4 root to fill its device, online. A root that is not ext4 is
-/// left alone, and so is one already grown to this device's size: the kernel
-/// changes nothing for a root that fills its device, but still flushes the
-/// whole journal to disk, which is most of a handshake.
+/// left alone, and so is one whose superblock already fills this device: the
+/// kernel changes nothing for a root that fills its device, but still flushes
+/// the whole journal to disk, which is most of a handshake.
 ///
 /// `expected` is the device size the host set. The guest hears of it through
 /// a config interrupt handled on a workqueue, so the call that follows the
@@ -165,6 +186,10 @@ pub fn grow(expected: u64) -> std::io::Result<()> {
         return Ok(());
     }
     let blocks = device / block;
+    if root_size()? / block == blocks {
+        GROWN.store(device, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
     let root = root()?;
     // SAFETY: the descriptor is open and `blocks` lives across the call.
     unsafe { ext4_resize_fs(root.as_raw_fd(), &blocks) }?;
