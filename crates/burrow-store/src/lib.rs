@@ -3701,6 +3701,67 @@ mod tests {
             .unwrap()
     }
 
+    /// A slot is freed once its holder has left the node: not placed there,
+    /// not moving, not reported by the node and not a build still running,
+    /// and older than a create's grace. A deleted sandbox's goes at once.
+    #[tokio::test]
+    async fn a_heartbeat_frees_the_slots_of_what_left_the_node() {
+        let store = Store::open_in_memory().await.unwrap();
+        reporting(&store, "n1").await;
+        let rules = NodeRules::default();
+        let claim = |holder: &str, at_ms: i64| SlotClaim {
+            holder: holder.into(),
+            node_id: "n1".into(),
+            class: "firecracker".into(),
+            lessee: String::new(),
+            at_ms,
+        };
+        assert!(
+            store
+                .insert_placement(&placed("placed", "n1", 1))
+                .await
+                .unwrap()
+        );
+        store
+            .begin_build(&BuildRow {
+                id: "b1".into(),
+                template: "t".into(),
+                status: BUILDING.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for (holder, at_ms) in [
+            ("placed", 1),
+            ("reported", 1),
+            ("gone", 1),
+            ("young", 1_000),
+            ("build:b1", 1),
+            ("deleted", 1_000),
+        ] {
+            store
+                .claim_slot(&claim(holder, at_ms), &rules)
+                .await
+                .unwrap();
+        }
+        assert!(
+            store
+                .insert_placement(&placed("deleted", "n1", 1))
+                .await
+                .unwrap()
+        );
+        store.remove_placement("deleted").await.unwrap();
+        apply(&store, &report("n1", 1, &[("placed", 1), ("reported", 3)])).await;
+        let held: Vec<String> = store
+            .list_slots(Some("n1"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|slot| slot.holder)
+            .collect();
+        assert_eq!(held, ["build:b1", "placed", "reported", "young"]);
+    }
+
     fn applied(outcome: Reconciled) -> NodeReconciled {
         match outcome {
             Reconciled::Applied(applied) => applied,
