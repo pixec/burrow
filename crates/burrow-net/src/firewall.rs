@@ -650,6 +650,13 @@ fn render_policy(sandboxes: &[SandboxRules], control_plane: &[IpAddr], log: Drop
         render_sandbox_denials(&mut out, "add", sandbox, log);
     }
 
+    // A peer flow the memberships no longer admit keeps its entry, marked,
+    // so neither end can take it up again as a flow opened the other way.
+    let _ = writeln!(
+        out,
+        "add rule inet {FILTER_TABLE} sandbox ct mark & {CUT_FLOW_MARK:#x} == {CUT_FLOW_MARK:#x} drop"
+    );
+
     // Return traffic for connections burrow already allowed.
     let _ = writeln!(
         out,
@@ -1365,6 +1372,10 @@ const OPENS_TCP: &str = "tcp flags & (syn | ack) == syn";
 /// The conntrack mark of a flow a peer accept admitted.
 const PEER_FLOW_MARK: u32 = 0x4000_0000;
 
+/// The conntrack mark of a peer flow the memberships no longer admit, which
+/// the sandbox chain drops ahead of the established accept.
+const CUT_FLOW_MARK: u32 = 0x2000_0000;
+
 /// The accepts for new flows from `from` to `to` that `reach` admits.
 fn peer_accepts(out: &mut String, from: Ipv4Addr, to: Ipv4Addr, reach: &Reach) {
     let rule = format!("add rule inet {FILTER_TABLE} {ALLOW_CHAIN} ip saddr {from} ip daddr {to}");
@@ -1816,11 +1827,18 @@ async fn delete_conntrack(guest_ip: Ipv4Addr, guest_ip6: Ipv6Addr, filter: &[&st
     }
 }
 
-/// Deletes the conntrack entries of flows between a sandbox at `guest` and
-/// its peer that `peering` no longer admits, judged by the direction each was
-/// opened in. A flow still admitted keeps its entry: the peer accepts admit
-/// only a flow's first packet, so one whose entry was lost would not be taken
-/// up again mid-stream, in either direction.
+/// Cuts the tracked flows between a sandbox at `guest` and its peer that
+/// `peering` no longer admits, judged by the direction each was opened in,
+/// and frees those it admits again.
+///
+/// A TCP flow's entry is deleted: the peer accepts admit only a connection's
+/// first packet, so neither end takes it up again mid-stream. Any other
+/// flow's entry is kept and marked cut, and the sandbox chain drops what it
+/// matches. Deleted, its next packet from either end would open a new flow,
+/// and a reply in flight would be admitted wherever the peering admits the
+/// reverse direction, carrying the denied flow on as its replies. A cut
+/// entry lasts while either end keeps sending, and one the memberships admit
+/// again is deleted, so the flow can be opened anew.
 pub async fn cut_flows_with(guest: Ipv4Addr, peering: &Peering) {
     if cfg!(target_os = "macos") {
         return;
@@ -1846,14 +1864,22 @@ pub async fn cut_flows_with(guest: Ipv4Addr, peering: &Peering) {
                 return;
             }
         };
+        let cut = format!("{CUT_FLOW_MARK:#x}/{CUT_FLOW_MARK:#x}");
         for flow in listed.lines().filter_map(TrackedFlow::parse) {
-            if flow.is_admitted_by(reach) {
-                continue;
-            }
-            let mut args = vec!["-D", "-f", "ipv4", "-p", flow.protocol, "--orig-src", &from];
+            let is_cut = flow.mark & CUT_FLOW_MARK != 0;
+            let verb = match (flow.is_admitted_by(reach), is_cut) {
+                (true, false) | (false, true) => continue,
+                (true, true) => "-D",
+                (false, false) if flow.protocol == "tcp" => "-D",
+                (false, false) => "-U",
+            };
+            let mut args = vec![verb, "-f", "ipv4", "-p", flow.protocol, "--orig-src", &from];
             args.extend(["--orig-dst", &to]);
             if let Some((sport, dport)) = &flow.ports {
                 args.extend(["--sport", sport, "--dport", dport]);
+            }
+            if verb == "-U" {
+                args.extend(["--mark", &cut]);
             }
             let _ = tokio::process::Command::new("conntrack")
                 .args(&args)
@@ -1863,11 +1889,12 @@ pub async fn cut_flows_with(guest: Ipv4Addr, peering: &Peering) {
     }
 }
 
-/// One `conntrack -L` line's protocol and original ports.
+/// One `conntrack -L` line's protocol, original ports and mark.
 #[derive(Debug, PartialEq)]
 struct TrackedFlow<'a> {
     protocol: &'a str,
     ports: Option<(&'a str, &'a str)>,
+    mark: u32,
 }
 
 impl<'a> TrackedFlow<'a> {
@@ -1881,7 +1908,14 @@ impl<'a> TrackedFlow<'a> {
             "tcp" | "udp" => Some((field("sport")?, field("dport")?)),
             _ => None,
         };
-        Some(Self { protocol, ports })
+        let mark = field("mark")
+            .and_then(|mark| mark.parse().ok())
+            .unwrap_or(0);
+        Some(Self {
+            protocol,
+            ports,
+            mark,
+        })
     }
 
     fn is_admitted_by(&self, reach: &Reach) -> bool {
@@ -2721,6 +2755,22 @@ mod tests {
         assert!(ruleset.contains("ip saddr 10.99.0.6 ip daddr 10.99.0.10 tcp flags & (syn | ack) == syn ct mark set 0x40000000 accept"));
     }
 
+    /// A cut peer flow is dropped ahead of the established accept, so its
+    /// entry outranks the replies it would otherwise let through.
+    #[test]
+    fn a_cut_flow_is_dropped_ahead_of_the_established_accept() {
+        let mut s = sandbox(Mode::None);
+        s.peers = crate::policy::open_peers(&[Ipv4Addr::new(10, 99, 0, 10)]);
+        let ruleset = render(&[s]);
+        let cut = ruleset
+            .find("sandbox ct mark & 0x20000000 == 0x20000000 drop")
+            .unwrap();
+        let established = ruleset
+            .find("sandbox ct state established,related accept")
+            .unwrap();
+        assert!(cut < established);
+    }
+
     /// A tracked flow is judged by the direction and port it was opened on,
     /// which `conntrack -L` lists first.
     #[test]
@@ -2731,6 +2781,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tcp.ports, Some(("48430", "9090")));
+        let cut = TrackedFlow::parse(
+            "udp      17 119 src=10.99.4.6 dst=10.99.4.2 sport=9999 dport=41001 \
+             src=10.99.4.2 dst=10.99.4.6 sport=41001 dport=9999 [ASSURED] mark=1610612736 use=1",
+        )
+        .unwrap();
+        assert_eq!(cut.mark, PEER_FLOW_MARK | CUT_FLOW_MARK);
         assert!(!tcp.is_admitted_by(&Reach::Ports(vec![8080])));
         assert!(tcp.is_admitted_by(&Reach::Ports(vec![8080, 9090])));
         assert!(tcp.is_admitted_by(&Reach::Open));
@@ -2741,7 +2797,7 @@ mod tests {
              src=10.99.0.6 dst=10.99.4.2 type=0 code=0 id=7 mark=0 use=1",
         )
         .unwrap();
-        assert_eq!(echo.ports, None);
+        assert_eq!((echo.ports, echo.mark), (None, 0));
         assert!(!echo.is_admitted_by(&Reach::Ports(vec![8080])));
         assert!(echo.is_admitted_by(&Reach::Open));
         assert_eq!(TrackedFlow::parse(""), None);

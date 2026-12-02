@@ -6242,17 +6242,18 @@ impl SandboxManager {
             })?;
             *self.applied_denied.lock().unwrap() = Some(denied);
         }
-        self.cut_narrowed_peers(&rules).await;
+        self.cut_changed_peers(&rules).await;
         self.sync_public_routes(&rules, &publics).await;
         Ok(())
     }
 
-    /// Cuts the tracked flows between each sandbox and the peers its
-    /// memberships now admit less of, as an update to its own policy flushes
-    /// its conntrack entries. Before the first render this run, what was in
-    /// force is unknown, so every peer that is not open both ways is cut. A
-    /// flow still admitted keeps its entry.
-    async fn cut_narrowed_peers(&self, rules: &[firewall::SandboxRules]) {
+    /// Cuts the tracked flows between each sandbox and the peers whose
+    /// peerings changed that the memberships no longer admit, as an update
+    /// to its own policy flushes its conntrack entries, and frees the cut
+    /// flows they admit again. Before the first render this run, what was in
+    /// force is unknown, so every peer is judged. A flow still admitted keeps
+    /// its entry.
+    async fn cut_changed_peers(&self, rules: &[firewall::SandboxRules]) {
         let mut applied = self.applied_peerings.lock().await;
         let mut pairs = Vec::new();
         for sandbox in rules {
@@ -6261,7 +6262,7 @@ impl SandboxManager {
                     .get(&sandbox.guest_ip)
                     .map_or(&[][..], Vec::as_slice)
             });
-            for address in burrow_net::policy::narrowed(before, &sandbox.peers) {
+            for address in burrow_net::policy::changed(before, &sandbox.peers) {
                 let peering = sandbox
                     .peers
                     .iter()

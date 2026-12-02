@@ -650,30 +650,22 @@ pub(crate) fn open_peers(addresses: &[Ipv4Addr]) -> Vec<Peering> {
         .collect()
 }
 
-/// The peers whose flows with a sandbox must be cut now that its peerings are
-/// `after`: those admitted less than in `before`, and those no longer peers.
-/// With `before` unknown, every peer not open both ways.
-pub fn narrowed(before: Option<&[Peering]>, after: &[Peering]) -> Vec<Ipv4Addr> {
+/// The peers whose flows with a sandbox must be judged again now that its
+/// peerings are `after`: every one whose peering differs from `before`, a
+/// peer gone or new among them, since a narrower peering cuts flows and a
+/// wider one frees flows cut before. With `before` unknown, every peer.
+pub fn changed(before: Option<&[Peering]>, after: &[Peering]) -> Vec<Ipv4Addr> {
     let Some(before) = before else {
-        return after
-            .iter()
-            .filter(|p| p.outbound != Reach::Open || p.inbound != Reach::Open)
-            .map(|p| p.address)
-            .collect();
+        return after.iter().map(|p| p.address).collect();
     };
     let mut out: Vec<Ipv4Addr> = before
         .iter()
-        .filter(
-            |old| match after.iter().find(|p| p.address == old.address) {
-                Some(new) => {
-                    !new.outbound.covers(&old.outbound) || !new.inbound.covers(&old.inbound)
-                }
-                None => true,
-            },
-        )
-        .map(|old| old.address)
+        .filter(|old| !after.contains(old))
+        .chain(after.iter().filter(|new| !before.contains(new)))
+        .map(|peering| peering.address)
         .collect();
     out.sort_unstable();
+    out.dedup();
     out
 }
 
@@ -1297,7 +1289,8 @@ mod tests {
             return Verdict::Proxy;
         }
         for rule in chain("inet burrow sandbox") {
-            if rule.starts_with("ct state") || rule.contains("ip6 ") {
+            // A new flow is tracked in no state and carries no mark.
+            if rule.starts_with("ct ") || rule.contains("ip6 ") {
                 continue;
             }
             if rule == "drop" || applies(&rule) {
@@ -1719,7 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn flows_are_cut_with_peers_admitted_less_than_before() {
+    fn flows_are_judged_again_with_peers_whose_peering_changed() {
         let peer = |address: [u8; 4], outbound: Reach, inbound: Reach| Peering {
             address: Ipv4Addr::from(address),
             outbound,
@@ -1737,14 +1730,19 @@ mod tests {
             peer([10, 99, 0, 22], Reach::Ports(vec![80]), Reach::Open),
             peer([10, 99, 0, 26], Reach::Closed, Reach::Closed),
         ];
-        // Narrowed, and gone; never widened, unchanged or new.
+        // Narrowed, widened, gone and new; never unchanged.
         assert_eq!(
-            narrowed(Some(&before), &after),
-            vec![Ipv4Addr::new(10, 99, 0, 10), Ipv4Addr::new(10, 99, 0, 18)]
+            changed(Some(&before), &after),
+            vec![
+                Ipv4Addr::new(10, 99, 0, 10),
+                Ipv4Addr::new(10, 99, 0, 14),
+                Ipv4Addr::new(10, 99, 0, 18),
+                Ipv4Addr::new(10, 99, 0, 26),
+            ]
         );
-        // Unknown before: every peer not open both ways.
+        // Unknown before: every peer.
         assert_eq!(
-            narrowed(None, &after),
+            changed(None, &after),
             vec![
                 Ipv4Addr::new(10, 99, 0, 10),
                 Ipv4Addr::new(10, 99, 0, 14),
