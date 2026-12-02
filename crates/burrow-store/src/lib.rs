@@ -2370,6 +2370,16 @@ impl Store {
                         lost.push(Lost { row, unplaced });
                     }
                 }
+                // The node will not heartbeat to free them: only what stays
+                // placed on it keeps a slot there.
+                sqlx::query(
+                    "DELETE FROM node_slots WHERE node_id=$1
+                       AND NOT EXISTS (SELECT 1 FROM placements p
+                          WHERE p.id = node_slots.holder AND p.node_id = $1)",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
                 tx.commit().await?;
                 Some(lost)
             } else {
@@ -4171,6 +4181,60 @@ mod tests {
         let stayed = store.get_placement("a").await.unwrap().unwrap();
         assert_eq!((stayed.node_id.as_str(), stayed.generation), ("n1", 1));
         assert!(store.list_nodes().await.unwrap().is_empty());
+    }
+
+    /// A node written off never heartbeats to free its slots: the write-off
+    /// frees every slot but those of what stays placed on it, so its lease
+    /// can be released once none of the lessee's sandboxes stays there.
+    #[tokio::test]
+    async fn a_write_off_frees_the_slots_of_what_left_the_node() {
+        let store = Store::open_in_memory().await.unwrap();
+        reporting(&store, "n1").await;
+        store.grant_lease("n1", "acme", 0, 0, "").await.unwrap();
+        let rules = NodeRules::default();
+        for id in ["kept", "unplaced", "build:gone"] {
+            if !id.starts_with("build:") {
+                assert!(store.insert_placement(&placed(id, "n1", 1)).await.unwrap());
+            }
+            store
+                .claim_slot(
+                    &SlotClaim {
+                        holder: id.into(),
+                        node_id: "n1".into(),
+                        class: "fc".into(),
+                        lessee: "acme".into(),
+                        at_ms: 1,
+                    },
+                    &rules,
+                )
+                .await
+                .unwrap();
+        }
+        let epoch = store.next_leader_epoch().await.unwrap();
+        store
+            .write_off_node("n1", i64::MAX, epoch, |row| {
+                (row.id == "unplaced").then(Vec::new)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let held: Vec<String> = store
+            .list_slots(Some("n1"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|slot| slot.holder)
+            .collect();
+        assert_eq!(held, ["kept"]);
+        assert!(matches!(
+            store.release_lease("n1", "acme", 1, "").await.unwrap(),
+            Released::Refused(_)
+        ));
+        store.remove_placement("kept").await.unwrap();
+        assert_eq!(
+            store.release_lease("n1", "acme", 1, "").await.unwrap(),
+            Released::Released
+        );
     }
 
     /// A credential is claimed once, moves to a staged replacement only

@@ -374,6 +374,16 @@ impl Store {
                 tx.commit().await?;
                 return Ok(Claimed::Taken);
             }
+            // A sandbox no node holds, its own written off, takes its slot
+            // here with it.
+            sqlx::query(
+                "DELETE FROM node_slots WHERE holder=$1 AND node_id<>$2
+                   AND EXISTS (SELECT 1 FROM placements WHERE id=$1 AND node_id='')",
+            )
+            .bind(&claim.holder)
+            .bind(&claim.node_id)
+            .execute(&mut *tx)
+            .await?;
             let counts: Vec<(String, i64)> = sqlx::query_as(
                 "SELECT class, COUNT(*) FROM node_slots WHERE node_id=$1 GROUP BY class",
             )
@@ -770,6 +780,50 @@ mod tests {
         assert_eq!(
             store.release_lease("n1", "acme", 2, "").await.unwrap(),
             Released::Released
+        );
+    }
+
+    /// A sandbox recovered from a written-off node takes its slot with it,
+    /// in the transaction that takes the new one; a sandbox still placed
+    /// keeps its slot on its node while it moves.
+    #[tokio::test]
+    async fn a_recovered_sandbox_moves_its_slot_off_its_dead_node() {
+        let store = Store::open_in_memory().await.unwrap();
+        let rules = NodeRules::default();
+        for (id, node) in [("lost", ""), ("moving", "n1")] {
+            store
+                .insert_placement(&crate::PlacementRow {
+                    id: id.into(),
+                    node_id: node.into(),
+                    generation: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            store
+                .claim_slot(&claim(id, "n1", "fc", ""), &rules)
+                .await
+                .unwrap();
+            store
+                .claim_slot(&claim(id, "n2", "fc", ""), &rules)
+                .await
+                .unwrap();
+        }
+        let mut held: Vec<_> = store
+            .list_slots(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|slot| (slot.holder, slot.node_id))
+            .collect();
+        held.sort();
+        assert_eq!(
+            held,
+            [
+                ("lost".to_string(), "n2".to_string()),
+                ("moving".to_string(), "n1".to_string()),
+                ("moving".to_string(), "n2".to_string()),
+            ]
         );
     }
 
