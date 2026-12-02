@@ -49,6 +49,9 @@ class Volume:
         # Sandbox holding the writable claim, or "" when free.
         self.attached_to = raw.attached_to
         self.labels = dict(raw.labels)
+        # The lessee it belongs to, empty for none. Only a sandbox of the same
+        # lessee mounts it.
+        self.lessee = raw.lessee
         # Whether it is in the object store, so it outlives its node.
         self.durable = raw.is_durable
         # When the copy in the object store was uploaded; None before the first.
@@ -61,6 +64,7 @@ class Volume:
         size_mib: int = 1024,
         node_labels: Optional[Dict[str, str]] = None,
         labels: Optional[Dict[str, str]] = None,
+        lessee: str = "",
         endpoint: Optional[str] = None,
         api_key: Optional[str] = None,
         tls: Optional[bool] = None,
@@ -72,7 +76,7 @@ class Volume:
 
         with Burrow(endpoint=endpoint, api_key=api_key, tls=tls, timeout=timeout, route=route) as burrow:
             return burrow.volumes.create(
-                name, size_mib=size_mib, node_labels=node_labels, labels=labels
+                name, size_mib=size_mib, node_labels=node_labels, labels=labels, lessee=lessee
             )
 
     @staticmethod

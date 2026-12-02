@@ -2246,6 +2246,10 @@ enum VolumeCommand {
         /// written off. Any other volume stays where this places it.
         #[arg(long = "node-label")]
         node_labels: Vec<String>,
+        /// The lessee the volume belongs to: it is placed only on a node
+        /// leased to this lessee, and only its sandboxes mount it.
+        #[arg(long)]
+        lessee: Option<String>,
     },
     /// List volumes.
     #[command(alias = "list")]
@@ -3846,6 +3850,7 @@ async fn main() -> anyhow::Result<()> {
             name,
             size_mib,
             node_labels,
+            lessee,
         }) => {
             let volume = client
                 .create_volume(api::CreateVolumeRequest {
@@ -3853,6 +3858,7 @@ async fn main() -> anyhow::Result<()> {
                     size_mib,
                     node_labels: parse_pairs("--node-label", &node_labels)?,
                     labels: Default::default(),
+                    lessee: lessee.unwrap_or_default(),
                 })
                 .await?
                 .into_inner();
@@ -7524,6 +7530,7 @@ fn volumes_json(volumes: &[common::Volume]) -> String {
                 "created_at": rfc3339_from_unix_ms(volume.created_at_unix_ms),
                 "attached_to": volume.attached_to,
                 "labels": pairs_json(&volume.labels),
+                "lessee": volume.lessee,
                 "durable": volume.is_durable,
                 "uploaded_at": match volume.uploaded_at_unix_ms {
                     0 => serde_json::Value::Null,

@@ -1343,8 +1343,7 @@ impl Store {
     /// Writes a volume's row ahead of asking `node_id` to make it. False
     /// when one exists.
     pub async fn insert_volume(&self, name: &str, node_id: &str, at_ms: i64) -> Result<bool> {
-        self.insert_named("volumes", "name", name, node_id, at_ms)
-            .await
+        self.insert_volume_of(name, node_id, "", at_ms).await
     }
 
     /// The node a snapshot was taken on, empty when its row predates the
@@ -1602,28 +1601,6 @@ impl Store {
 
     pub async fn volume_names(&self) -> Result<std::collections::HashSet<String>> {
         self.list_named("volumes", "name").await
-    }
-
-    async fn insert_named(
-        &self,
-        table: &str,
-        key: &str,
-        value: &str,
-        node_id: &str,
-        at_ms: i64,
-    ) -> Result<bool> {
-        let sql = format!(
-            "INSERT INTO {table} ({key}, node_id, at_ms) VALUES ($1, $2, $3)
-             ON CONFLICT ({key}) DO NOTHING"
-        );
-        let done = on_pool!(self, pool => sqlx::query(AssertSqlSafe(&*sql))
-            .bind(value)
-            .bind(node_id)
-            .bind(at_ms)
-            .execute(pool)
-            .await
-            .map(|done| done.rows_affected()))?;
-        Ok(done == 1)
     }
 
     async fn remove_named(&self, table: &str, key: &str, value: &str) -> Result<bool> {

@@ -117,3 +117,12 @@ test("a node reports its lease rule and caps", async () => {
   assert.equal(node.maxSandboxes, 0);
   assert.deepEqual(node.maxSandboxesByHypervisor, { vz: 2 });
 });
+
+test("a volume names its lessee", async () => {
+  const { requests, transport } = recorded({ CreateVolume: { name: "data", nodeId: "n1", lessee: "acme" } });
+  const burrow = fakeBurrow(transport);
+  burrow.volumes.transport = transport;
+  const volume = await burrow.volumes.create("data", { lessee: "acme" });
+  assert.equal(requests.CreateVolume.lessee, "acme");
+  assert.equal(volume.lessee, "acme");
+});

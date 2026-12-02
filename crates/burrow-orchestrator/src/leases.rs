@@ -270,6 +270,39 @@ impl ApiService {
         Ok(())
     }
 
+    /// Refuses a mount of a volume of any lessee but the sandbox's own. A Kit
+    /// volume, which belongs to its sandbox and has no row, is the sandbox's.
+    pub(super) async fn require_volume_lessee(
+        &self,
+        mounts: &[burrow_proto::common::v1::VolumeMount],
+        lessee: &str,
+    ) -> Result<(), Status> {
+        if mounts.iter().all(|mount| mount.is_tmpfs) {
+            return Ok(());
+        }
+        let owners = self
+            .0
+            .sandboxes
+            .store()
+            .volume_lessees()
+            .await
+            .map_err(|err| Status::unavailable(format!("reading volumes: {err}")))?;
+        for mount in mounts.iter().filter(|mount| !mount.is_tmpfs) {
+            match owners.get(&mount.volume) {
+                Some(owner) if owner != lessee => {
+                    return Err(Status::failed_precondition(format!(
+                        "volume {} belongs to {}, and {} cannot mount it",
+                        mount.volume,
+                        who(owner),
+                        who(lessee)
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses a restore of snapshot `id` for any lessee but the one whose
     /// sandbox it was taken of: a leased sandbox's snapshot never becomes
     /// another lessee's, or a sandbox's without one.
@@ -1196,6 +1229,101 @@ mod tests {
             api.claim_pinned("acme-fc", "sbx_a", "acme", "firecracker", "")
                 .await
                 .is_ok()
+        );
+    }
+
+    async fn volume_of(api: &ApiService, name: &str, node: &str, lessee: &str) {
+        api.0
+            .sandboxes
+            .store()
+            .insert_volume_of(name, node, lessee, 1)
+            .await
+            .unwrap();
+        api.0.volumes.insert(
+            node,
+            common::Volume {
+                name: name.into(),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn mounting(volume: &str, lessee: &str) -> Request<api::CreateSandboxRequest> {
+        Request::new(api::CreateSandboxRequest {
+            template: "linux".into(),
+            lessee: lessee.into(),
+            policy: Some(common::Policy {
+                volumes: vec![common::VolumeMount {
+                    volume: volume.into(),
+                    path: "/data".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    /// A volume of a lessee is placed only on its nodes and mounted only by
+    /// its sandboxes, which it pins to its node through the slot claim; it
+    /// keeps the lease on that node.
+    #[tokio::test]
+    async fn a_lessees_volume_is_placed_mounted_and_held_by_that_lessee() {
+        let api = fleet(&[
+            ("acme-1", &["firecracker"], plain()),
+            ("acme-2", &["firecracker"], plain()),
+            ("shared", &["firecracker"], plain()),
+        ])
+        .await;
+        lease(&api, "acme-1", "acme").await;
+        lease(&api, "acme-2", "acme").await;
+        let want = crate::registry::Placement {
+            lessee: "acme".into(),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let placed = api.place(&want).await.unwrap();
+            assert!(placed.starts_with("acme-"), "{placed}");
+        }
+        assert_eq!(
+            api.place(&crate::registry::Placement::default())
+                .await
+                .unwrap(),
+            "shared"
+        );
+
+        volume_of(&api, "data", "acme-2", "acme").await;
+        for lessee in ["globex", ""] {
+            let refused = api
+                .create_sandbox(mounting("data", lessee))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+            assert!(
+                refused.message().contains("belongs to lessee acme"),
+                "{}",
+                refused.message()
+            );
+        }
+        let pinned = api
+            .create_sandbox(mounting("data", "acme"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(pinned.node_id, "acme-2");
+        api.0.sandboxes.remove(&pinned.id).await.unwrap();
+
+        let refused = api
+            .release_node(Request::new(api::ReleaseNodeRequest {
+                node_id: "acme-2".into(),
+                lessee: "acme".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message().contains("volume"),
+            "{}",
+            refused.message()
         );
     }
 }

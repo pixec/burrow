@@ -19,6 +19,11 @@ export interface CreateVolumeOptions extends CallOptions {
   nodeLabels?: Record<string, string>;
   /** Free-form key/value pairs recorded on the volume. */
   labels?: Record<string, string>;
+  /**
+   * The lessee the volume belongs to. It is placed only on a node leased to
+   * this lessee, and only sandboxes of the same lessee mount it.
+   */
+  lessee?: string;
 }
 
 /** Options for {@link Volume.list}. */
@@ -63,6 +68,8 @@ export class Volume {
   /** Sandbox holding the writable claim, or `""` when free. */
   readonly attachedTo: string;
   readonly labels: Record<string, string>;
+  /** The lessee it belongs to, `""` for none. */
+  readonly lessee: string;
   /** Whether it is in the object store, so it outlives its node. */
   readonly durable: boolean;
   /** When the copy in the object store was uploaded; `null` before the first. */
@@ -82,6 +89,7 @@ export class Volume {
     this.createdAt = dateOf(raw.createdAtUnixMs);
     this.attachedTo = String(raw.attachedTo ?? "");
     this.labels = raw.labels ?? {};
+    this.lessee = String(raw.lessee ?? "");
     this.durable = Boolean(raw.isDurable);
     this.uploadedAt = dateOrNull(raw.uploadedAtUnixMs);
   }

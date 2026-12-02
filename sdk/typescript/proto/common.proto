@@ -540,6 +540,9 @@ message Volume {
   bool is_durable = 8;
   // Unix milliseconds of the upload the store holds; 0 before the first.
   int64 uploaded_at_unix_ms = 9;
+  // The lessee it belongs to, fixed at its create; empty for none. Filled in
+  // by the orchestrator. Only a sandbox of the same lessee mounts it.
+  string lessee = 10;
 }
 
 message Sandbox {

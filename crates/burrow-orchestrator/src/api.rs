@@ -469,6 +469,7 @@ impl ApiService {
                 .as_ref()
                 .map(|p| p.volumes.clone())
                 .unwrap_or_default();
+            self.require_volume_lessee(&mounts, &lessee).await?;
             if let Some(node) = self.node_for_volumes(&mounts).await?
                 && node != node_id
             {
@@ -632,6 +633,14 @@ impl ApiService {
             &crate::builds::runs_under(crate::builds::store(&self.0)?, &build).await?,
             &lessee,
         )?;
+        self.require_volume_lessee(
+            req.policy
+                .as_ref()
+                .map(|p| p.volumes.as_slice())
+                .unwrap_or_default(),
+            &lessee,
+        )
+        .await?;
         // A mounted volume fixes the node, so placement is not a choice: it is
         // a check that the node holding the volumes can take the sandbox.
         let pinned = self
@@ -3278,6 +3287,12 @@ impl Burrow for ApiService {
         burrow_common::tags::validate_labels(&req.node_labels)?;
         self.require_labels(&node_id, &req.node_labels)?;
         let child_id = burrow_common::SandboxId::generate().to_string();
+        let source_lessee = self
+            .0
+            .sandboxes
+            .get(&source_id)
+            .map(|source| source.lessee)
+            .unwrap_or_default();
         // Resolved for the child, which carries its source's tags: a scope
         // naming the source does not reach a fork of it.
         if let Some(network) = req.policy.as_mut().and_then(|p| p.network.as_mut()) {
@@ -3299,6 +3314,10 @@ impl Burrow for ApiService {
         let mut reserved = self.0.sandboxes.reserve(&child_id, &req.name).await?;
 
         self.require_policy_features(&node_id, req.policy.as_ref())?;
+        if let Some(policy) = &req.policy {
+            self.require_volume_lessee(&policy.volumes, &source_lessee)
+                .await?;
+        }
         // Charged at the shape the child ends at, which may be bigger than its
         // source's: it restores at the source's and is resized before the
         // node answers.
@@ -3584,6 +3603,7 @@ impl Burrow for ApiService {
     ) -> Result<Response<common::Volume>, Status> {
         let req = req.into_inner();
         burrow_common::tags::validate_labels(&req.node_labels)?;
+        leases::validate_lessee(&req.lessee)?;
         if self.0.volumes.get(&req.name).is_some() {
             return Err(Status::already_exists(format!(
                 "volume {} exists",
@@ -3615,7 +3635,7 @@ impl Burrow for ApiService {
             cpu: None,
             hypervisor: String::new(),
             policy_features: Vec::new(),
-            lessee: String::new(),
+            lessee: req.lessee.clone(),
         };
         let node_id = self.place(&want).await.map_err(|err| match err {
             crate::registry::PlacementError::NoHealthyNode
@@ -3626,7 +3646,12 @@ impl Burrow for ApiService {
         })?;
         let store = self.0.sandboxes.store();
         if !store
-            .insert_volume(&req.name, &node_id, burrow_common::unix_now_ms())
+            .insert_volume_of(
+                &req.name,
+                &node_id,
+                &req.lessee,
+                burrow_common::unix_now_ms(),
+            )
             .await
             .map_err(|err| Status::unavailable(format!("recording the volume: {err}")))?
         {
@@ -3698,10 +3723,15 @@ impl Burrow for ApiService {
             return Ok(Response::new(volume));
         }
         let (node_id, mut client) = self.node_holding_volume(&name).await?;
-        let mut volume = client
+        let volume = client
             .get_volume(api::VolumeRef { name })
             .await?
             .into_inner();
+        let mut volume = crate::named_volumes(&self.0, vec![volume])
+            .await
+            .map_err(|err| Status::unavailable(format!("reading volumes: {err}")))?
+            .pop()
+            .ok_or_else(|| Status::not_found("no such volume"))?;
         volume.node_id = node_id;
         Ok(Response::new(volume))
     }

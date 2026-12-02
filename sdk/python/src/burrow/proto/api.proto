@@ -1349,6 +1349,10 @@ message CreateVolumeRequest {
   map<string, string> node_labels = 3;
   // Recorded on the volume; see `Volume.labels`.
   map<string, string> labels = 4;
+  // The lessee the volume belongs to, kept as its `lessee`. It is placed
+  // only on a node leased to this lessee, empty only on a node no one leases,
+  // and only a sandbox of the same lessee mounts it.
+  string lessee = 5;
 }
 
 message ListVolumesRequest {

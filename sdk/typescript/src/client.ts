@@ -247,6 +247,7 @@ export class Volumes {
         sizeMib: options.sizeMib ?? 1024,
         nodeLabels: options.nodeLabels ?? {},
         labels: options.labels ?? {},
+        lessee: options.lessee ?? "",
       },
       options.timeoutMs,
       options.signal,

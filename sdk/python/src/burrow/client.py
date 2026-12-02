@@ -295,8 +295,11 @@ class Volumes:
         size_mib: int = 1024,
         node_labels: Optional[Dict[str, str]] = None,
         labels: Optional[Dict[str, str]] = None,
+        lessee: str = "",
     ) -> Volume:
-        """Creates a volume, placing it on a node that satisfies `node_labels`.
+        """Creates a volume, placing it on a node that satisfies `node_labels`
+        and, with a `lessee`, only on a node leased to that lessee. Only
+        sandboxes of the same lessee mount it.
 
         A volume stays where this places it, and so does every sandbox that
         mounts it, unless it is durable (its node has an object store): a
@@ -310,6 +313,7 @@ class Volumes:
                 size_mib=size_mib,
                 node_labels=node_labels or {},
                 labels=labels or {},
+                lessee=lessee,
             ),
         )
         return Volume(self._transport.retain(), raw)

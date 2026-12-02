@@ -635,8 +635,9 @@ impl VolumeStore {
             uploaded_at_unix_ms: uploaded.map_or(0, |local| local.manifest.uploaded_at_ms),
             name: meta.name.clone(),
             // Stamped by the orchestrator from its own view of the fleet, like
-            // a snapshot's.
+            // a snapshot's, and so is the lessee.
             node_id: String::new(),
+            lessee: String::new(),
             size_mib: meta.size_mib,
             created_at_unix_ms: meta.created_at_ms,
             attached_to: self.holder(&meta.name).unwrap_or_default(),
@@ -981,6 +982,7 @@ impl VolumeStore {
                 created_at_unix_ms: manifest.created_at_ms,
                 is_durable: true,
                 uploaded_at_unix_ms: manifest.uploaded_at_ms,
+                lessee: String::new(),
             })
             .collect())
     }

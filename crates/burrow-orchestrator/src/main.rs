@@ -839,12 +839,15 @@ pub async fn named_volumes(
     state: &OrchestratorState,
     mut listed: Vec<burrow_proto::common::v1::Volume>,
 ) -> burrow_store::Result<Vec<burrow_proto::common::v1::Volume>> {
-    let named = state.sandboxes.store().volume_names().await?;
-    listed.retain(|volume| {
-        named.contains(&volume.name)
-            || volume
-                .labels
-                .contains_key(burrow_common::kit::VOLUME_OWNER_LABEL)
+    let named = state.sandboxes.store().volume_lessees().await?;
+    listed.retain_mut(|volume| match named.get(&volume.name) {
+        Some(lessee) => {
+            volume.lessee = lessee.clone();
+            true
+        }
+        None => volume
+            .labels
+            .contains_key(burrow_common::kit::VOLUME_OWNER_LABEL),
     });
     Ok(listed)
 }

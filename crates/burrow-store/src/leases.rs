@@ -160,7 +160,8 @@ impl Store {
             let (occupied,): (i64,) = sqlx::query_as(
                 "SELECT (SELECT COUNT(*) FROM placements WHERE node_id=$1)
                       + (SELECT COUNT(*) FROM node_slots WHERE node_id=$1)
-                      + (SELECT COUNT(*) FROM snapshots WHERE node_id=$1 AND lessee <> $2)",
+                      + (SELECT COUNT(*) FROM snapshots WHERE node_id=$1 AND lessee <> $2)
+                      + (SELECT COUNT(*) FROM volumes WHERE node_id=$1 AND lessee <> $2)",
             )
             .bind(node_id)
             .bind(lessee)
@@ -236,6 +237,13 @@ impl Store {
             .bind(lessee)
             .fetch_one(&mut *tx)
             .await?;
+            let (volumes,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM volumes WHERE node_id=$1 AND lessee=$2",
+            )
+            .bind(node_id)
+            .bind(lessee)
+            .fetch_one(&mut *tx)
+            .await?;
             let refusal = if now_ms < min_release_at {
                 Some(format!(
                     "the lease runs until at least {}",
@@ -249,6 +257,8 @@ impl Store {
                 Some(format!(
                     "{snapshots} snapshot(s) of the lessee's sandboxes are still on the node"
                 ))
+            } else if volumes > 0 {
+                Some(format!("{volumes} volume(s) of the lessee are still on the node"))
             } else {
                 None
             };
@@ -454,6 +464,39 @@ impl Store {
         .await
         .map(|done| done.rows_affected()))?;
         Ok(done == 1)
+    }
+
+    /// Records a volume's lessee with the row written ahead of asking
+    /// `node_id` to make it. False when one exists.
+    pub async fn insert_volume_of(
+        &self,
+        name: &str,
+        node_id: &str,
+        lessee: &str,
+        at_ms: i64,
+    ) -> Result<bool> {
+        let done = on_pool!(self, pool => sqlx::query(
+            "INSERT INTO volumes (name, node_id, lessee, at_ms) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(name)
+        .bind(node_id)
+        .bind(lessee)
+        .bind(at_ms)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected()))?;
+        Ok(done == 1)
+    }
+
+    /// Each recorded volume's lessee, by name.
+    pub async fn volume_lessees(&self) -> Result<std::collections::HashMap<String, String>> {
+        let rows: Vec<(String, String)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT name, lessee FROM volumes",
+        )
+        .fetch_all(pool)
+        .await)?;
+        Ok(rows.into_iter().collect())
     }
 
     /// The node and lessee a snapshot's row records, `None` without a row.
@@ -688,6 +731,35 @@ mod tests {
                 .await
                 .unwrap(),
             Granted::Granted
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lessees_volume_keeps_its_lease_and_blocks_another() {
+        let store = Store::open_in_memory().await.unwrap();
+        store
+            .insert_volume_of("other", "n1", "globex", 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.grant_lease("n1", "acme", 1, 1, "").await.unwrap(),
+            Granted::Occupied(1)
+        );
+        store.remove_volume("other").await.unwrap();
+        store.grant_lease("n1", "acme", 1, 1, "").await.unwrap();
+        store
+            .insert_volume_of("data", "n1", "acme", 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.release_lease("n1", "acme", 2, "").await.unwrap(),
+            Released::Refused(why) if why.contains("volume")
+        ));
+        assert_eq!(store.volume_lessees().await.unwrap()["data"], "acme");
+        store.remove_volume("data").await.unwrap();
+        assert_eq!(
+            store.release_lease("n1", "acme", 2, "").await.unwrap(),
+            Released::Released
         );
     }
 

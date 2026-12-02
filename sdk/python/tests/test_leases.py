@@ -145,3 +145,13 @@ def test_a_node_reports_its_lease_rule_and_caps():
     assert node.lease_required
     assert node.max_sandboxes == 0
     assert node.max_sandboxes_by_hypervisor == {"vz": 2}
+
+
+def test_a_volume_names_its_lessee():
+    burrow, transport = _burrow(
+        {"CreateVolume": common_pb2.Volume(name="data", node_id="n1", lessee="acme")}
+    )
+    burrow.volumes._transport = transport
+    volume = burrow.volumes.create("data", lessee="acme")
+    assert transport.requests["CreateVolume"].lessee == "acme"
+    assert volume.lessee == "acme"
