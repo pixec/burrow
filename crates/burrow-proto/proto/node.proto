@@ -229,6 +229,8 @@ message NodeCreateRequest {
   burrow.common.v1.Display display_resolution = 14;
   // Recorded as the sandbox's `node_labels`.
   map<string, string> node_labels = 15;
+  // Recorded as the sandbox's `lessee`.
+  string lessee = 16;
 }
 
 message NodeActivation {

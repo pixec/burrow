@@ -22,6 +22,8 @@ use crate::OrchestratorState;
 
 #[path = "ips.rs"]
 pub mod ips;
+#[path = "leases.rs"]
+pub mod leases;
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 pub type NodeClient = NodeServiceClient<
@@ -206,12 +208,17 @@ struct PlacementGuard<'a> {
     cpu_millis: u64,
     mem_mib: u64,
     disk_bytes: u64,
+    /// The slot the placement took, freed with the capacity.
+    slot: Option<leases::SlotGuard>,
     is_kept: bool,
 }
 
 impl PlacementGuard<'_> {
     fn keep(mut self) {
         self.is_kept = true;
+        if let Some(slot) = self.slot.take() {
+            slot.keep();
+        }
     }
 }
 
@@ -365,6 +372,9 @@ impl ApiService {
         // request the node will reject anyway.
         burrow_common::tags::validate(&req.tags)?;
         burrow_common::tags::validate_labels(&req.node_labels)?;
+        leases::validate_lessee(&req.lessee)?;
+        let lessee = req.lessee.clone();
+        let deadline = Self::slot_deadline(req.wait_for_slot_secs)?;
         // A name has to be settled before placement: refusing a duplicate
         // afterwards would mean charging a node for a sandbox that was never
         // going to be built.
@@ -404,6 +414,7 @@ impl ApiService {
                 blkio_weight: limits.blkio_weight,
                 node_labels: req.node_labels.clone(),
                 policy_features: crate::registry::policy_features(req.policy.as_ref()),
+                lessee: lessee.clone(),
                 ..Default::default()
             };
             let is_inspected = req
@@ -411,12 +422,14 @@ impl ApiService {
                 .as_ref()
                 .and_then(|p| p.network.as_ref())
                 .is_some_and(|n| n.is_tls_inspected);
-            let (snapshot, node_id, mut client, placed) = self
+            let (snapshot, node_id, mut client, placed, slot) = self
                 .node_for_snapshot(
                     &req.snapshot,
                     &placement,
                     is_inspected,
                     req.policy.is_none(),
+                    &sandbox_id,
+                    deadline,
                 )
                 .await?;
             // A durable snapshot was placed, which reserved the node; the
@@ -475,6 +488,7 @@ impl ApiService {
                     &mut reserved,
                     common::Sandbox {
                         build_digest: snapshot.build_digest.clone(),
+                        lessee: lessee.clone(),
                         ..stub(
                             &sandbox_id,
                             &node_id,
@@ -506,10 +520,14 @@ impl ApiService {
                     activation,
                     display_resolution: req.display_resolution,
                     node_labels: node_labels.clone(),
+                    lessee: lessee.clone(),
                 })
                 .await;
             let (mut sandbox, reserved) = answered(created, reserved)?;
             held.keep();
+            if let Some(slot) = slot {
+                slot.keep();
+            }
             if !is_placed {
                 self.0.nodes.charge_cpu(&node_id, cpu_millis);
             }
@@ -596,7 +614,12 @@ impl ApiService {
             hypervisor: self.template_hypervisor(&build).await?,
             kernel: None,
             policy_features: crate::registry::policy_features(req.policy.as_ref()),
+            lessee: lessee.clone(),
         };
+        self.require_lessee_for(
+            &crate::builds::runs_under(crate::builds::store(&self.0)?, &build).await?,
+            &lessee,
+        )?;
         // A mounted volume fixes the node, so placement is not a choice: it is
         // a check that the node holding the volumes can take the sandbox.
         let pinned = self
@@ -621,6 +644,7 @@ impl ApiService {
         // reserved for it, and a guard over it would refund a charge it never
         // took, out of capacity belonging to whatever create runs alongside it.
         let mut charged = true;
+        let mut pinned_slot = None;
         let node_id = match pinned {
             Some(node_id) => {
                 charged = false;
@@ -646,21 +670,43 @@ impl ApiService {
                          written off"
                     )));
                 }
+                pinned_slot = Some(
+                    self.claim_pinned_until(
+                        &node_id,
+                        &sandbox_id,
+                        &lessee,
+                        &want.hypervisor,
+                        &build,
+                        deadline,
+                    )
+                    .await?,
+                );
                 node_id
             }
-            None => match self.place(&want).await {
+            None => match self
+                .place_until(
+                    &want,
+                    &sandbox_id,
+                    std::collections::HashSet::new(),
+                    deadline,
+                )
+                .await
+            {
                 Ok(node_id) => node_id,
                 Err(err) => {
                     return Err(match err {
                         crate::registry::PlacementError::NoHealthyNode
-                        | crate::registry::PlacementError::NoCapacity { .. } => {
+                        | crate::registry::PlacementError::NoCapacity { .. }
+                        | crate::registry::PlacementError::NoSlot { .. } => {
                             Status::resource_exhausted(err.to_string())
                         }
                         crate::registry::PlacementError::PeersUnreachable(_)
                         | crate::registry::PlacementError::NoNodeWithLabels(_)
                         | crate::registry::PlacementError::NoNodeWithHypervisor(_)
                         | crate::registry::PlacementError::NoNodeWithPolicyFeatures(_)
-                        | crate::registry::PlacementError::NoNodeForHostLimits(_) => {
+                        | crate::registry::PlacementError::NoNodeForHostLimits(_)
+                        | crate::registry::PlacementError::NoLeasedNode(_)
+                        | crate::registry::PlacementError::NoUnleasedNode => {
                             Status::failed_precondition(err.to_string())
                         }
                         other => Status::not_found(other.to_string()),
@@ -674,7 +720,7 @@ impl ApiService {
         // Placement charged the node for this sandbox; every failure from here
         // has to give that back, or a run of failed creates makes a healthy
         // node look full. Nothing to give back on the pinned path.
-        let placed = charged.then(|| self.place_guard(&node_id, &want));
+        let placed = charged.then(|| self.place_guard(&node_id, &want, Some(&sandbox_id)));
         let mut client = self.node_client(&node_id).await?;
         self.bring_volumes(
             &node_id,
@@ -699,6 +745,7 @@ impl ApiService {
                 &mut reserved,
                 common::Sandbox {
                     build_digest: build.clone(),
+                    lessee: lessee.clone(),
                     ..stub(
                         &sandbox_id,
                         &node_id,
@@ -728,9 +775,13 @@ impl ApiService {
                 activation,
                 display_resolution: req.display_resolution,
                 node_labels,
+                lessee,
             })
             .await;
         let (mut sandbox, reserved) = answered(created, reserved)?;
+        if let Some(slot) = pinned_slot {
+            slot.keep();
+        }
         let remote_desktop = sandbox.remote_desktop.take();
         // The sandbox exists and the node will report it; the optimistic
         // charge is now the registry's job, not the guard's.
@@ -801,6 +852,7 @@ impl ApiService {
             cpu_millis: 0,
             mem_mib,
             disk_bytes: 0,
+            slot: None,
             is_kept: false,
         })
     }
@@ -843,20 +895,35 @@ impl ApiService {
         &self,
         want: &crate::registry::Placement,
     ) -> Result<String, crate::registry::PlacementError> {
-        self.place_avoiding(want, std::collections::HashSet::new())
+        self.place_avoiding(want, None, std::collections::HashSet::new())
             .await
     }
 
-    /// [`place`](Self::place), never choosing a node in `excluded`.
+    /// [`place`](Self::place), never choosing a node in `excluded`, taking a
+    /// slot there for `holder` when one is given.
+    ///
+    /// Every placement of something that runs on a node comes here: a node is
+    /// chosen among those `want.lessee` may use, its capacity is reserved and
+    /// its slot taken in the store, and a node that refuses either is passed
+    /// over for the next best. When every node the lessee may use is full,
+    /// the answer is [`NoSlot`](crate::registry::PlacementError::NoSlot)
+    /// with the lessee's usage; a lessee never falls back to another node.
     async fn place_avoiding(
         &self,
         want: &crate::registry::Placement,
+        holder: Option<&str>,
         mut excluded: std::collections::HashSet<String>,
     ) -> Result<String, crate::registry::PlacementError> {
+        let mut full = false;
         loop {
-            let node_id = self.0.nodes.place_excluding(want, &excluded)?;
-            let Some(store) = &self.0.store else {
-                return Ok(node_id);
+            let node_id = match self.0.nodes.place_excluding(want, &excluded) {
+                Ok(node_id) => node_id,
+                Err(_) if full => {
+                    return Err(crate::registry::PlacementError::NoSlot {
+                        usage: self.lessee_usage(&want.lessee).await,
+                    });
+                }
+                Err(err) => return Err(err),
             };
             let cpu_millis = want.cpu_charge_millis();
             let mem_mib = self.0.nodes.mem_charge_mib(
@@ -865,26 +932,75 @@ impl ApiService {
                 &want.template,
                 want.mem_mib,
             );
-            match store.reserve_capacity(&node_id, cpu_millis, mem_mib).await {
-                Ok(true) => return Ok(node_id),
-                Ok(false) => {
-                    self.0
-                        .nodes
-                        .release(&node_id, cpu_millis, mem_mib, want.disk_bytes);
-                    excluded.insert(node_id);
-                }
-                Err(err) => {
-                    self.0
-                        .nodes
-                        .release(&node_id, cpu_millis, mem_mib, want.disk_bytes);
-                    return Err(crate::registry::PlacementError::Store(err.to_string()));
+            if let Some(store) = &self.0.store {
+                match store.reserve_capacity(&node_id, cpu_millis, mem_mib).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.0
+                            .nodes
+                            .release(&node_id, cpu_millis, mem_mib, want.disk_bytes);
+                        excluded.insert(node_id);
+                        continue;
+                    }
+                    Err(err) => {
+                        self.0
+                            .nodes
+                            .release(&node_id, cpu_millis, mem_mib, want.disk_bytes);
+                        return Err(crate::registry::PlacementError::Store(err.to_string()));
+                    }
                 }
             }
+            let Some(holder) = holder else {
+                return Ok(node_id);
+            };
+            let refused = match self
+                .claim_slot(
+                    &node_id,
+                    holder,
+                    &want.lessee,
+                    &want.hypervisor,
+                    &want.template,
+                )
+                .await
+            {
+                Ok(slot) => {
+                    slot.keep();
+                    return Ok(node_id);
+                }
+                Err(refused) => refused,
+            };
+            self.0
+                .nodes
+                .release(&node_id, cpu_millis, mem_mib, want.disk_bytes);
+            release_in_store(
+                &self.0.nodes,
+                self.0.store.clone(),
+                &node_id,
+                cpu_millis,
+                mem_mib,
+            );
+            match refused {
+                leases::SlotRefused::Full(_) => full = true,
+                leases::SlotRefused::NotLeased(_) => {}
+                leases::SlotRefused::Store(err) => {
+                    return Err(crate::registry::PlacementError::Store(err));
+                }
+            }
+            excluded.insert(node_id);
         }
     }
 
-    fn place_guard(&self, node_id: &str, want: &crate::registry::Placement) -> PlacementGuard<'_> {
+    /// The guard over a placement [`place_avoiding`](Self::place_avoiding)
+    /// made, which gives back its capacity and, for `holder`, its slot,
+    /// unless kept.
+    fn place_guard(
+        &self,
+        node_id: &str,
+        want: &crate::registry::Placement,
+        holder: Option<&str>,
+    ) -> PlacementGuard<'_> {
         PlacementGuard {
+            slot: holder.map(|holder| self.slot_guard(node_id, holder)),
             nodes: &self.0.nodes,
             store: self.0.store.clone(),
             node_id: node_id.to_string(),
@@ -898,6 +1014,11 @@ impl ApiService {
             disk_bytes: want.disk_bytes,
             is_kept: false,
         }
+    }
+
+    /// A guard over a slot already taken.
+    fn slot_guard(&self, node_id: &str, holder: &str) -> leases::SlotGuard {
+        leases::SlotGuard::taken(Arc::clone(self.0.sandboxes.store()), holder, node_id)
     }
 
     /// Address a client outside the sandbox uses to reach a published port:
@@ -1373,18 +1494,22 @@ impl ApiService {
     /// nodes that can restore it, and that node fetches it from the object
     /// store. A snapshot that is neither is unusable right now, and placing it
     /// elsewhere would boot a different image and call it a restore.
+    #[allow(clippy::too_many_arguments)]
     async fn node_for_snapshot(
         &self,
         id: &str,
         want: &crate::registry::Placement,
         is_inspected: bool,
         inherits_policy: bool,
+        sandbox_id: &str,
+        deadline: Option<std::time::Instant>,
     ) -> Result<
         (
             common::Snapshot,
             String,
             NodeClient,
             Option<PlacementGuard<'_>>,
+            Option<leases::SlotGuard>,
         ),
         Status,
     > {
@@ -1392,6 +1517,7 @@ impl ApiService {
             .snapshot(id)
             .await
             .ok_or_else(|| Status::not_found(format!("no snapshot {id}")))?;
+        self.require_snapshot_lessee(id, &want.lessee).await?;
         let holder = (!snapshot.node_id.is_empty()
             && self.0.nodes.endpoint(&snapshot.node_id).is_some())
         .then(|| snapshot.node_id.clone());
@@ -1417,6 +1543,13 @@ impl ApiService {
                     )));
                 }
                 (node_id, None)
+            }
+            None if snapshot.hypervisor == Hypervisor::Vz.as_str() => {
+                return Err(Status::failed_precondition(format!(
+                    "snapshot {id} is a macOS guest's, which restores only on the Mac that took \
+                     it, node {}, and that node is unreachable",
+                    snapshot.node_id
+                )));
             }
             None if snapshot.is_durable => {
                 let shape = snapshot.resources.clone().unwrap_or_default();
@@ -1465,17 +1598,11 @@ impl ApiService {
                     false => "",
                 };
                 let excluded = self.other_roots(&format!("snapshot {id}"), root, None)?;
-                let node_id =
-                    self.place_avoiding(&want, excluded)
-                        .await
-                        .map_err(|err| match err {
-                            crate::registry::PlacementError::NoHealthyNode
-                            | crate::registry::PlacementError::NoCapacity { .. } => {
-                                Status::resource_exhausted(err.to_string())
-                            }
-                            other => Status::failed_precondition(other.to_string()),
-                        })?;
-                let guard = self.place_guard(&node_id, &want);
+                let node_id = self
+                    .place_until(&want, sandbox_id, excluded, deadline)
+                    .await
+                    .map_err(placement_status)?;
+                let guard = self.place_guard(&node_id, &want, Some(sandbox_id));
                 (node_id, Some(guard))
             }
             None => {
@@ -1498,7 +1625,21 @@ impl ApiService {
             .get(&endpoint, &node_id, self.0.node_key.as_ref())
             .await
             .map_err(|err| Status::unavailable(format!("cannot reach node {node_id}: {err}")))?;
-        Ok((snapshot, node_id, client, placed))
+        let slot = match placed {
+            Some(_) => None,
+            None => Some(
+                self.claim_pinned_until(
+                    &node_id,
+                    sandbox_id,
+                    &want.lessee,
+                    &snapshot.hypervisor,
+                    &snapshot.build_digest,
+                    deadline,
+                )
+                .await?,
+            ),
+        };
+        Ok((snapshot, node_id, client, placed, slot))
     }
 
     /// The node every requested volume lives on, if any were requested.
@@ -1845,20 +1986,29 @@ impl ApiService {
                 &self.0.byol_node_labels,
             ),
         );
-        let (target, placed) = if node_id.is_empty() {
+        let (target, placed, slot) = if node_id.is_empty() {
             let excluded = self.other_roots(&subject, &root, None)?;
             let target = self
-                .place_avoiding(&want, excluded)
+                .place_avoiding(&want, Some(&sandbox.id), excluded)
                 .await
                 .map_err(placement_status)?;
-            let placed = self.place_guard(&target, &want);
-            (target, Some(placed))
+            let placed = self.place_guard(&target, &want, Some(&sandbox.id));
+            (target, Some(placed), None)
         } else {
             self.require_restorer(node_id, &sandbox.id, &want)?;
             self.require_labels(node_id, &want.node_labels)?;
             self.require_inspection_root(node_id, &subject, &root)?;
             self.require_policy_features(node_id, sandbox.policy.as_ref())?;
-            (node_id.to_string(), None)
+            let slot = self
+                .claim_pinned(
+                    node_id,
+                    &sandbox.id,
+                    &sandbox.lessee,
+                    &sandbox.hypervisor,
+                    &sandbox.build_digest,
+                )
+                .await?;
+            (node_id.to_string(), None, Some(slot))
         };
         let endpoint = self
             .0
@@ -1896,6 +2046,9 @@ impl ApiService {
         };
         if let Some(placed) = placed {
             placed.keep();
+        }
+        if let Some(slot) = slot {
+            slot.keep();
         }
         self.0.sandboxes.settle(adopted.clone(), next).await?;
         tracing::info!(
@@ -2107,10 +2260,10 @@ impl ApiService {
             let mut excluded = self.other_roots(&subject, &root, Some(&source))?;
             excluded.insert(source.clone());
             let target = self
-                .place_avoiding(&want, excluded)
+                .place_avoiding(&want, Some(&id), excluded)
                 .await
                 .map_err(placement_status)?;
-            let guard = self.place_guard(&target, &want);
+            let guard = self.place_guard(&target, &want, Some(&id));
             Some((target, guard))
         } else if self.0.nodes.endpoint(node_id).is_none() {
             return Err(Status::unavailable(format!("node {node_id} is unreachable")).into());
@@ -2127,11 +2280,32 @@ impl ApiService {
             self.require_restorer(node_id, &id, &want)?;
             self.require_labels(node_id, &want.node_labels)?;
             self.require_inspection_root(node_id, &subject, &root)?;
-            None
+            let slot = self
+                .claim_pinned(
+                    node_id,
+                    &id,
+                    &current.lessee,
+                    &current.hypervisor,
+                    &current.build_digest,
+                )
+                .await?;
+            Some((
+                node_id.to_string(),
+                PlacementGuard {
+                    nodes: &self.0.nodes,
+                    store: None,
+                    node_id: node_id.to_string(),
+                    cpu_millis: 0,
+                    mem_mib: 0,
+                    disk_bytes: 0,
+                    slot: Some(slot),
+                    is_kept: false,
+                },
+            ))
         };
         let target = placed
             .as_ref()
-            .map_or_else(|| node_id.to_string(), |(target, _)| target.clone());
+            .map_or_else(String::new, |(target, _)| target.clone());
         let (mut client, admitted) = self.admitted_node_for(&id).await?;
         self.0.sandboxes.mark_releasing(&before, generation).await?;
         let released = match client
@@ -2313,6 +2487,7 @@ impl ApiService {
             }),
             hypervisor: sandbox.hypervisor.clone(),
             policy_features: crate::registry::policy_features(sandbox.policy.as_ref()),
+            lessee: sandbox.lessee.clone(),
         }
     }
 
@@ -2503,6 +2678,34 @@ impl Burrow for ApiService {
         Ok(Response::new(api::RevokeNodeResponse {}))
     }
 
+    async fn lease_node(
+        &self,
+        req: Request<api::LeaseNodeRequest>,
+    ) -> Result<Response<api::Lease>, Status> {
+        ApiService::lease_node(self, req).await
+    }
+
+    async fn release_node(
+        &self,
+        req: Request<api::ReleaseNodeRequest>,
+    ) -> Result<Response<api::ReleaseNodeResponse>, Status> {
+        ApiService::release_node(self, req).await
+    }
+
+    async fn list_leases(
+        &self,
+        req: Request<api::ListLeasesRequest>,
+    ) -> Result<Response<api::ListLeasesResponse>, Status> {
+        ApiService::list_leases(self, req).await
+    }
+
+    async fn list_lease_events(
+        &self,
+        req: Request<api::ListLeaseEventsRequest>,
+    ) -> Result<Response<api::ListLeaseEventsResponse>, Status> {
+        ApiService::list_lease_events(self, req).await
+    }
+
     #[tracing::instrument(skip_all, fields(template, node_id))]
     async fn create_sandbox(
         &self,
@@ -2551,8 +2754,8 @@ impl Burrow for ApiService {
         req: Request<api::ListSandboxesRequest>,
     ) -> Result<Response<api::ListSandboxesResponse>, Status> {
         let arrived = std::time::Instant::now();
-        let filter = req.into_inner().tag;
-        let filter = burrow_common::tags::parse_filter(&filter)?;
+        let req = req.into_inner();
+        let filter = burrow_common::tags::parse_filter(&req.tag)?;
         // As for a single sandbox: the reload loop is up to a second behind
         // the other replicas, and a listing right after a create or a delete
         // through one of them would contradict it. A reload that started
@@ -2566,6 +2769,9 @@ impl Burrow for ApiService {
         }
         let healthy = self.0.nodes.healthy_ids();
         let mut sandboxes = self.0.sandboxes.list_tagged(filter);
+        if !req.lessee.is_empty() {
+            sandboxes.retain(|sandbox| sandbox.lessee == req.lessee);
+        }
         for sandbox in &mut sandboxes {
             sandbox.is_unreachable =
                 !sandbox.node_id.is_empty() && !healthy.contains(&sandbox.node_id);
@@ -3107,19 +3313,31 @@ impl Burrow for ApiService {
             )
             .await
             .map_err(Status::resource_exhausted)?;
+        let slot = self
+            .claim_pinned(
+                &node_id,
+                &child_id,
+                &source.lessee,
+                &source.hypervisor,
+                &source.build_digest,
+            )
+            .await?;
         self.0
             .sandboxes
             .write_ahead(
                 &mut reserved,
-                stub(
-                    &child_id,
-                    &node_id,
-                    &req.name,
-                    &source.tags,
-                    &source.template,
-                    "",
-                    source.policy.as_ref(),
-                ),
+                common::Sandbox {
+                    lessee: source.lessee.clone(),
+                    ..stub(
+                        &child_id,
+                        &node_id,
+                        &req.name,
+                        &source.tags,
+                        &source.template,
+                        "",
+                        source.policy.as_ref(),
+                    )
+                },
             )
             .await?;
         self.inherit_lineage(&child_id, Kind::Sandbox, &source_id)
@@ -3136,6 +3354,7 @@ impl Burrow for ApiService {
             .await;
         let (sandbox, reserved) = answered(forked, reserved)?;
         held.keep();
+        slot.keep();
         self.0.nodes.charge_cpu(&node_id, cpu_millis);
         self.settle_created(&sandbox, reserved).await?;
         tracing::info!(
@@ -3194,9 +3413,20 @@ impl Burrow for ApiService {
         let snapshot_id = burrow_common::SnapshotId::generate().to_string();
 
         let (mut client, _admitted) = self.admitted_node_for(&sandbox_id).await?;
+        let lessee = self
+            .0
+            .sandboxes
+            .get(&sandbox_id)
+            .map(|sandbox| sandbox.lessee)
+            .unwrap_or_default();
         let store = self.0.sandboxes.store();
         store
-            .insert_snapshot(&snapshot_id, &node_id, burrow_common::unix_now_ms())
+            .insert_snapshot_of(
+                &snapshot_id,
+                &node_id,
+                &lessee,
+                burrow_common::unix_now_ms(),
+            )
             .await
             .map_err(|err| Status::unavailable(format!("recording the snapshot: {err}")))?;
         let taken = client
@@ -3355,6 +3585,7 @@ impl Burrow for ApiService {
             cpu: None,
             hypervisor: String::new(),
             policy_features: Vec::new(),
+            lessee: String::new(),
         };
         let node_id = self.place(&want).await.map_err(|err| match err {
             crate::registry::PlacementError::NoHealthyNode
@@ -3782,6 +4013,7 @@ impl Burrow for ApiService {
         req: Request<api::BuildTemplateRequest>,
     ) -> Result<Response<Self::BuildTemplateStream>, Status> {
         let mut req = req.into_inner();
+        leases::validate_lessee(&req.lessee)?;
         let store = Arc::clone(crate::builds::store(&self.0)?);
         let (name, tag) = match req.name.is_empty() && !req.kits.is_empty() {
             true => (String::new(), burrow_common::build::DEFAULT_TAG.to_string()),
@@ -3799,6 +4031,13 @@ impl Burrow for ApiService {
             };
             req.from = crate::builds::resolve(&store, from).await?;
         }
+        let runs_under = match build_placement(&req).hypervisor {
+            hypervisor if hypervisor.is_empty() && is_on_base => {
+                crate::builds::runs_under(&store, &req.from).await?
+            }
+            hypervisor => hypervisor,
+        };
+        self.require_lessee_for(&runs_under, &req.lessee)?;
         let node_id = match (req.from_disk.is_empty(), req.node_id.is_empty()) {
             // The disk is on one node, which imports it.
             (false, false) if burrow_common::build::validate_name(&req.from_disk).is_ok() => {
@@ -3826,6 +4065,8 @@ impl Burrow for ApiService {
                 .place_for(&build_placement(&req))
                 .map_err(placement_status)?,
         };
+        let lessee = req.lessee.clone();
+        let want = build_placement(&req);
         let mut client = self.node_client(&node_id).await?;
         let mut recorder = crate::builds::Recorder::begin(
             store,
@@ -3838,6 +4079,22 @@ impl Burrow for ApiService {
             },
         )
         .await?;
+        let slot = match self
+            .claim_pinned(
+                recorder.node_id(),
+                &format!("build:{}", recorder.id()),
+                &lessee,
+                &want.hypervisor,
+                &want.template,
+            )
+            .await
+        {
+            Ok(slot) => slot,
+            Err(err) => {
+                recorder.fail(err.message()).await;
+                return Err(err);
+            }
+        };
         let mut stream = match client.build_template(req).await {
             Ok(stream) => stream.into_inner(),
             Err(err) => {
@@ -3847,6 +4104,7 @@ impl Burrow for ApiService {
         };
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
+            let _slot = slot;
             loop {
                 let item = match stream.message().await {
                     Ok(Some(mut log)) => match recorder.observe(&log).await {
@@ -4521,6 +4779,7 @@ fn build_placement(req: &api::BuildTemplateRequest) -> crate::registry::Placemen
         // A build on a base keeps the base's kernel unless it names one.
         kernel: (req.from_ipsw.is_empty() && (!is_on_base || !req.kernel.is_empty()))
             .then(|| req.kernel.clone()),
+        lessee: req.lessee.clone(),
         ..Default::default()
     }
 }
@@ -4550,10 +4809,13 @@ fn unmeshed_node<'a>(
 pub(crate) fn placement_status(err: crate::registry::PlacementError) -> Status {
     match err {
         crate::registry::PlacementError::NoHealthyNode
-        | crate::registry::PlacementError::NoCapacity { .. } => {
+        | crate::registry::PlacementError::NoCapacity { .. }
+        | crate::registry::PlacementError::NoSlot { .. } => {
             Status::resource_exhausted(err.to_string())
         }
         crate::registry::PlacementError::PeersUnreachable(_)
+        | crate::registry::PlacementError::NoLeasedNode(_)
+        | crate::registry::PlacementError::NoUnleasedNode
         | crate::registry::PlacementError::NoNodeWithLabels(_)
         | crate::registry::PlacementError::NoNodeWithHypervisor(_)
         | crate::registry::PlacementError::NoNodeWithPolicyFeatures(_)
@@ -5042,12 +5304,14 @@ pub(crate) mod tests {
         let ipsw = api::BuildTemplateRequest {
             name: "macos-27".into(),
             from_ipsw: "latest".into(),
+            lessee: "acme".into(),
             ..Default::default()
         };
         let on_mac = api::BuildTemplateRequest {
             name: "macos-dev".into(),
             from: "macos-27".into(),
             hypervisor: "vz".into(),
+            lessee: "acme".into(),
             ..Default::default()
         };
         let linux = api::BuildTemplateRequest {
@@ -5057,6 +5321,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let fleet = offering(&[("linux", &["firecracker"]), ("mac", &["vz"])]).await;
+        fleet.0.nodes.set_lease("mac", Some("acme".into()));
         for (request, node) in [(&ipsw, "mac"), (&on_mac, "mac"), (&linux, "linux")] {
             assert_eq!(
                 fleet.0.nodes.place_for(&build_placement(request)).unwrap(),
@@ -5071,7 +5336,10 @@ pub(crate) mod tests {
             linux_only
                 .0
                 .nodes
-                .place_for(&build_placement(&ipsw))
+                .place_for(&build_placement(&api::BuildTemplateRequest {
+                    lessee: String::new(),
+                    ..ipsw.clone()
+                }))
                 .unwrap_err(),
         );
         assert_eq!(refused.code(), tonic::Code::FailedPrecondition);

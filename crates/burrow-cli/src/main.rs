@@ -242,6 +242,10 @@ enum Command {
     /// Node operations.
     #[command(subcommand)]
     Nodes(NodesCommand),
+    /// Node leases: which lessee a node is given to, and the slots each
+    /// lessee holds. Granting and releasing are for operators.
+    #[command(subcommand)]
+    Leases(LeasesCommand),
     /// Create a sandbox.
     Create {
         #[command(flatten)]
@@ -263,6 +267,9 @@ enum Command {
         /// Show only sandboxes carrying this key=value tag.
         #[arg(long)]
         tag: Option<String>,
+        /// Show only sandboxes of this lessee.
+        #[arg(long)]
+        lessee: Option<String>,
     },
     /// List the commands a sandbox has run, running and finished alike.
     Top { id: String },
@@ -720,8 +727,11 @@ enum Command {
         /// Only sandboxes that carried this key=value tag. Repeatable.
         #[arg(long = "tag", value_name = "KEY=VALUE")]
         tags: Vec<String>,
-        /// Sum by `sandbox`, `template`, `node`, `state` or `tag:<key>`, per
-        /// state. Omitted lists the intervals themselves.
+        /// Only sandboxes run for this lessee.
+        #[arg(long)]
+        lessee: Option<String>,
+        /// Sum by `sandbox`, `template`, `node`, `state`, `lessee` or
+        /// `tag:<key>`, per state. Omitted lists the intervals themselves.
         #[arg(long)]
         group_by: Option<String>,
         #[arg(long, value_enum, default_value_t = UsageFormat::Table)]
@@ -1266,6 +1276,15 @@ struct CreateFlags {
     /// node carries.
     #[arg(long = "node-label")]
     node_labels: Vec<String>,
+    /// The lessee the sandbox runs for: it is placed only on a node leased
+    /// to this lessee, and never on the shared pool. Required for a macOS
+    /// template. Fixed once the sandbox exists.
+    #[arg(long)]
+    lessee: Option<String>,
+    /// Wait this long for a slot on one of the lessee's nodes when every one
+    /// is full, as 90s, 15m or 1h, rather than failing at once.
+    #[arg(long, value_parser = parse_wait)]
+    wait_for_slot: Option<u32>,
     #[command(flatten)]
     network: NetworkFlags,
     #[command(flatten)]
@@ -1330,6 +1349,8 @@ impl CreateFlags {
             || !self.mounts.is_empty()
             || !self.tags.is_empty()
             || !self.node_labels.is_empty()
+            || self.lessee.is_some()
+            || self.wait_for_slot.is_some()
             || !self.networks.is_empty()
             || self.alias.is_some()
             || self.verbose_console
@@ -2153,6 +2174,10 @@ enum TemplatesCommand {
         /// base template's.
         #[arg(long, value_parser = parse_resolution)]
         display: Option<common::Display>,
+        /// The lessee the build runs for: its VM holds a slot on a node
+        /// leased to this lessee while it runs. Required for a macOS build.
+        #[arg(long)]
+        lessee: Option<String>,
     },
     /// Import an installed Windows disk as a template: a raw disk made by
     /// scripts/windows, placed in the node's imports directory
@@ -2672,6 +2697,50 @@ enum NodesCommand {
     Revoke { node_id: String },
 }
 
+#[derive(Subcommand)]
+enum LeasesCommand {
+    /// Lease a node to a lessee. Refused while the node holds anything of
+    /// anyone else's. Operators only.
+    Grant {
+        node_id: String,
+        #[arg(long)]
+        lessee: String,
+        /// The shortest the lease runs, as 90s, 15m, 24h or 7d. A release
+        /// before then is refused.
+        #[arg(long, value_parser = parse_lease_duration, default_value = "0")]
+        min_duration: u64,
+    },
+    /// End a lease. Refused before its earliest release, and while any
+    /// sandbox or snapshot of the lessee is on the node. Operators only.
+    Release {
+        node_id: String,
+        #[arg(long)]
+        lessee: String,
+    },
+    /// List current leases, with each lessee's slots in use.
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(long)]
+        lessee: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long = "json")]
+        is_json_requested: bool,
+    },
+    /// List leases granted and released, and releases refused, newest first.
+    Events {
+        #[arg(long)]
+        lessee: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+        /// UTC lower bound, e.g. 2026-08-27 or 2026-08-27T00:00:00Z.
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -2724,6 +2793,7 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
             println!("{node_id} accepting sandboxes again");
         }
+        Command::Leases(command) => leases(&mut client, command).await?,
         Command::Nodes(NodesCommand::Revoke { node_id }) => {
             client
                 .revoke_node(api::RevokeNodeRequest {
@@ -2763,7 +2833,16 @@ async fn main() -> anyhow::Result<()> {
         Command::Ps {
             is_all_shown: all,
             tag,
-        } => list_sandboxes(&mut client, tag.unwrap_or_default(), all).await?,
+            lessee,
+        } => {
+            list_sandboxes(
+                &mut client,
+                tag.unwrap_or_default(),
+                lessee.unwrap_or_default(),
+                all,
+            )
+            .await?
+        }
         Command::Top { id } => list_commands(&mut client, &id).await?,
         Command::Inspect {
             id,
@@ -3718,9 +3797,11 @@ async fn main() -> anyhow::Result<()> {
             disk_mib,
             allow_domains,
             display,
+            lessee,
         }) => {
             let request = api::BuildTemplateRequest {
                 name,
+                lessee: lessee.unwrap_or_default(),
                 from: from.unwrap_or_default(),
                 from_ipsw: from_ipsw.unwrap_or_default(),
                 steps: steps
@@ -3992,6 +4073,7 @@ async fn main() -> anyhow::Result<()> {
             to,
             sandbox,
             tags,
+            lessee,
             group_by,
             format,
             is_closed_only,
@@ -4022,10 +4104,12 @@ async fn main() -> anyhow::Result<()> {
                 Some("template") => (api::UsageGroup::Template, String::new()),
                 Some("node") => (api::UsageGroup::Node, String::new()),
                 Some("state") => (api::UsageGroup::State, String::new()),
+                Some("lessee") => (api::UsageGroup::Lessee, String::new()),
                 Some(other) => match other.strip_prefix("tag:") {
                     Some(key) => (api::UsageGroup::Tag, key.to_string()),
                     None => anyhow::bail!(
-                        "--group-by {other:?} is not sandbox, template, node, state or tag:<key>"
+                        "--group-by {other:?} is not sandbox, template, node, state, lessee or \
+                         tag:<key>"
                     ),
                 },
             };
@@ -4040,6 +4124,7 @@ async fn main() -> anyhow::Result<()> {
                     after_id: after,
                     limit,
                     is_open_included: !is_closed_only,
+                    lessee: lessee.unwrap_or_default(),
                 })
                 .await?
                 .into_inner();
@@ -4405,6 +4490,8 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
         // has no port field, and a node picks the host port.
         publish: _,
         node_labels,
+        lessee,
+        wait_for_slot,
         network,
         access,
         networks,
@@ -4465,6 +4552,8 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
         }),
         tags,
         node_labels: parse_pairs("--node-label", &node_labels)?,
+        lessee: lessee.unwrap_or_default(),
+        wait_for_slot_secs: wait_for_slot.unwrap_or(0),
         kit: if kit_args.is_empty() && kit_env.is_empty() && reject_capabilities.is_empty() {
             None
         } else {
@@ -4940,6 +5029,164 @@ fn parse_rule(spec: &str) -> anyhow::Result<common::RequestRule> {
     })
 }
 
+fn parse_lease_duration(text: &str) -> Result<u64, String> {
+    parse_duration_secs(text).ok_or_else(|| format!("{text:?} is not a duration like 24h or 7d"))
+}
+
+fn parse_wait(text: &str) -> Result<u32, String> {
+    parse_duration_secs(text)
+        .and_then(|secs| u32::try_from(secs).ok())
+        .ok_or_else(|| format!("{text:?} is not a duration like 90s or 15m"))
+}
+
+async fn leases(client: &mut Client, command: LeasesCommand) -> anyhow::Result<()> {
+    match command {
+        LeasesCommand::Grant {
+            node_id,
+            lessee,
+            min_duration,
+        } => {
+            let lease = client
+                .lease_node(api::LeaseNodeRequest {
+                    node_id,
+                    lessee,
+                    min_duration_secs: min_duration,
+                })
+                .await?
+                .into_inner();
+            println!(
+                "leased {} to {} until at least {}",
+                lease.node_id,
+                sanitize(&lease.lessee),
+                rfc3339_from_unix_ms(lease.min_release_at_unix_ms)
+            );
+        }
+        LeasesCommand::Release { node_id, lessee } => {
+            client
+                .release_node(api::ReleaseNodeRequest {
+                    node_id: node_id.clone(),
+                    lessee: lessee.clone(),
+                })
+                .await?;
+            println!("released {node_id} from {}", sanitize(&lessee));
+        }
+        LeasesCommand::List {
+            lessee,
+            node,
+            is_json_requested,
+        } => {
+            let leases = client
+                .list_leases(api::ListLeasesRequest {
+                    lessee: lessee.unwrap_or_default(),
+                    node_id: node.unwrap_or_default(),
+                })
+                .await?
+                .into_inner()
+                .leases;
+            if is_json_requested {
+                let leases: Vec<_> = leases
+                    .iter()
+                    .map(|lease| {
+                        serde_json::json!({
+                            "node_id": lease.node_id,
+                            "lessee": lease.lessee,
+                            "started_at": rfc3339_from_unix_ms(lease.started_at_unix_ms),
+                            "min_release_at": rfc3339_from_unix_ms(lease.min_release_at_unix_ms),
+                            "slots": lease.slots.iter().map(|slot| serde_json::json!({
+                                "class": slot.class,
+                                "used": slot.used,
+                                "max": slot.max,
+                            })).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&leases).expect("a value renders")
+                );
+                return Ok(());
+            }
+            if leases.is_empty() {
+                println!("no leases");
+                return Ok(());
+            }
+            println!(
+                "{:<38} {:<24} {:<20} {:<20} SLOTS",
+                "NODE", "LESSEE", "STARTED", "EARLIEST RELEASE"
+            );
+            for lease in leases {
+                let slots = lease
+                    .slots
+                    .iter()
+                    .map(|slot| match slot.class.as_str() {
+                        "" => format!("{}/{}", slot.used, slot.max),
+                        class => format!("{class} {}/{}", slot.used, slot.max),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!(
+                    "{:<38} {:<24} {:<20} {:<20} {}",
+                    lease.node_id,
+                    truncate(&sanitize(&lease.lessee), 24),
+                    rfc3339_from_unix_ms(lease.started_at_unix_ms),
+                    rfc3339_from_unix_ms(lease.min_release_at_unix_ms),
+                    if slots.is_empty() { "-" } else { &slots }
+                );
+            }
+        }
+        LeasesCommand::Events {
+            lessee,
+            node,
+            since,
+            limit,
+        } => {
+            let from_unix_ms = match since {
+                None => 0,
+                Some(text) => unix_ms_from_utc(&text).ok_or_else(|| {
+                    anyhow::anyhow!("--since {text:?} is not a UTC date like 2026-10-01")
+                })?,
+            };
+            let events = client
+                .list_lease_events(api::ListLeaseEventsRequest {
+                    node_id: node.unwrap_or_default(),
+                    lessee: lessee.unwrap_or_default(),
+                    from_unix_ms,
+                    to_unix_ms: 0,
+                    limit,
+                })
+                .await?
+                .into_inner()
+                .events;
+            if events.is_empty() {
+                println!("no lease events");
+                return Ok(());
+            }
+            println!(
+                "{:<20} {:<16} {:<38} {:<24} {:<16} REASON",
+                "AT", "EVENT", "NODE", "LESSEE", "ACTOR"
+            );
+            for event in events {
+                let kind = match event.kind() {
+                    api::LeaseEventKind::Granted => "granted",
+                    api::LeaseEventKind::Released => "released",
+                    api::LeaseEventKind::ReleaseRefused => "release refused",
+                    api::LeaseEventKind::Unspecified => "-",
+                };
+                println!(
+                    "{:<20} {:<16} {:<38} {:<24} {:<16} {}",
+                    rfc3339_from_unix_ms(event.at_unix_ms),
+                    kind,
+                    event.node_id,
+                    truncate(&sanitize(&event.lessee), 24),
+                    event.actor,
+                    sanitize(&event.reason)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Seconds in `120`, `90s`, `15m`, `1h` or `2d`.
 fn parse_duration_secs(text: &str) -> Option<u64> {
     let (number, unit) = match text.find(|c: char| !c.is_ascii_digit()) {
@@ -5379,10 +5626,15 @@ fn disk_column(status: &common::NodeStatus) -> String {
 ///
 /// The API returns every record, so the filtering is done here. Nothing is
 /// hidden silently: an empty running listing says how to see the rest.
-async fn list_sandboxes(client: &mut Client, tag: String, all: bool) -> anyhow::Result<()> {
-    let filtered = !tag.is_empty();
+async fn list_sandboxes(
+    client: &mut Client,
+    tag: String,
+    lessee: String,
+    all: bool,
+) -> anyhow::Result<()> {
+    let filtered = !tag.is_empty() || !lessee.is_empty();
     let resp = client
-        .list_sandboxes(api::ListSandboxesRequest { tag })
+        .list_sandboxes(api::ListSandboxesRequest { tag, lessee })
         .await?
         .into_inner();
     let total = resp.sandboxes.len();
@@ -5395,7 +5647,7 @@ async fn list_sandboxes(client: &mut Client, tag: String, all: bool) -> anyhow::
         println!(
             "{}",
             match (filtered, all, total) {
-                (true, _, _) => "no sandboxes with that tag".to_string(),
+                (true, _, _) => "no sandboxes match".to_string(),
                 (false, true, _) => "no sandboxes".to_string(),
                 (false, false, 0) => "no sandboxes".to_string(),
                 (false, false, n) => format!(
@@ -6197,6 +6449,9 @@ fn print_config(sandbox: &common::Sandbox) {
     }
     if !sandbox.chosen_kernel.is_empty() {
         field("chosen kernel", &sandbox.chosen_kernel);
+    }
+    if !sandbox.lessee.is_empty() {
+        field("lessee", &sandbox.lessee);
     }
     if !sandbox.node_labels.is_empty() {
         let mut labels: Vec<String> = sandbox
@@ -7312,6 +7567,7 @@ fn sandbox_json(sandbox: &common::Sandbox) -> String {
         })),
         "chosen_kernel": sandbox.chosen_kernel,
         "node_labels": pairs_json(&sandbox.node_labels),
+        "lessee": sandbox.lessee,
         "created_at": rfc3339_from_unix_ms(sandbox.created_at_unix_ms),
         "address": sandbox.guest_ip,
         "usage": {
@@ -7473,6 +7729,7 @@ fn usage_interval_json(interval: &api::UsageInterval) -> serde_json::Value {
         "tx_bytes": interval.tx_bytes,
         "closed_by": interval.closed_by,
         "is_open": interval.is_open,
+        "lessee": interval.lessee,
     })
 }
 
@@ -8136,7 +8393,8 @@ mod tests {
                 parse(&["burrow", spelling]).command,
                 Command::Ps {
                     is_all_shown: false,
-                    tag: None
+                    tag: None,
+                    lessee: None,
                 }
             ));
         }
@@ -8151,7 +8409,8 @@ mod tests {
             parse(&["burrow", "ps", "--all", "--tag", "env=ci"]).command,
             Command::Ps {
                 is_all_shown: true,
-                tag: Some(_)
+                tag: Some(_),
+                lessee: None,
             }
         ));
         // The command listing moved out of the way rather than staying as a
@@ -8726,6 +8985,8 @@ mod tests {
                 networks: vec![],
                 alias: None,
                 node_labels: vec![],
+                lessee: None,
+                wait_for_slot: None,
             }
         }
         assert!(!base().is_stated());

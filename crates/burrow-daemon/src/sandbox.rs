@@ -4730,6 +4730,7 @@ impl SandboxManager {
             tx_bytes: record.tx_bytes,
             vcpus,
             mem_mib,
+            lessee: record.lessee.clone(),
         };
         let seq = match self.store.append_event(&row).await {
             Ok(seq) => seq,

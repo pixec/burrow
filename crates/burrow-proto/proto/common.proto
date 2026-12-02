@@ -1210,4 +1210,6 @@ message Event {
   uint64 tx_bytes = 13;
   uint32 vcpus = 14;
   uint32 mem_mib = 15;
+  // The lessee the sandbox runs for, empty for none.
+  string lessee = 16;
 }

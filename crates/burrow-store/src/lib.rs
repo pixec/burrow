@@ -136,6 +136,9 @@ pub struct EventRow {
     pub tx_bytes: u64,
     pub vcpus: u32,
     pub mem_mib: u32,
+    /// The lessee the sandbox runs for, empty for none.
+    #[serde(default)]
+    pub lessee: String,
 }
 
 impl From<EventRow> for burrow_proto::common::v1::Event {
@@ -156,6 +159,7 @@ impl From<EventRow> for burrow_proto::common::v1::Event {
             tx_bytes: row.tx_bytes,
             vcpus: row.vcpus,
             mem_mib: row.mem_mib,
+            lessee: row.lessee,
         }
     }
 }
@@ -571,10 +575,11 @@ type EventRaw = (
     i64,
     i64,
     i64,
+    String,
 );
 
 const EVENT_COLUMNS: &str = "seq, node_id, node_seq, at, sandbox_id, kind, state, detail,
-    template, metadata_json, cpu_usage_usec, rx_bytes, tx_bytes, vcpus, mem_mib";
+    template, metadata_json, cpu_usage_usec, rx_bytes, tx_bytes, vcpus, mem_mib, lessee";
 
 fn event_row(r: EventRaw) -> EventRow {
     EventRow {
@@ -593,6 +598,7 @@ fn event_row(r: EventRaw) -> EventRow {
         tx_bytes: r.12 as u64,
         vcpus: r.13 as u32,
         mem_mib: r.14 as u32,
+        lessee: r.15,
     }
 }
 
@@ -907,8 +913,8 @@ impl Store {
         let seq: Option<(i64,)> = on_pool!(self, pool => sqlx::query_as(
             "INSERT INTO events
                (node_id, node_seq, at, sandbox_id, kind, state, detail, template,
-                metadata_json, cpu_usage_usec, rx_bytes, tx_bytes, vcpus, mem_mib)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                metadata_json, cpu_usage_usec, rx_bytes, tx_bytes, vcpus, mem_mib, lessee)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
              ON CONFLICT DO NOTHING
              RETURNING seq",
         )
@@ -926,6 +932,7 @@ impl Store {
         .bind(row.tx_bytes as i64)
         .bind(row.vcpus as i64)
         .bind(row.mem_mib as i64)
+        .bind(&row.lessee)
         .fetch_optional(pool)
         .await)?;
         Ok(seq.map_or(0, |(seq,)| seq as u64))
@@ -2612,6 +2619,8 @@ pub struct UsageRow {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub closed_by: String,
+    /// The lessee its sandbox ran for, empty for none.
+    pub lessee: String,
 }
 
 /// A sandbox's interval that has not closed yet: the totals it began with,
@@ -2633,6 +2642,7 @@ pub struct OpenUsageRow {
     pub seen_cpu_usage_usec: u64,
     pub seen_rx_bytes: u64,
     pub seen_tx_bytes: u64,
+    pub lessee: String,
 }
 
 /// A change to one sandbox's open interval, applied only if the interval is
@@ -2660,6 +2670,7 @@ pub struct UsageFilter {
     pub from_ms: Option<i64>,
     pub to_ms: Option<i64>,
     pub sandbox_id: Option<String>,
+    pub lessee: Option<String>,
     pub after_id: u64,
     pub limit: u32,
 }
@@ -2679,6 +2690,7 @@ type UsageRaw = (
     i64,
     i64,
     String,
+    String,
 );
 
 type OpenUsageRaw = (
@@ -2697,11 +2709,12 @@ type OpenUsageRaw = (
     i64,
     i64,
     i64,
+    String,
 );
 
 const OPEN_USAGE_COLUMNS: &str = "sandbox_id, node_id, template, metadata_json, state, vcpus,
     mem_mib, started_at, cpu_usage_usec, rx_bytes, tx_bytes, seen_at, seen_cpu_usage_usec,
-    seen_rx_bytes, seen_tx_bytes";
+    seen_rx_bytes, seen_tx_bytes, lessee";
 
 fn open_usage_row(r: OpenUsageRaw) -> OpenUsageRow {
     OpenUsageRow {
@@ -2720,6 +2733,7 @@ fn open_usage_row(r: OpenUsageRaw) -> OpenUsageRow {
         seen_cpu_usage_usec: r.12 as u64,
         seen_rx_bytes: r.13 as u64,
         seen_tx_bytes: r.14 as u64,
+        lessee: r.15,
     }
 }
 
@@ -2888,12 +2902,18 @@ impl Store {
                         let query = sqlx::query(
                             "INSERT INTO usage_open (sandbox_id, node_id, template, metadata_json,
                                state, vcpus, mem_mib, started_at, cpu_usage_usec, rx_bytes,
-                               tx_bytes, seen_at, seen_cpu_usage_usec, seen_rx_bytes, seen_tx_bytes)
-                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                               tx_bytes, seen_at, seen_cpu_usage_usec, seen_rx_bytes, seen_tx_bytes,
+                               lessee)
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                               $16)
                              ON CONFLICT DO NOTHING",
                         )
                         .bind(&change.sandbox_id);
-                        bind_open!(query, next).execute(&mut *tx).await?.rows_affected()
+                        bind_open!(query, next)
+                            .bind(&next.lessee)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected()
                     }
                     // A heartbeat may have read further than the step did; the
                     // later reading is kept.
@@ -2905,12 +2925,14 @@ impl Store {
                                seen_at=CASE WHEN $12 >= seen_at THEN $12 ELSE seen_at END,
                                seen_cpu_usage_usec=CASE WHEN $12 >= seen_at THEN $13 ELSE seen_cpu_usage_usec END,
                                seen_rx_bytes=CASE WHEN $12 >= seen_at THEN $14 ELSE seen_rx_bytes END,
-                               seen_tx_bytes=CASE WHEN $12 >= seen_at THEN $15 ELSE seen_tx_bytes END
+                               seen_tx_bytes=CASE WHEN $12 >= seen_at THEN $15 ELSE seen_tx_bytes END,
+                               lessee=$17
                              WHERE sandbox_id=$1 AND started_at=$16",
                         )
                         .bind(&change.sandbox_id);
                         bind_open!(query, next)
                             .bind(*started)
+                            .bind(&next.lessee)
                             .execute(&mut *tx)
                             .await?
                             .rows_affected()
@@ -2925,8 +2947,8 @@ impl Store {
                 sqlx::query(
                     "INSERT INTO usage_intervals (sandbox_id, node_id, template, metadata_json,
                        state, vcpus, mem_mib, started_at, ended_at, cpu_usage_usec, rx_bytes,
-                       tx_bytes, closed_by)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                       tx_bytes, closed_by, lessee)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
                 )
                 .bind(&row.sandbox_id)
                 .bind(&row.node_id)
@@ -2941,6 +2963,7 @@ impl Store {
                 .bind(row.rx_bytes as i64)
                 .bind(row.tx_bytes as i64)
                 .bind(&row.closed_by)
+                .bind(&row.lessee)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -2953,7 +2976,7 @@ impl Store {
     pub async fn list_usage(&self, filter: &UsageFilter) -> Result<Vec<UsageRow>> {
         let mut sql = String::from(
             "SELECT id, sandbox_id, node_id, template, metadata_json, state, vcpus, mem_mib,
-                    started_at, ended_at, cpu_usage_usec, rx_bytes, tx_bytes, closed_by
+                    started_at, ended_at, cpu_usage_usec, rx_bytes, tx_bytes, closed_by, lessee
              FROM usage_intervals WHERE id > $1",
         );
         let mut next = 3;
@@ -2970,6 +2993,9 @@ impl Store {
         if filter.sandbox_id.is_some() {
             clause(&mut sql, " AND sandbox_id = ?");
         }
+        if filter.lessee.is_some() {
+            clause(&mut sql, " AND lessee = ?");
+        }
         sql.push_str(" ORDER BY id LIMIT $2");
         let rows: Vec<UsageRaw> = on_pool!(self, pool => {
             let mut query = sqlx::query_as(AssertSqlSafe(&*sql))
@@ -2984,6 +3010,9 @@ impl Store {
             if let Some(id) = &filter.sandbox_id {
                 query = query.bind(id);
             }
+            if let Some(lessee) = &filter.lessee {
+                query = query.bind(lessee);
+            }
             query.fetch_all(pool).await
         })?;
         Ok(rows.into_iter().map(usage_row).collect())
@@ -2993,7 +3022,7 @@ impl Store {
     pub async fn last_usage(&self, sandbox_id: &str) -> Result<Option<UsageRow>> {
         let row: Option<UsageRaw> = on_pool!(self, pool => sqlx::query_as(
             "SELECT id, sandbox_id, node_id, template, metadata_json, state, vcpus, mem_mib,
-                    started_at, ended_at, cpu_usage_usec, rx_bytes, tx_bytes, closed_by
+                    started_at, ended_at, cpu_usage_usec, rx_bytes, tx_bytes, closed_by, lessee
              FROM usage_intervals WHERE sandbox_id=$1 ORDER BY id DESC LIMIT 1",
         )
         .bind(sandbox_id)
@@ -3019,6 +3048,7 @@ fn usage_row(r: UsageRaw) -> UsageRow {
         rx_bytes: r.11 as u64,
         tx_bytes: r.12 as u64,
         closed_by: r.13,
+        lessee: r.14,
     }
 }
 

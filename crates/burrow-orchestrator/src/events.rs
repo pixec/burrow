@@ -69,6 +69,7 @@ impl EventLog {
             tx_bytes: event.tx_bytes,
             vcpus: event.vcpus,
             mem_mib: event.mem_mib,
+            lessee: event.lessee.clone(),
         };
         event.node_seq = event.seq;
         event.node_id = node_id.to_string();

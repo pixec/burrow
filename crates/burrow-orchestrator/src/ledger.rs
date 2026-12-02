@@ -111,6 +111,7 @@ fn open_at(event: &EventRow, state: i32) -> OpenUsageRow {
         seen_cpu_usage_usec: event.cpu_usage_usec,
         seen_rx_bytes: event.rx_bytes,
         seen_tx_bytes: event.tx_bytes,
+        lessee: event.lessee.clone(),
     }
 }
 
@@ -131,6 +132,7 @@ fn close(open: &OpenUsageRow, at: i64, totals: (u64, u64, u64), closed_by: &str)
         rx_bytes: totals.1.saturating_sub(open.rx_bytes),
         tx_bytes: totals.2.saturating_sub(open.tx_bytes),
         closed_by: closed_by.to_string(),
+        lessee: open.lessee.clone(),
     }
 }
 
@@ -253,6 +255,7 @@ pub fn put_back(
         seen_cpu_usage_usec: report.cpu_usage_usec,
         seen_rx_bytes: report.rx_bytes,
         seen_tx_bytes: report.tx_bytes,
+        lessee: last.lessee.clone(),
     })
 }
 
@@ -524,6 +527,7 @@ fn to_proto(row: UsageRow, is_open: bool) -> api::UsageInterval {
         tx_bytes: row.tx_bytes,
         closed_by: row.closed_by,
         is_open,
+        lessee: row.lessee,
     }
 }
 
@@ -541,6 +545,7 @@ fn group_of(interval: &api::UsageInterval, req: &api::QueryUsageRequest) -> Stri
             .get(&req.group_by_tag)
             .cloned()
             .unwrap_or_default(),
+        api::UsageGroup::Lessee => interval.lessee.clone(),
         api::UsageGroup::Unspecified => String::new(),
     }
 }
@@ -560,6 +565,7 @@ pub async fn query(
         from_ms: (req.from_unix_ms != 0).then_some(req.from_unix_ms),
         to_ms: (req.to_unix_ms != 0).then_some(req.to_unix_ms),
         sandbox_id: sandbox.clone(),
+        lessee: (!req.lessee.is_empty()).then(|| req.lessee.clone()),
         after_id: req.after_id,
         limit: match req.limit {
             0 => 1_000,
@@ -616,6 +622,7 @@ pub async fn query(
     if req.is_open_included && req.after_id == 0 {
         for open in store.list_open_usage(None).await? {
             if sandbox.as_ref().is_some_and(|id| id != &open.sandbox_id)
+                || (!req.lessee.is_empty() && open.lessee != req.lessee)
                 || !window(open.started_at_ms)
             {
                 continue;
@@ -853,6 +860,59 @@ mod tests {
             changes: Vec::new(),
         };
         assert!(!store.commit_usage(&stale).await.unwrap());
+    }
+
+    /// Which sandboxes ran on which node for which lessee, and when, is one
+    /// query: the lessee rides each event into the rows it closes, and the
+    /// ledger filters and groups by it.
+    #[tokio::test]
+    async fn the_ledger_answers_by_lessee() {
+        let store = Store::open_in_memory().await.unwrap();
+        let mut seq = 0;
+        for (sandbox, lessee) in [("sbx_a", "acme"), ("sbx_b", "globex"), ("sbx_c", "")] {
+            for event in life() {
+                seq += 1;
+                store
+                    .append_event(&EventRow {
+                        node_seq: seq,
+                        sandbox_id: sandbox.into(),
+                        lessee: lessee.into(),
+                        ..event
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        drain(&store, "node_a").await.unwrap();
+        let acme = query(
+            &store,
+            &api::QueryUsageRequest {
+                lessee: "acme".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!acme.intervals.is_empty());
+        assert!(
+            acme.intervals
+                .iter()
+                .all(|i| i.sandbox_id == "sbx_a" && i.lessee == "acme" && i.node_id == "node_a")
+        );
+        let grouped = query(
+            &store,
+            &api::QueryUsageRequest {
+                group_by: api::UsageGroup::Lessee as i32,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let mut groups: Vec<_> = grouped.sums.iter().map(|sum| sum.group.as_str()).collect();
+        groups.dedup();
+        assert_eq!(groups, ["", "acme", "globex"]);
     }
 
     /// A node that lost a VM on restart reports it from the totals it last

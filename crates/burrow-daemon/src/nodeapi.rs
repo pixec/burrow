@@ -618,6 +618,9 @@ impl NodeService for NodeApi {
                     .set_node_labels(&sandbox.id, req.node_labels)
                     .await?;
             }
+            if !req.lessee.is_empty() {
+                sandbox = self.sandboxes.set_lessee(&sandbox.id, req.lessee).await?;
+            }
             return Ok(Response::new(redact_secrets(sandbox)));
         }
         // A create from a snapshot restores rather than boots, and takes its
@@ -664,6 +667,13 @@ impl NodeService for NodeApi {
                 .set_node_labels(&sandbox.id, req.node_labels)
                 .await?
                 .node_labels;
+        }
+        if !req.lessee.is_empty() {
+            sandbox.lessee = self
+                .sandboxes
+                .set_lessee(&sandbox.id, req.lessee)
+                .await?
+                .lessee;
         }
         let windows_only = match is_remote_desktop_enabled || activation.is_some() {
             true => self.require_windows(&sandbox.id).await,
@@ -1342,12 +1352,8 @@ impl NodeService for NodeApi {
             validate_policy(policy)?;
             self.sandboxes.require_checkpointable(policy)?;
         }
-        let inherited = self
-            .sandboxes
-            .get(&req.sandbox_id)
-            .await?
-            .record()
-            .node_labels;
+        let source = self.sandboxes.get(&req.sandbox_id).await?.record();
+        let (inherited, lessee) = (source.node_labels, source.lessee);
         let mut sandbox = self
             .sandboxes
             .fork(
@@ -1365,6 +1371,9 @@ impl NodeService for NodeApi {
                 .sandboxes
                 .set_node_labels(&sandbox.id, node_labels)
                 .await?;
+        }
+        if !lessee.is_empty() {
+            sandbox = self.sandboxes.set_lessee(&sandbox.id, lessee).await?;
         }
         Ok(Response::new(redact_secrets(sandbox)))
     }

@@ -80,6 +80,10 @@ pub struct Placement {
     /// Policy features the node must enforce ([`policy_features`]). Hard,
     /// because a node without one drops that part of the policy silently.
     pub policy_features: Vec<&'static str>,
+    /// The lessee the sandbox runs for. It goes only on a node leased to
+    /// this lessee; empty, only on a node no one leases. Hard both ways: a
+    /// lessee's sandbox never falls back to the shared pool.
+    pub lessee: String,
 }
 
 impl Placement {
@@ -193,6 +197,15 @@ pub enum PlacementError {
          `burrow nodes ls`"
     )]
     NoNodeWithLabels(String),
+    #[error(
+        "no healthy node is leased to {0}; lease one with `burrow leases grant`, and see \
+         `burrow leases list`"
+    )]
+    NoLeasedNode(String),
+    #[error("every healthy node is leased; a sandbox without a lessee runs only on unleased nodes")]
+    NoUnleasedNode,
+    #[error("no slot free: {usage}")]
+    NoSlot { usage: String },
 }
 
 /// Why a node could not be admitted to the fleet.
@@ -405,6 +418,47 @@ pub fn host_limits_gap(info: &NodeInfo, want: &Placement) -> Option<String> {
     None
 }
 
+/// Whether a node takes a sandbox of `lessee`: one leased to it, or for no
+/// lessee, one no one leases.
+fn is_lessees(entry: &NodeEntry, lease: Option<&String>, lessee: &str) -> bool {
+    match lease {
+        Some(holder) => holder == lessee,
+        None => lessee.is_empty() && !is_lease_required(&entry.info),
+    }
+}
+
+/// Whether a node takes only its leaseholder's sandboxes: one asking to, and
+/// every node offering vz, whatever it asks.
+pub fn is_lease_required(info: &NodeInfo) -> bool {
+    info.is_lease_required || offers(info, Hypervisor::Vz.as_str())
+}
+
+/// A node's slot caps, each a class and the most it holds: its total under
+/// the empty class, then each hypervisor's. vz is held to the licence's two
+/// whatever the node reports.
+pub fn slot_caps(info: &NodeInfo) -> Vec<(String, u32)> {
+    use burrow_common::hypervisor::VZ_MAX_SANDBOXES;
+    let mut caps: Vec<(String, u32)> = info
+        .max_sandboxes_by_hypervisor
+        .iter()
+        .map(|(class, max)| (class.clone(), *max))
+        .collect();
+    if offers(info, Hypervisor::Vz.as_str()) {
+        match caps
+            .iter_mut()
+            .find(|(class, _)| class == Hypervisor::Vz.as_str())
+        {
+            Some((_, max)) => *max = (*max).min(VZ_MAX_SANDBOXES),
+            None => caps.push((Hypervisor::Vz.as_str().to_string(), VZ_MAX_SANDBOXES)),
+        }
+    }
+    caps.sort();
+    if info.max_sandboxes > 0 {
+        caps.insert(0, (String::new(), info.max_sandboxes));
+    }
+    caps
+}
+
 /// Whether a node carries every label asked for.
 fn is_labelled(entry: &NodeEntry, want: &HashMap<String, String>) -> bool {
     want.iter()
@@ -480,6 +534,9 @@ pub struct NodeRegistry {
     pool: std::sync::RwLock<burrow_net::ipam::AddressPool>,
     /// When each node's usage totals were last recorded by this replica.
     usage_observed: Mutex<HashMap<String, Instant>>,
+    /// Each leased node's lessee, as the store last said or this replica
+    /// last changed it. The store's slot claim checks the lease again.
+    leases: Mutex<HashMap<String, String>>,
 }
 
 /// How often a node's usage totals are recorded against its open intervals.
@@ -1080,6 +1137,21 @@ impl NodeRegistry {
             return Err(PlacementError::NoHealthyNode);
         }
 
+        let leases = self.leases.lock().unwrap();
+        let leased: Vec<_> = live
+            .iter()
+            .copied()
+            .filter(|e| is_lessees(e, leases.get(&e.info.id), &want.lessee))
+            .collect();
+        drop(leases);
+        if leased.is_empty() {
+            return Err(match want.lessee.is_empty() {
+                true => PlacementError::NoUnleasedNode,
+                false => PlacementError::NoLeasedNode(want.lessee.clone()),
+            });
+        }
+        let live = leased;
+
         // Applied before the template, so a caller who asked for hardware that
         // does not exist is told that, rather than being told about an image.
         let labelled_live: Vec<_> = live
@@ -1446,6 +1518,83 @@ impl NodeRegistry {
             .get(node_id)
             .filter(|e| e.is_reported)
             .map(|e| e.status.builds.clone())
+    }
+
+    /// Replaces every node's lease with what the store holds.
+    pub fn set_leases(&self, leases: HashMap<String, String>) {
+        *self.leases.lock().unwrap() = leases;
+    }
+
+    /// Records a lease granted, or with `None` ended, through this replica.
+    pub fn set_lease(&self, node_id: &str, lessee: Option<String>) {
+        let mut leases = self.leases.lock().unwrap();
+        match lessee {
+            Some(lessee) => leases.insert(node_id.to_string(), lessee),
+            None => leases.remove(node_id),
+        };
+    }
+
+    /// The lessee a node is leased to.
+    pub fn lease(&self, node_id: &str) -> Option<String> {
+        self.leases.lock().unwrap().get(node_id).cloned()
+    }
+
+    /// Whether any node leased to `lessee` offers `hypervisor`.
+    pub fn is_leased_offering(&self, lessee: &str, hypervisor: &str) -> bool {
+        let nodes = self.nodes.lock().unwrap();
+        let leases = self.leases.lock().unwrap();
+        leases.iter().any(|(node_id, holder)| {
+            holder == lessee
+                && nodes
+                    .get(node_id)
+                    .is_some_and(|e| offers(&e.info, hypervisor))
+        })
+    }
+
+    /// Whether a node takes a sandbox of `lessee`, as placement judges it.
+    pub fn takes_lessee(&self, node_id: &str, lessee: &str) -> bool {
+        let nodes = self.nodes.lock().unwrap();
+        let Some(entry) = nodes.get(node_id) else {
+            return false;
+        };
+        is_lessees(entry, self.leases.lock().unwrap().get(node_id), lessee)
+    }
+
+    /// What a node allows, for the store's slot claim to check.
+    pub fn rules(&self, node_id: &str) -> burrow_store::NodeRules {
+        let nodes = self.nodes.lock().unwrap();
+        let Some(entry) = nodes.get(node_id) else {
+            return burrow_store::NodeRules::default();
+        };
+        burrow_store::NodeRules {
+            is_lease_required: is_lease_required(&entry.info),
+            caps: slot_caps(&entry.info),
+            unrecorded: entry
+                .status
+                .unrecorded_slots
+                .iter()
+                .map(|(class, count)| (class.clone(), *count))
+                .collect(),
+        }
+    }
+
+    /// The class a slot for `hypervisor` and `template` on `node_id` counts
+    /// under: the hypervisor the sandbox runs under there.
+    pub fn slot_class(&self, node_id: &str, hypervisor: &str, template: &str) -> String {
+        if !hypervisor.is_empty() {
+            return hypervisor.to_string();
+        }
+        let nodes = self.nodes.lock().unwrap();
+        let Some(entry) = nodes.get(node_id) else {
+            return String::new();
+        };
+        entry
+            .status
+            .build_hypervisors
+            .get(template)
+            .or_else(|| entry.info.hypervisors.first())
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Records a drain decision immediately, rather than waiting for the

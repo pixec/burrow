@@ -97,6 +97,9 @@ pub async fn reload_nodes(
         })
         .collect();
     state.nodes.reload(decoded);
+    state
+        .nodes
+        .set_leases(crate::api::leases::lease_map(store.active_leases().await?));
     Ok(())
 }
 

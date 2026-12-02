@@ -106,6 +106,16 @@ pub fn hypervisor_of(manifest: &Manifest) -> String {
     }
 }
 
+/// The hypervisor `digest` runs under, as its manifest says, or empty for a
+/// build with none recorded.
+pub async fn runs_under(store: &Store, digest: &str) -> Result<String, Status> {
+    let build = store.get_build(digest).await.map_err(store_error)?;
+    Ok(build
+        .and_then(|build| serde_json::from_str::<Manifest>(&build.manifest).ok())
+        .map(|manifest| hypervisor_of(&manifest))
+        .unwrap_or_default())
+}
+
 /// Whether a build boots its own kernel, rather than the node's firmware.
 pub fn boots_kernel(manifest: &Manifest) -> bool {
     !guest_os_of(manifest).profile().boots_firmware
@@ -151,6 +161,14 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
     /// Starts recording. A build whose name is not known yet, a Kit set named
     /// from its digests, gets its row when it finishes.
     pub async fn begin(
