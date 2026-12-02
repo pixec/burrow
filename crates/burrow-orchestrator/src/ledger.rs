@@ -321,8 +321,35 @@ async fn drain_batch(store: &Store, node_id: &str, cursor: u64) -> burrow_store:
     };
     // Each touched sandbox's interval as stored, and as this batch leaves it.
     let mut touched: HashMap<String, (Option<OpenUsageRow>, Option<OpenUsageRow>)> = HashMap::new();
+    let mut lessees: HashMap<String, String> = HashMap::new();
     let mut rows = Vec::new();
     for event in &events {
+        // A node records a sandbox's lessee just after the events of its
+        // create; the lessee is fixed at the create, so its row says it.
+        let filled;
+        let event = match event.lessee.is_empty() {
+            false => event,
+            true => {
+                let lessee = match lessees.get(&event.sandbox_id) {
+                    Some(lessee) => lessee.clone(),
+                    None => {
+                        let lessee = store
+                            .get_placement(&event.sandbox_id)
+                            .await?
+                            .and_then(|row| crate::sandboxes::decode(&row.record))
+                            .map(|sandbox| sandbox.lessee)
+                            .unwrap_or_default();
+                        lessees.insert(event.sandbox_id.clone(), lessee.clone());
+                        lessee
+                    }
+                };
+                filled = EventRow {
+                    lessee,
+                    ..event.clone()
+                };
+                &filled
+            }
+        };
         if !touched.contains_key(&event.sandbox_id) {
             let stored = store.open_usage(&event.sandbox_id).await?;
             touched.insert(event.sandbox_id.clone(), (stored.clone(), stored));
@@ -913,6 +940,46 @@ mod tests {
         let mut groups: Vec<_> = grouped.sums.iter().map(|sum| sum.group.as_str()).collect();
         groups.dedup();
         assert_eq!(groups, ["", "acme", "globex"]);
+    }
+
+    /// Events from before the node recorded a sandbox's lessee take it from
+    /// the sandbox's row.
+    #[tokio::test]
+    async fn an_event_without_a_lessee_takes_the_sandboxs() {
+        let store = Store::open_in_memory().await.unwrap();
+        store
+            .insert_placement(&burrow_store::PlacementRow {
+                id: "sbx_1".into(),
+                node_id: "node_a".into(),
+                record: crate::sandboxes::encode(&common::Sandbox {
+                    id: "sbx_1".into(),
+                    lessee: "acme".into(),
+                    ..Default::default()
+                }),
+                generation: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for (i, event) in life().into_iter().enumerate() {
+            store
+                .append_event(&EventRow {
+                    node_seq: i as u64 + 1,
+                    ..event
+                })
+                .await
+                .unwrap();
+        }
+        drain(&store, "node_a").await.unwrap();
+        let rows = store
+            .list_usage(&burrow_store::UsageFilter {
+                lessee: Some("acme".into()),
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), replay(&life()).0.len());
     }
 
     /// A node that lost a VM on restart reports it from the totals it last
