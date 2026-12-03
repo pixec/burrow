@@ -10158,7 +10158,11 @@ impl SandboxManager {
                         .take(&templates_dir, &template, &disk)
                         .await
                         .map_err(|err| Status::internal(format!("making the root disk: {err}")))?;
-                    crate::rootdisk::grow(&disk, resources.disk_mib).await?;
+                    if crate::rootdisk::grow(&disk, resources.disk_mib).await?
+                        && guest_os == burrow_vmm::GuestOs::Linux
+                    {
+                        crate::rootdisk::fill(&disk).await;
+                    }
                 }
                 staged.mark("disk");
                 self.finish_workdir(

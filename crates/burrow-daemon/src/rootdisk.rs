@@ -345,6 +345,30 @@ pub async fn grow(path: &Path, mib: u32) -> Result<bool, Status> {
     Ok(true)
 }
 
+/// Grows the filesystem on a disk no guest has booted yet to fill it, here
+/// rather than in the guest: offline it is a few writes, where the guest's
+/// online resize ends in a journal flush that held a cold boot's handshake
+/// for a fifth of a second. A filesystem resize2fs will not touch unchecked,
+/// or a node without it, leaves the guest to grow it on its first boot as
+/// before.
+pub async fn fill(path: &Path) {
+    let resized = tokio::process::Command::new("resize2fs")
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await;
+    match resized {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => tracing::debug!(
+            disk = %path.display(),
+            err = %String::from_utf8_lossy(&output.stderr).trim(),
+            "resize2fs left the disk for the guest to grow"
+        ),
+        Err(err) => tracing::debug!(%err, "no resize2fs; the guest grows its disk"),
+    }
+}
+
 /// Cuts a disk to `mib`, once its guest has shrunk the filesystem on it to
 /// fit.
 pub async fn cut(path: &Path, mib: u32) -> Result<(), Status> {
