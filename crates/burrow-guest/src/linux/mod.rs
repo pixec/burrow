@@ -499,6 +499,14 @@ pub async fn main() {
     }
 
     tokio::spawn(fs::close_idle());
+    // Off the handshake, which answers with the digest, and the first exec,
+    // which would otherwise fault in the agent's own code and the account
+    // files from disk: hashing the binary reads all of it.
+    std::thread::spawn(|| {
+        self_digest();
+        let _ = std::fs::read("/etc/passwd");
+        let _ = std::fs::read("/etc/group");
+    });
     if let Err(err) = serve().await {
         tracing::error!(%err, "agent server exited");
     }
