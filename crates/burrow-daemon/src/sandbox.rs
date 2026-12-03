@@ -10310,7 +10310,8 @@ impl SandboxManager {
         // does a warm create whose disk grew and whose drives are unlimited
         // until the guest has grown its filesystem.
         let vmm_ready = std::time::Instant::now();
-        let (handshake, agent_up, vsock_up, handshake_ms, guest_timing, features) = if !is_awaited {
+        let (handshake, agent_up, vsock_up, handshake_ms, guest_timing, handshook) = if !is_awaited
+        {
             (
                 Arc::new(tokio::sync::watch::channel(Handshake::Pending).0),
                 std::time::Duration::ZERO,
@@ -10408,9 +10409,12 @@ impl SandboxManager {
                 vsock_up,
                 handshake_began.elapsed(),
                 guest_timing,
-                Some(features),
+                Some((agent, features)),
             )
         };
+        // The channel the handshake went over is the one the first exec
+        // would otherwise dial for itself.
+        let (agent_channel, features) = handshook.unzip();
 
         phases.mark("agent");
         // Nothing below this line can fail, so it is where the sandbox takes
@@ -10487,7 +10491,7 @@ impl SandboxManager {
             spec: std::sync::Mutex::new(boot_spec),
             last_activity: std::sync::atomic::AtomicI64::new(burrow_common::unix_now()),
             suspended_at: std::sync::atomic::AtomicI64::new(0),
-            agent_channel: Mutex::new(None),
+            agent_channel: Mutex::new(agent_channel),
             agent_features: Mutex::new(features),
             agent_timeout: self.config.agent_timeout(guest_os),
             handshake,
