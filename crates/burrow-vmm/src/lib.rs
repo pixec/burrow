@@ -17,6 +17,7 @@ mod caps;
 mod cgroup;
 mod child;
 pub mod console;
+mod cpu;
 mod error;
 mod guest;
 mod http;
@@ -45,6 +46,7 @@ pub use caps::{
 };
 pub use cgroup::{Cgroup, Limits, is_io_weight_supported, sweep_empty_cgroups};
 pub use cloud_hypervisor::{ChJail, CloudHypervisorConfig};
+pub use cpu::{ADDRESS_LEAF, ARCH_CAPABILITIES_MSR, CpuTemplate, Register};
 pub use error::{Error, Result};
 pub use firecracker::{FirecrackerConfig, IoEngine, Jail, MemorySource, PageSource, Throttled};
 pub use guest::{DISPLAY_UDS, GUEST_CID, GuestAddr, VSOCK_UDS};

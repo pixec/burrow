@@ -32,8 +32,8 @@ impl FcApi {
     }
 
     /// Only valid before `InstanceStart`.
-    pub async fn set_cpu_config(&self, config: &CpuConfig) -> Result<()> {
-        self.http.put("/cpu-config", config).await
+    pub async fn set_cpu_config(&self, cfg: &super::cpu_config::CpuConfig) -> Result<()> {
+        self.http.put("/cpu-config", cfg).await
     }
 
     /// Only valid before `InstanceStart`.

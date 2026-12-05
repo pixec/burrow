@@ -2,6 +2,7 @@
 //! socket, boot it, and drive pause/resume/snapshot.
 
 mod api;
+mod cpu_config;
 mod metrics;
 mod model;
 mod process;
@@ -259,9 +260,11 @@ impl MicroVm {
             })
             .await?;
         if cfg!(target_arch = "x86_64") {
-            self.api
-                .set_cpu_config(&CpuConfig::without_virtualization())
-                .await?;
+            let mut template = self.spec.cpu.template.clone();
+            template.hide_virtualization();
+            if let Some(cpu_config) = cpu_config::of(&template) {
+                self.api.set_cpu_config(&cpu_config).await?;
+            }
         }
 
         if self.spec.memory.hotplug_mib > 0 {

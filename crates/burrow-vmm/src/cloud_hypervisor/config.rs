@@ -237,6 +237,7 @@ pub(crate) fn vm_config(
         }
         vm["cpus"]["nested"] = json!(true);
     }
+    cpu_template(&mut vm, &spec.cpu.template, arch)?;
     if spec.guest_os == GuestOs::Windows && arch == "x86_64" {
         vm["cpus"]["kvm_hyperv"] = json!(true);
     }
@@ -272,6 +273,37 @@ fn memory(spec: &MachineSpec) -> Value {
         memory["hotplug_size"] = json!(u64::from(spec.memory.hotplug_mib) * MIB);
     }
     memory
+}
+
+/// The CPU the guest is shown: the bits hidden from it as `cpuid_masks`, a
+/// patch of Burrow's (deploy/cloud-hypervisor), and the address width as
+/// `max_phys_bits`, which also bounds where devices are laid out. Cloud
+/// Hypervisor shows the guest the host's IA32_ARCH_CAPABILITIES whatever the
+/// template says.
+fn cpu_template(vm: &mut Value, template: &crate::CpuTemplate, arch: &str) -> Result<()> {
+    if template.is_empty() {
+        return Ok(());
+    }
+    if arch != "x86_64" {
+        return Err(Error::Unsupported {
+            hypervisor: Hypervisor::CloudHypervisor,
+            what: "change a guest's CPU on this architecture",
+        });
+    }
+    let mut masks: std::collections::BTreeMap<(u32, u32), Value> = Default::default();
+    for (leaf, subleaf, register, bits) in template.cleared() {
+        masks
+            .entry((leaf, subleaf))
+            .or_insert_with(|| json!({ "function": leaf, "index": subleaf }))[register.as_str()] =
+            json!(bits);
+    }
+    if !masks.is_empty() {
+        vm["cpus"]["features"] = json!({ "cpuid_masks": masks.into_values().collect::<Vec<_>>() });
+    }
+    if let Some(bits) = template.physical_address_bits() {
+        vm["cpus"]["max_phys_bits"] = json!(bits);
+    }
+    Ok(())
 }
 
 /// Points a snapshot's recorded config at the sandbox restoring it.
@@ -576,6 +608,32 @@ mod tests {
 
     /// Cloud Hypervisor masks SVM and VMX unless told otherwise, and a
     /// restore cannot change what the guest was shown.
+    #[test]
+    fn a_cpu_template_hides_bits_and_caps_the_address_width() {
+        let mut masked = spec();
+        masked
+            .cpu
+            .template
+            .clear(0x7, 0, crate::Register::Ebx, 1 << 16)
+            .clear(0x7, 0, crate::Register::Edx, 1 << 24)
+            .clear(0x1, 0, crate::Register::Ecx, 1 << 12)
+            .set_physical_address_bits(40)
+            .set_arch_capabilities(1);
+        let vm = vm_config(&masked, &config(), "x86_64").unwrap();
+        assert_eq!(
+            vm["cpus"]["features"]["cpuid_masks"],
+            json!([
+                { "function": 1, "index": 0, "ecx": 1 << 12 },
+                { "function": 7, "index": 0, "ebx": 1 << 16, "edx": 1 << 24 },
+            ])
+        );
+        assert_eq!(vm["cpus"]["max_phys_bits"], 40);
+        assert!(vm_config(&masked, &config(), "aarch64").is_err());
+        let plain = vm_config(&spec(), &config(), "x86_64").unwrap();
+        assert!(plain["cpus"].get("features").is_none());
+        assert!(plain["cpus"].get("max_phys_bits").is_none());
+    }
+
     #[test]
     fn nested_virtualization_is_asked_for_and_kept_across_a_restore() {
         assert_eq!(

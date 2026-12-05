@@ -146,6 +146,8 @@ pub struct CpuSpec {
     /// vCPUs the guest is booted able to take, where
     /// [`Capabilities::is_vcpu_hotplug_supported`]; never below `vcpus`.
     pub max_vcpus: u32,
+    /// What the guest's CPU hides of the host's, applied at boot.
+    pub template: crate::CpuTemplate,
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +269,7 @@ impl MachineSpec {
             cpu: CpuSpec {
                 vcpus: 1,
                 max_vcpus: 0,
+                template: Default::default(),
             },
             memory: MemorySpec {
                 mib: 512,
