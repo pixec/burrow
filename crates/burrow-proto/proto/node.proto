@@ -40,6 +40,9 @@ message GrantReadsRequest {
   // manifest, which says whether it took the sandbox up and ran it. One of
   // `claimant_node_ids`; empty reads the owner's.
   string claimant = 4;
+  // The indexes, by key under the same prefix, that name the chunks among
+  // `keys`. The orchestrator reads each and signs only chunks one names.
+  repeated string indexes = 5;
 }
 
 message GrantReadsResponse {

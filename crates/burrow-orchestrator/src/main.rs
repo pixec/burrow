@@ -761,10 +761,29 @@ impl NodeRegistry for NodeRegistryService {
                 ..Default::default()
             }));
         }
+        let path_of = |key: &str| match &reading {
+            Some(node) => format!("{}{key}", objstore::node_root(node)),
+            None => migrate_0_1::legacy_key(key),
+        };
+        let mut named = std::collections::HashSet::new();
+        for index in &req.indexes {
+            if !objstore::is_index(index)
+                || index.starts_with(burrow_common::caibx::CHUNK_STORE)
+                || !objstore::grantable(kind, &id, index)
+            {
+                return Err(Status::permission_denied(format!(
+                    "{index:?} is not an index of {} {id}'s stored state",
+                    kind.as_str()
+                )));
+            }
+            named.extend(fleet.named_chunks(&path_of(index)).await?.iter().cloned());
+        }
         let mut urls = Vec::with_capacity(req.keys.len());
         for key in &req.keys {
+            let is_chunk = key.starts_with(burrow_common::caibx::CHUNK_STORE);
             let is_granted = (req.claimant.is_empty()
                 || key.starts_with(&objstore::object_dir(kind, &id)))
+                && (!is_chunk || named.contains(key))
                 && objstore::grantable(kind, &id, key);
             if !is_granted {
                 return Err(Status::permission_denied(format!(
@@ -772,11 +791,7 @@ impl NodeRegistry for NodeRegistryService {
                     kind.as_str()
                 )));
             }
-            let path = match &reading {
-                Some(node) => format!("{}{key}", objstore::node_root(node)),
-                None => migrate_0_1::legacy_key(key),
-            };
-            urls.push(fleet.presign(&path).await?);
+            urls.push(fleet.presign(&path_of(key)).await?);
         }
         tracing::debug!(
             node_id,

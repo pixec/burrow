@@ -851,7 +851,7 @@ impl SnapshotStore {
             return Ok(None);
         };
         let path = self.dir(id).join(memory);
-        match Hydrator::resume(remote.clone(), &path) {
+        match Hydrator::resume(remote.clone(), &path, &index_key(id, memory)) {
             None => Ok(None),
             Some(Ok(hydrator)) => {
                 hydrator.start();

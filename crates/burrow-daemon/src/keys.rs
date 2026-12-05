@@ -297,6 +297,7 @@ impl DataKeys {
         kind: Kind,
         id: &str,
         keys: &[String],
+        indexes: &[String],
         claimant: &str,
     ) -> Result<crate::objstore::Grant, Status> {
         #[cfg(test)]
@@ -317,6 +318,7 @@ impl DataKeys {
                 }),
                 keys: keys.to_vec(),
                 claimant: claimant.to_string(),
+                indexes: indexes.to_vec(),
             })
             .await
             .map_err(|err| {

@@ -87,9 +87,10 @@ pub async fn read_index(store: &ObjectStore, key: &str) -> Result<Option<ImageIn
             "index {key} does not carry a MAC that checks under its key"
         )));
     }
-    crate::caibx::decode(body)
-        .map(Some)
-        .map_err(|err| Status::data_loss(format!("index {key} is unreadable: {err}")))
+    let index = crate::caibx::decode(body)
+        .map_err(|err| Status::data_loss(format!("index {key} is unreadable: {err}")))?;
+    store.learn_index(key, &index);
+    Ok(Some(index))
 }
 
 const OLD_CHUNKS: &str = "chunks/";
@@ -793,14 +794,19 @@ impl Hydrator {
         Ok(Self::new(store, index, path, file))
     }
 
-    /// Picks up a fill a restart interrupted, if `path` has one. Nothing
-    /// written before the restart is trusted: a chunk may have been half way
-    /// through its write.
-    pub fn resume(store: ObjectStore, path: &Path) -> Option<std::io::Result<Arc<Self>>> {
+    /// Picks up a fill a restart interrupted, if `path` has one, of the image
+    /// whose index is at `key`. Nothing written before the restart is
+    /// trusted: a chunk may have been half way through its write.
+    pub fn resume(
+        store: ObjectStore,
+        path: &Path,
+        key: &str,
+    ) -> Option<std::io::Result<Arc<Self>>> {
         let bytes = std::fs::read(marker_path(path)).ok()?;
         Some((|| {
             let index: ImageIndex =
                 serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+            store.learn_index(key, &index);
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)

@@ -20,7 +20,7 @@
 //! shared/chunks.castr/<first 4 hex>/<id>.cacnk
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use futures::{StreamExt as _, TryStreamExt as _};
@@ -39,6 +39,8 @@ const BLOBS: &str = "blobs/";
 
 /// Keys one grant may name.
 pub const MAX_GRANT: usize = 1000;
+/// Indexes whose chunks are kept in memory, each read once per restore.
+const INDEX_CACHE: usize = 256;
 /// Copies in flight while a build is published.
 const COPIES: usize = 16;
 /// How old an object in `shared/` must be before the collector may take it.
@@ -56,6 +58,9 @@ pub struct FleetStore {
     op: Operator,
     ttl: Duration,
     describe: String,
+    /// The chunk keys each index read for a grant names, by its path. An
+    /// index is never rewritten under its key, which names its generation.
+    indexes: std::sync::Arc<std::sync::Mutex<HashMap<String, std::sync::Arc<HashSet<String>>>>>,
 }
 
 /// The root of `node`'s objects.
@@ -150,6 +155,7 @@ impl FleetStore {
             op,
             ttl: options.grant_ttl,
             describe: format!("s3://{bucket}/{prefix} at {endpoint}"),
+            indexes: Default::default(),
         })
     }
 
@@ -169,6 +175,28 @@ impl FleetStore {
             .await
             .map(|signed| signed.uri().to_string())
             .map_err(|err| unavailable("presign", path, err))
+    }
+
+    /// The chunk keys the index at `path` names: a `.caibx`, or a sandbox's
+    /// command log indexes. Read from the store once and kept.
+    pub async fn named_chunks(
+        &self,
+        path: &str,
+    ) -> Result<std::sync::Arc<HashSet<String>>, Status> {
+        if let Some(named) = self.indexes.lock().unwrap().get(path) {
+            return Ok(std::sync::Arc::clone(named));
+        }
+        let bytes = self
+            .read(path)
+            .await?
+            .ok_or_else(|| Status::not_found(format!("no index at {path}")))?;
+        let named = std::sync::Arc::new(chunks_named(path, &bytes)?);
+        let mut indexes = self.indexes.lock().unwrap();
+        if indexes.len() >= INDEX_CACHE {
+            indexes.clear();
+        }
+        indexes.insert(path.to_string(), std::sync::Arc::clone(&named));
+        Ok(named)
     }
 
     async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, Status> {
@@ -426,6 +454,34 @@ impl FleetStore {
     }
 }
 
+/// Whether `key` is an index a grant can name chunks by.
+pub fn is_index(key: &str) -> bool {
+    key.ends_with(".caibx") || key.ends_with(COMMAND_LOGS)
+}
+
+/// A sandbox generation's command log indexes, as one object.
+const COMMAND_LOGS: &str = "/command-logs.json";
+
+/// The chunk keys an index's bytes name.
+fn chunks_named(path: &str, bytes: &[u8]) -> Result<HashSet<String>, Status> {
+    let unreadable = |err: String| Status::data_loss(format!("index {path} is unreadable: {err}"));
+    let indexes = match path.ends_with(COMMAND_LOGS) {
+        true => serde_json::from_slice::<BTreeMap<String, burrow_common::caibx::ImageIndex>>(bytes)
+            .map_err(|err| unreadable(err.to_string()))?
+            .into_values()
+            .collect(),
+        false => {
+            let (body, _) = burrow_common::caibx::split_mac(bytes);
+            vec![burrow_common::caibx::decode(body).map_err(unreadable)?]
+        }
+    };
+    Ok(indexes
+        .iter()
+        .flat_map(|index| index.digests())
+        .map(|id| burrow_common::caibx::chunk_key(&id))
+        .collect())
+}
+
 /// The digests of a build's files: its disk, its kernel and the others it
 /// names.
 fn artifacts(manifest: &burrow_common::build::Manifest) -> Result<Vec<String>, Status> {
@@ -455,6 +511,33 @@ fn unavailable(what: &str, key: &str, err: opendal::Error) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A grant names a chunk only through an index that lists it: the
+    /// chunks of a disk index and of every command log of a generation.
+    #[test]
+    fn an_index_names_exactly_its_chunks() {
+        let index = burrow_common::caibx::ImageIndex {
+            size: 2 * burrow_common::caibx::CHUNK_SIZE,
+            chunk_size: burrow_common::caibx::CHUNK_SIZE,
+            chunks: [(0, "ab".repeat(32))].into(),
+        };
+        let bytes = burrow_common::caibx::encode(&index).unwrap();
+        let named = chunks_named("sandboxes/s/1/root.ext4.caibx", &bytes).unwrap();
+        assert!(named.contains(&burrow_common::caibx::chunk_key(&"ab".repeat(32))));
+        assert!(named.contains(&burrow_common::caibx::chunk_key(
+            &burrow_common::caibx::zero_id(burrow_common::caibx::CHUNK_SIZE)
+        )));
+        assert_eq!(named.len(), 2);
+        let logs = serde_json::to_vec(&BTreeMap::from([("a.log", &index)])).unwrap();
+        assert_eq!(
+            chunks_named("sandboxes/s/1/command-logs.json", &logs).unwrap(),
+            named
+        );
+        assert!(chunks_named("sandboxes/s/1/root.ext4.caibx", b"junk").is_err());
+        assert!(is_index("images/abc.caibx"));
+        assert!(is_index("sandboxes/s/1/command-logs.json"));
+        assert!(!is_index("sandboxes/s/manifest.json"));
+    }
 
     #[test]
     fn a_grant_reaches_only_the_object_and_what_is_named_by_content() {

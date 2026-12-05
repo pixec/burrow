@@ -106,6 +106,9 @@ pub struct Grants {
     /// Reads of this claimant's manifest rather than the owner's state.
     claimant: String,
     urls: std::sync::Mutex<HashMap<String, (String, i64)>>,
+    /// The index each chunk was read through, which a grant of the chunk
+    /// names: the orchestrator signs only chunks an index lists.
+    named_by: std::sync::Mutex<HashMap<String, String>>,
 }
 
 /// Keys asked for in one grant.
@@ -144,8 +147,22 @@ impl Grants {
     }
 
     async fn fetch(&self, keys: Vec<String>) -> Result<(), Status> {
+        let indexes = {
+            let named_by = self.named_by.lock().unwrap();
+            let mut indexes = std::collections::BTreeSet::new();
+            for key in keys
+                .iter()
+                .filter(|key| key.starts_with(crate::chunks::CHUNK_STORE))
+            {
+                let index = named_by.get(key).ok_or_else(|| {
+                    Status::internal(format!("{key} is read through no index yet"))
+                })?;
+                indexes.insert(index.clone());
+            }
+            indexes.into_iter().collect::<Vec<_>>()
+        };
         let grant = crate::keys::installed()
-            .grant_reads(self.kind, &self.id, &keys, &self.claimant)
+            .grant_reads(self.kind, &self.id, &keys, &indexes, &self.claimant)
             .await?;
         if grant.is_own || grant.owner != self.owner {
             return Err(Status::aborted(format!(
@@ -165,6 +182,13 @@ impl Grants {
 
     fn forget(&self, key: &str) {
         self.urls.lock().unwrap().remove(key);
+    }
+
+    fn learn(&self, key: &str, index: &crate::chunks::ImageIndex) {
+        let mut named_by = self.named_by.lock().unwrap();
+        for digest in index.digests() {
+            named_by.insert(crate::chunks::chunk_key(&digest), key.to_string());
+        }
     }
 
     /// Asks for every key in `keys` not yet granted, in batches.
@@ -461,7 +485,7 @@ impl ObjectStore {
         id: &str,
     ) -> Result<Self, Status> {
         let grant = crate::keys::installed()
-            .grant_reads(kind, id, &[], "")
+            .grant_reads(kind, id, &[], &[], "")
             .await?;
         Ok(match grant.is_own {
             true => self.clone(),
@@ -479,7 +503,7 @@ impl ObjectStore {
         id: &str,
     ) -> Result<Vec<Self>, Status> {
         let grant = crate::keys::installed()
-            .grant_reads(kind, id, &[], "")
+            .grant_reads(kind, id, &[], &[], "")
             .await?;
         Ok(grant
             .claimants
@@ -505,9 +529,18 @@ impl ObjectStore {
                 owner,
                 claimant,
                 urls: Default::default(),
+                named_by: Default::default(),
             })),
             is_read_only: true,
             ..self.clone()
+        }
+    }
+
+    /// Notes that `index`, read at `key`, names its chunks, so a grant of
+    /// them names it. Nothing for this node's own objects.
+    pub fn learn_index(&self, key: &str, index: &crate::chunks::ImageIndex) {
+        if let Some(grants) = &self.grants {
+            grants.learn(key, index);
         }
     }
 

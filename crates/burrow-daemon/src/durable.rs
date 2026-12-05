@@ -328,6 +328,16 @@ impl LocalState {
                 .is_ok_and(|now| now == self.disk)
     }
 
+    /// Where the index of the memory image this names is.
+    pub fn memory_index_key(&self) -> Option<String> {
+        let memory = self.manifest.layout().ok()?.memory?;
+        Some(index_key(
+            &self.manifest.id,
+            self.manifest.generation,
+            memory,
+        ))
+    }
+
     fn digests(&self) -> HashSet<String> {
         self.memory
             .digests()
@@ -1345,6 +1355,9 @@ async fn stage_logs(
     })?;
     let indexes: std::collections::BTreeMap<String, ImageIndex> = serde_json::from_slice(&bytes)
         .map_err(|err| Status::data_loss(format!("index {key} is unreadable: {err}")))?;
+    for index in indexes.values() {
+        store.learn_index(&key, index);
+    }
     {
         use std::os::unix::fs::DirBuilderExt as _;
         std::fs::DirBuilder::new()

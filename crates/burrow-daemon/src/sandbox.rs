@@ -13234,7 +13234,14 @@ impl SandboxManager {
                     .for_object(burrow_common::datakey::Kind::Sandbox, sandbox.id())
                     .await
                 {
-                    Ok(source) => crate::chunks::Hydrator::resume(source.sealed(key), &path),
+                    Ok(source) => crate::chunks::Hydrator::resume(
+                        source.sealed(key),
+                        &path,
+                        &crate::durable::load_local(workdir)
+                            .await
+                            .and_then(|local| local.memory_index_key())
+                            .unwrap_or_default(),
+                    ),
                     Err(err) => Some(Err(std::io::Error::other(err.message().to_string()))),
                 },
                 Err(err) => Some(Err(std::io::Error::other(err.message().to_string()))),
