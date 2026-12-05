@@ -60,7 +60,7 @@ pub(crate) async fn spawn(
     enable_pci: bool,
     cgroup: Option<Cgroup>,
     phases: &mut crate::Phases,
-) -> Result<(VmmProcess, pipe::Sender)> {
+) -> Result<(VmmProcess, pipe::Sender, crate::console::Capture)> {
     if !binary.exists() {
         return Err(Error::BinaryNotFound(binary.to_path_buf()));
     }
@@ -132,12 +132,12 @@ pub(crate) async fn spawn(
         Output::Console(workdir.to_path_buf()),
         cgroup,
     );
-    crate::console::capture(workdir, outputs)?;
+    let console = crate::console::capture(workdir, outputs)?;
     phases.mark("spawn");
     let console_in = pipe::Sender::from_owned_fd(spawned.stdin)?;
     process.wait_for_socket(&sock_path).await?;
     phases.mark("api_ready");
-    Ok((process, console_in))
+    Ok((process, console_in, console))
 }
 
 #[cfg(test)]

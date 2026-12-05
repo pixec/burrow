@@ -40,6 +40,13 @@ impl VmmProcess {
         }
     }
 
+    /// Reads the console from `workdir` from now on.
+    pub(crate) fn move_console(&mut self, workdir: &Path) {
+        if let Output::Console(dir) = &mut self.output {
+            *dir = workdir.to_path_buf();
+        }
+    }
+
     /// Waits for the VMM to accept on `socket`. Accepting, not merely
     /// present: the socket file appears at bind, before the VMM listens, and
     /// an API call in that gap is refused and fails the boot or restore it

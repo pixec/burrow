@@ -494,6 +494,24 @@ impl Vm {
         dispatch!(self, vm => vm.set_disk_io(disk_io).await)
     }
 
+    /// Hands a Firecracker VM loaded to wait paused to sandbox `vm_id`, whose
+    /// working directory its own was just renamed to. Returns false, and
+    /// leaves the VM as it is, under any other backend.
+    pub fn move_to(
+        &mut self,
+        workdir: std::path::PathBuf,
+        vm_id: String,
+        seal: Option<sealed::Sealer>,
+    ) -> bool {
+        match self {
+            Vm::Firecracker(vm) => {
+                vm.move_to(workdir, vm_id, seal);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Moves the running VMM's CPU and IO limits.
     pub fn set_limits(&self, limits: &Limits) -> Result<()> {
         let Some(process) = self.process() else {

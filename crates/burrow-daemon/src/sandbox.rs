@@ -3933,6 +3933,7 @@ pub struct SandboxManager {
     cpu_admission: Arc<Mutex<()>>,
     /// Root disks made ahead of creates, where the filesystem cannot clone.
     spares: crate::rootdisk::Spares,
+    standbys: Arc<crate::standby::Standbys>,
     resizer: Arc<crate::resizer::Resizer>,
     /// Ids claimed by a create that has not finished provisioning. Held so a
     /// duplicate create is refused during the seconds a VM takes to build,
@@ -4316,6 +4317,7 @@ impl SandboxManager {
                 config.data_dir.join("spares"),
                 config.upgrade_for(burrow_vmm::GuestOs::Linux).cloned(),
             ),
+            standbys: Default::default(),
             resizer: Default::default(),
             cold_boots: Arc::new(crate::coldboot::ColdBoots::new(
                 config.cold_boots,
@@ -5681,6 +5683,9 @@ impl SandboxManager {
     /// Called on shutdown. Without it, stopping the daemon destroys every
     /// sandbox on the node; with it, a restart is a pause and a resume.
     pub async fn suspend_all(&self) {
+        for standby in self.standbys.drain() {
+            self.discard_standby(standby).await;
+        }
         let sandboxes: Vec<_> = self.sandboxes.lock().await.values().cloned().collect();
         let mut suspended = 0;
         for sandbox in sandboxes {
@@ -9991,6 +9996,22 @@ impl SandboxManager {
         });
         let from_warm = warm.is_some();
         phases.mark("warm_find");
+        let is_standby_fit = hypervisor == Hypervisor::Firecracker
+            && !crate::macnode::is_macos(guest_os)
+            && !environment.tpm
+            && crate::volume::block_mounts(&policy.volumes)
+                .next()
+                .is_none();
+        let standby = match warm
+            .as_ref()
+            .filter(|warm| is_standby_fit && warm.shape.disk_mib == wanted.disk_mib)
+        {
+            Some(snapshot) => self.take_standby(snapshot, &id, &workdir).await,
+            None => None,
+        };
+        if standby.is_some() {
+            phases.mark("standby");
+        }
         // Before the lease, tap and disk, so a boot waiting its turn holds none.
         if !from_warm {
             match self.cold_boots.admit(&id).await {
@@ -10003,9 +10024,12 @@ impl SandboxManager {
         // Networking: a private /30 on a dedicated tap. The guest configures
         // itself from the kernel command line, so no DHCP client is needed.
         // The address is taken first because the tap is named after it.
-        let lease = match self.allocate_lease(&id).await {
-            Ok(lease) => lease,
-            Err(err) => return Err(guard.fail(err).await),
+        let lease = match &standby {
+            Some(standby) => standby.lease,
+            None => match self.allocate_lease(&id).await {
+                Ok(lease) => lease,
+                Err(err) => return Err(guard.fail(err).await),
+            },
         };
         phases.mark("ipam");
 
@@ -10059,7 +10083,7 @@ impl SandboxManager {
         // slower, not wrong, and is a far better answer than failing the
         // create.
         let mut is_warm = from_warm;
-        if let Some(snapshot) = &warm {
+        if let Some(snapshot) = warm.as_ref().filter(|_| standby.is_none()) {
             let mut linked = burrow_vmm::Phases::start();
             match crate::warm::link_warm(&templates_dir, &template, snapshot, &workdir, &mut linked)
                 .await
@@ -10093,7 +10117,72 @@ impl SandboxManager {
         tracing::Span::current().record("from_warm", is_warm);
 
         let mut is_learning = false;
-        let started_vm = if is_warm && !is_macos {
+        let started_vm = if let Some(standby) = standby {
+            // Everything but this sandbox's own was made for the standby:
+            // what is left is its key, its limits, its rules and running it.
+            is_learning = standby.is_learning;
+            let mut vm = standby.vm;
+            let mut spec = spec_for(true);
+            if tokio::fs::try_exists(workdir.join(crate::warm::PREFETCH_PLAN))
+                .await
+                .unwrap_or(false)
+            {
+                spec.restore.memory.prefetch = Some(crate::warm::PREFETCH_PLAN.to_string());
+            }
+            let boot_spec = spec.clone();
+            guard.tap = Some(tap_name.clone());
+            let owner = self.config.jail_owner(hypervisor, lease.block);
+            let bound = async {
+                crate::keys::installed().prepare(&id, &mut spec).await?;
+                if spec.seal.is_some() {
+                    let size_mib = u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64;
+                    burrow_vmm::scratch::mount(&workdir, owner, size_mib).map_err(|err| {
+                        Status::internal(format!("mounting the snapshot scratch: {err}"))
+                    })?;
+                }
+                vm.move_to(workdir.clone(), id.clone(), spec.seal.clone());
+                if spec.cgroup_root.is_some() {
+                    vm.set_limits(&spec.limits.uncapped())
+                        .map_err(|err| Status::internal(format!("limiting the vm: {err}")))?;
+                }
+                if let Some(net) = &spec.devices.net {
+                    vm.set_bandwidth(&net.bandwidth)
+                        .await
+                        .map_err(|err| Status::internal(format!("limiting the nic: {err}")))?;
+                }
+                vm.set_disk_io(&spec.devices.disk_io)
+                    .await
+                    .map_err(|err| Status::internal(format!("limiting the drives: {err}")))?;
+                vm.resume()
+                    .await
+                    .map_err(|err| Status::internal(format!("resuming the standby: {err}")))
+            };
+            let ruled = Ruled {
+                id: id.clone(),
+                tap: tap_name.clone(),
+                lease,
+                hypervisor,
+                record: common::Sandbox {
+                    id: id.clone(),
+                    state: common::SandboxState::Running as i32,
+                    policy: Some(policy.clone()),
+                    guest_ip: lease.guest_ip.to_string(),
+                    ..Default::default()
+                },
+            };
+            let ((bound, bind_ms), (rules, rules_ms)) =
+                tokio::join!(timed(bound), timed(self.rule_ahead(ruled)));
+            phases.mark("stage");
+            phases.add("bind", bind_ms);
+            phases.add("rules", rules_ms);
+            match bound.and(rules) {
+                Ok(()) => Ok((vm, boot_spec, Default::default())),
+                Err(err) => {
+                    guard.vm = Some(vm);
+                    return Err(guard.fail(err).await);
+                }
+            }
+        } else if is_warm && !is_macos {
             // Everything but the disk is linked and handed to the jail first,
             // so the VMM starts while the disk is copied and the tap is made:
             // nothing reads the disk before the snapshot loads, and nothing is
@@ -10343,6 +10432,9 @@ impl SandboxManager {
                 }
                 if let Some(snapshot) = warm.as_ref().filter(|_| is_learning) {
                     learn_behind(snapshot.dir.clone(), workdir.clone(), hypervisor);
+                }
+                if let Some(snapshot) = warm.as_ref().filter(|_| from_warm && is_standby_fit) {
+                    self.standby_behind(&template, snapshot, &environment, guest_os);
                 }
                 (boot_spec, deferred)
             }
@@ -10649,6 +10741,223 @@ impl SandboxManager {
         }
         phases.mark("record");
         Ok((sandbox, disk, from_warm))
+    }
+
+    /// Takes the standby of `snapshot` for sandbox `id`, renaming its jail to
+    /// `workdir` and handing it the standby's lease. A standby of an older
+    /// snapshot, or one that cannot be handed over, is torn down and the
+    /// create goes on without.
+    async fn take_standby(
+        &self,
+        snapshot: &crate::warm::Warm,
+        id: &str,
+        workdir: &Path,
+    ) -> Option<crate::standby::Standby> {
+        use std::os::unix::fs::MetadataExt as _;
+        let memory = snapshot.hypervisor.layout().memory?;
+        let inode = tokio::fs::metadata(snapshot.dir.join(memory))
+            .await
+            .ok()?
+            .ino();
+        let mut standby = self.standbys.take(&snapshot.dir)?;
+        if standby.memory != inode {
+            let manager = self.clone();
+            tokio::spawn(async move { manager.discard_standby(standby).await });
+            return None;
+        }
+        let ipam = self.ipam().await.ok()?;
+        if ipam.transfer(&standby.id, id).is_none() {
+            self.discard_standby(standby).await;
+            return None;
+        }
+        let (from, to) = (
+            self.config.tree_of(&standby.workdir).to_path_buf(),
+            self.config.tree_of(workdir).to_path_buf(),
+        );
+        let _ = tokio::fs::remove_dir_all(&to).await;
+        if let Err(err) = tokio::fs::rename(&from, &to).await {
+            tracing::warn!(sandbox = id, %err, "could not take over a standby");
+            ipam.transfer(id, &standby.id);
+            self.discard_standby(standby).await;
+            return None;
+        }
+        standby.workdir = workdir.to_path_buf();
+        Some(standby)
+    }
+
+    /// Makes a standby of `snapshot` behind the create that just restored
+    /// it, for the next create of it to take, unless it has one.
+    fn standby_behind(
+        &self,
+        template: &str,
+        snapshot: &crate::warm::Warm,
+        environment: &crate::oci::ImageEnvironment,
+        guest_os: burrow_vmm::GuestOs,
+    ) {
+        if !self.standbys.claim(&snapshot.dir) {
+            return;
+        }
+        let (manager, template, snapshot, environment) = (
+            self.clone(),
+            template.to_string(),
+            snapshot.clone(),
+            environment.clone(),
+        );
+        tokio::spawn(async move {
+            // Clear of the create's own handshake and first exec, which it
+            // would otherwise contend with for the host.
+            tokio::time::sleep(crate::standby::SETTLE).await;
+            let made = manager
+                .make_standby(&template, &snapshot, &environment, guest_os)
+                .await;
+            let made = match made {
+                Ok(standby) => Some(standby),
+                Err(err) => {
+                    tracing::debug!(template, err = err.message(), "no standby made");
+                    None
+                }
+            };
+            let id = made.as_ref().map(|standby| standby.id.clone());
+            manager.standbys.made(&snapshot.dir, made);
+            if let Some(id) = id {
+                tokio::time::sleep(crate::standby::IDLE).await;
+                if let Some(standby) = manager.standbys.expire(&id) {
+                    manager.discard_standby(standby).await;
+                }
+            }
+        });
+    }
+
+    /// Restores `snapshot` into a jail, tap and lease of its own, paused.
+    async fn make_standby(
+        &self,
+        template: &str,
+        snapshot: &crate::warm::Warm,
+        environment: &crate::oci::ImageEnvironment,
+        guest_os: burrow_vmm::GuestOs,
+    ) -> Result<crate::standby::Standby, Status> {
+        use std::os::unix::fs::MetadataExt as _;
+        let began = std::time::Instant::now();
+        let hypervisor = snapshot.hypervisor;
+        let id = format!(
+            "{}{}",
+            crate::standby::PREFIX,
+            &uuid::Uuid::new_v4().simple().to_string()[..16]
+        );
+        let lease = self.allocate_lease(&id).await?;
+        let workdir = self.config.sandbox_dir(&id, hypervisor);
+        let tap_name = tap::tap_name(&lease);
+        let is_learning = crate::warm::is_learning(&snapshot.dir).await;
+        let made = async {
+            let memory = hypervisor
+                .layout()
+                .memory
+                .ok_or_else(|| Status::internal("a standby needs a memory file"))?;
+            let inode = tokio::fs::metadata(snapshot.dir.join(memory))
+                .await
+                .map_err(|err| Status::internal(format!("reading the warm snapshot: {err}")))?
+                .ino();
+            let io = |err: std::io::Error| Status::internal(format!("staging a standby: {err}"));
+            let mut phases = burrow_vmm::Phases::start();
+            let templates_dir = self.config.builds_dir();
+            crate::warm::link_warm(&templates_dir, template, snapshot, &workdir, &mut phases)
+                .await
+                .map_err(io)?;
+            self.finish_workdir(&workdir, hypervisor, lease.block, true, &[], &[])
+                .await?;
+            crate::warm::clone_warm_disk(snapshot, &workdir, &mut phases)
+                .await
+                .map_err(io)?;
+            if let Some((uid, gid)) = self.config.jail_owner(hypervisor, lease.block) {
+                use std::os::unix::fs::PermissionsExt as _;
+                let disk = workdir.join(crate::rootdisk::ROOT_DISK);
+                std::os::unix::fs::chown(&disk, Some(uid), Some(gid)).map_err(io)?;
+                std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))
+                    .map_err(io)?;
+            }
+            tap::create(&lease, hypervisor.capabilities().is_tap_multi_queue)
+                .await
+                .map_err(|err| Status::internal(format!("tap setup: {err}")))?;
+            let mut resources = common::ResourcePolicy {
+                vcpus: snapshot.shape.vcpus,
+                mem_mib: snapshot.shape.mem_mib,
+                disk_mib: snapshot.shape.disk_mib,
+                max_mem_mib: snapshot.shape.max_mem_mib,
+                ..Default::default()
+            };
+            pin_boot_memory(&mut resources, hypervisor, guest_os)?;
+            let mut spec = crate::spec::sandbox(
+                &self.config,
+                &crate::spec::Guest {
+                    id: &id,
+                    workdir: &workdir,
+                    hypervisor,
+                    guest_os,
+                    lease: &lease,
+                    tap: &tap_name,
+                },
+                &crate::spec::Sandbox {
+                    resources: &resources,
+                    volumes: &[],
+                    systemd: environment.booted_systemd(),
+                    is_console_verbose: false,
+                    is_tpm: false,
+                    display: environment.display,
+                    bandwidth: crate::bandwidth::of(None),
+                    disk_io: crate::diskio::of(None),
+                },
+            );
+            if tokio::fs::try_exists(workdir.join(crate::warm::PREFETCH_PLAN))
+                .await
+                .unwrap_or(false)
+            {
+                spec.restore.memory.prefetch = Some(crate::warm::PREFETCH_PLAN.to_string());
+            }
+            if is_learning {
+                spec.restore.memory.record_early = Some(crate::warm::EARLY_SET.to_string());
+            }
+            crate::keys::installed().open_chain(&mut spec).await?;
+            let vm = Vm::launch(spec)
+                .await
+                .map_err(|err| Status::internal(format!("starting a standby: {err}")))?
+                .load(false)
+                .await
+                .map_err(|err| Status::internal(format!("restoring a standby: {err}")))?;
+            Ok::<_, Status>((vm, inode))
+        }
+        .await;
+        match made {
+            Ok((vm, memory)) => {
+                tracing::debug!(
+                    standby = id,
+                    took_ms = began.elapsed().as_millis() as u64,
+                    "standby ready"
+                );
+                Ok(crate::standby::Standby {
+                    id,
+                    lease,
+                    tap: tap_name,
+                    workdir,
+                    vm,
+                    memory,
+                    is_learning,
+                })
+            }
+            Err(err) => {
+                tap::delete(&tap_name).await;
+                self.release_lease(&id).await;
+                let _ = self.config.remove_workdir(&workdir).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Tears down a standby no create took.
+    async fn discard_standby(&self, standby: crate::standby::Standby) {
+        let _ = standby.vm.kill().await;
+        tap::delete(&standby.tap).await;
+        self.release_lease(&standby.id).await;
+        let _ = self.config.remove_workdir(&standby.workdir).await;
     }
 
     /// Hard-links a sandbox's volumes into its working directory and hands

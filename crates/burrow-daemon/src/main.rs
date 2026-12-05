@@ -51,6 +51,7 @@ mod slots;
 mod snapshot;
 mod spec;
 mod staged;
+mod standby;
 mod template;
 mod tpm;
 mod volstore;

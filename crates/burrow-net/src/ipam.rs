@@ -482,6 +482,18 @@ impl Ipam {
         Ok(self.pool.lease(block))
     }
 
+    /// Hands the lease `from` holds to `to`, which holds none. Returns the
+    /// lease, or `None` when `from` holds none or `to` already does.
+    pub fn transfer(&self, from: &str, to: &str) -> Option<Lease> {
+        let mut allocated = self.allocated.lock().unwrap();
+        if allocated.contains_key(to) {
+            return None;
+        }
+        let block = allocated.remove(from)?;
+        allocated.insert(to.to_string(), block);
+        Some(self.pool.lease(block))
+    }
+
     pub fn release(&self, sandbox_id: &str) {
         self.allocated.lock().unwrap().remove(sandbox_id);
     }
@@ -558,6 +570,18 @@ mod tests {
         let other = ipam.allocate("sbx_b").unwrap();
         assert_ne!(lease.guest_ip6(), other.guest_ip6());
         assert_ne!(lease.host_ip6(), other.host_ip6());
+    }
+
+    #[test]
+    fn a_transferred_lease_is_the_new_holders_alone() {
+        let ipam = Ipam::for_node(AddressPool::default(), 0).unwrap();
+        let lease = ipam.allocate("standby-1").unwrap();
+        ipam.allocate("sbx_held").unwrap();
+        assert!(ipam.transfer("standby-1", "sbx_held").is_none());
+        assert_eq!(ipam.transfer("standby-1", "sbx_a"), Some(lease));
+        assert_eq!(ipam.get("sbx_a"), Some(lease));
+        assert!(ipam.get("standby-1").is_none());
+        assert!(ipam.transfer("standby-1", "sbx_b").is_none());
     }
 
     #[test]

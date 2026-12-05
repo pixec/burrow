@@ -17,9 +17,17 @@ pub const MAX_BYTES: u64 = 1 << 20;
 /// The tasks copying a VMM's output into its console log.
 pub struct Capture {
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The working directory the log is in, which a VM taken over by
+    /// another sandbox moves.
+    dir: std::sync::Arc<std::sync::Mutex<PathBuf>>,
 }
 
 impl Capture {
+    /// Rolls the log over in `workdir` from now on.
+    pub fn move_to(&self, workdir: &Path) {
+        *self.dir.lock().unwrap() = workdir.to_path_buf();
+    }
+
     /// Stops copying, for a source that never closes on its own.
     pub fn abort(&self) {
         for task in &self.tasks {
@@ -42,9 +50,9 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let path = workdir.join(LOG);
-    let rotated = workdir.join(ROTATED);
-    let _ = std::fs::remove_file(&rotated);
+    let _ = std::fs::remove_file(workdir.join(ROTATED));
     let file = private_log(&path)?;
+    let dir = std::sync::Arc::new(std::sync::Mutex::new(workdir.to_path_buf()));
     let (chunks, mut received) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let mut tasks = Vec::new();
     for mut source in sources {
@@ -59,13 +67,16 @@ where
         }));
     }
     drop(chunks);
+    let rolled = std::sync::Arc::clone(&dir);
     tasks.push(tokio::spawn(async move {
         let mut file = tokio::fs::File::from_std(file);
         let mut size = 0u64;
         while let Some(chunk) = received.recv().await {
             if size > 0 && size + chunk.len() as u64 > MAX_BYTES {
                 let _ = file.flush().await;
-                match roll_over(&path, &rotated).await {
+                let workdir = rolled.lock().unwrap().clone();
+                let path = workdir.join(LOG);
+                match roll_over(&path, &workdir.join(ROTATED)).await {
                     Ok(fresh) => (file, size) = (fresh, 0),
                     Err(err) => {
                         tracing::warn!(path = %path.display(), %err, "could not roll the console log over");
@@ -81,7 +92,7 @@ where
             size += chunk.len() as u64;
         }
     }));
-    Ok(Capture { tasks })
+    Ok(Capture { tasks, dir })
 }
 
 async fn roll_over(path: &PathBuf, rotated: &PathBuf) -> std::io::Result<tokio::fs::File> {

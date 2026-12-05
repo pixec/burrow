@@ -138,6 +138,7 @@ pub struct MicroVm {
     phases: crate::Phases,
     /// Where the VMM writes its metrics, read for the NIC limiters' counts.
     metrics: metrics::MetricsPipe,
+    console: crate::console::Capture,
     /// Serves this VM's page faults when restored with lazy memory. Dropped
     /// only after the VMM is gone, because a live guest whose faults stop being
     /// answered hangs instead of failing.
@@ -160,7 +161,12 @@ async fn spawn(
     spec: &MachineSpec,
     config: &FirecrackerConfig,
     phases: &mut crate::Phases,
-) -> Result<(VmmProcess, pipe::Sender, metrics::MetricsPipe)> {
+) -> Result<(
+    VmmProcess,
+    pipe::Sender,
+    metrics::MetricsPipe,
+    crate::console::Capture,
+)> {
     let cgroup = Cgroup::for_vm(
         spec.cgroup_root.as_deref(),
         &spec.vm_id,
@@ -182,7 +188,7 @@ async fn spawn(
         &spec.workdir,
         config.jail.as_ref().map(|jail| (jail.uid, jail.gid)),
     )?;
-    let (mut process, console_in) = process::spawn(
+    let (mut process, console_in, console) = process::spawn(
         &config.bin,
         &spec.vm_id,
         &spec.workdir,
@@ -200,7 +206,7 @@ async fn spawn(
         let _ = process.kill().await;
         return Err(err);
     }
-    Ok((process, console_in, metrics))
+    Ok((process, console_in, metrics, console))
 }
 
 impl MicroVm {
@@ -212,7 +218,7 @@ impl MicroVm {
         if spec.devices.is_vsock_enabled {
             crate::guest::clear_stale_sockets(&spec.workdir).await?;
         }
-        let (process, console_in, metrics) = spawn(&spec, &config, &mut phases).await?;
+        let (process, console_in, metrics, console) = spawn(&spec, &config, &mut phases).await?;
         let api = FcApi::new(spec.workdir.join(API_SOCK));
 
         // Configure, then start. Any failure here kills the VMM so we never
@@ -226,6 +232,7 @@ impl MicroVm {
             boot_latency: Duration::ZERO,
             phases,
             metrics,
+            console,
             #[cfg(target_os = "linux")]
             memory: None,
         };
@@ -569,7 +576,7 @@ impl MicroVm {
             crate::guest::clear_stale_sockets(&spec.workdir).await?;
         }
         phases.mark("sockets");
-        let (process, console_in, metrics) = spawn(&spec, &config, &mut phases).await?;
+        let (process, console_in, metrics, console) = spawn(&spec, &config, &mut phases).await?;
         let api = FcApi::new(spec.workdir.join(API_SOCK));
         Ok(Self {
             process,
@@ -580,6 +587,7 @@ impl MicroVm {
             boot_latency: start.elapsed(),
             phases,
             metrics,
+            console,
             #[cfg(target_os = "linux")]
             memory: None,
         })
@@ -651,8 +659,10 @@ impl MicroVm {
                 }
             )));
         }
+        // A VM loaded to wait paused is restored, for its handler, once it
+        // runs: its first moments are the ones after the resume.
         #[cfg(target_os = "linux")]
-        if let Some(memory) = &self.memory {
+        if let Some(memory) = self.memory.as_ref().filter(|_| resume) {
             memory.restored();
         }
         let limited = async {
@@ -684,6 +694,26 @@ impl MicroVm {
             "microvm restored from snapshot"
         );
         Ok(self)
+    }
+
+    /// Hands this VM to sandbox `vm_id`, whose working directory its own was
+    /// just renamed to, with its key for the snapshots the VM writes.
+    pub fn move_to(
+        &mut self,
+        workdir: PathBuf,
+        vm_id: String,
+        seal: Option<crate::sealed::Sealer>,
+    ) {
+        self.api = FcApi::new(workdir.join(API_SOCK));
+        self.process.move_console(&workdir);
+        self.console.move_to(&workdir);
+        #[cfg(target_os = "linux")]
+        if let Some(memory) = &mut self.memory {
+            memory.move_to(&workdir);
+        }
+        self.spec.workdir = workdir;
+        self.spec.vm_id = vm_id;
+        self.spec.seal = seal;
     }
 
     /// Stops a VMM from [`Self::launch`] that will not be loaded.
@@ -833,7 +863,12 @@ impl Machine for MicroVm {
     }
 
     async fn resume(&self) -> Result<()> {
-        self.api.set_vm_state(VmState::Resumed).await
+        self.api.set_vm_state(VmState::Resumed).await?;
+        #[cfg(target_os = "linux")]
+        if let Some(memory) = &self.memory {
+            memory.restored();
+        }
+        Ok(())
     }
 
     async fn snapshot(&self) -> Result<()> {
