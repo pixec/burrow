@@ -10092,6 +10092,7 @@ impl SandboxManager {
         }
         tracing::Span::current().record("from_warm", is_warm);
 
+        let mut is_learning = false;
         let started_vm = if is_warm && !is_macos {
             // Everything but the disk is linked and handed to the jail first,
             // so the VMM starts while the disk is copied and the tap is made:
@@ -10124,10 +10125,15 @@ impl SandboxManager {
             }
             let boot_spec = spec.clone();
             record_working_set(&mut spec, self.config.object_store.is_some());
+            let snapshot = warm.as_ref().expect("a warm create has its snapshot");
+            is_learning = capabilities.is_lazy_memory_supported
+                && crate::warm::is_learning(&snapshot.dir).await;
+            if is_learning {
+                spec.restore.memory.record_early = Some(crate::warm::EARLY_SET.to_string());
+            }
             // A disk grown under the restored guest has the guest grow its
             // filesystem, which a low request rate would stretch past the
             // agent timeout, so the drives start unlimited as on a cold boot.
-            let snapshot = warm.as_ref().expect("a warm create has its snapshot");
             let deferred = match snapshot.shape.disk_mib < wanted.disk_mib {
                 true => crate::diskio::defer(&mut spec),
                 false => Default::default(),
@@ -10334,6 +10340,9 @@ impl SandboxManager {
                 guard.vm = Some(vm);
                 if from_warm {
                     self.restored_warm(&workdir, hypervisor);
+                }
+                if let Some(snapshot) = warm.as_ref().filter(|_| is_learning) {
+                    learn_behind(snapshot.dir.clone(), workdir.clone(), hypervisor);
                 }
                 (boot_spec, deferred)
             }
@@ -14574,6 +14583,18 @@ impl SandboxManager {
         );
         Ok(())
     }
+}
+
+/// Folds what a warm-created guest faults on in its first moments into its
+/// snapshot's plan, once they are over.
+fn learn_behind(dir: PathBuf, workdir: PathBuf, hypervisor: Hypervisor) {
+    tokio::spawn(async move {
+        tokio::time::sleep(burrow_vmm::EARLY_WINDOW + std::time::Duration::from_secs(1)).await;
+        match crate::warm::learn(&dir, &workdir, hypervisor).await {
+            Ok(added) => tracing::debug!(dir = %dir.display(), added, "prefetch plan learned"),
+            Err(err) => tracing::debug!(dir = %dir.display(), %err, "prefetch plan not learned"),
+        }
+    });
 }
 
 /// Has the page-fault handler record what the guest touches, for a sandbox

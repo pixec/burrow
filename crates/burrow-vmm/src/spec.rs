@@ -220,6 +220,10 @@ pub struct RestoreSpec {
     pub memory: RestoreMemory,
 }
 
+/// How long after a restore the faults a guest takes are its early working
+/// set: what it reaches for on the way to its first commands.
+pub const EARLY_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How restored memory is served. Honoured only where
 /// [`Capabilities::is_lazy_memory_supported`].
 #[derive(Debug, Clone, Default)]
@@ -238,6 +242,9 @@ pub struct RestoreMemory {
     /// Where to record the pages this VM faults on, relative to the working
     /// directory. Set only when profiling a snapshot.
     pub record_prefetch: Option<String>,
+    /// Where to record the pages this VM faults on in its first moments,
+    /// in the order it first did, relative to the working directory.
+    pub record_early: Option<String>,
     /// Where the base of `chain` is still being filled in from. Forces the
     /// page-fault handler on, since the kernel would map the holes as zeroes.
     pub source: Option<MemorySource>,

@@ -55,7 +55,7 @@ use machine::Machine;
 pub use memfile::{data_extents, merge_chain};
 pub use spec::{
     Backend, Boot, ConsoleSpec, CpuSpec, DISPLAY_OVERHEAD_MIB, Devices, DisplaySpec, DriveSpec,
-    MachineSpec, MemorySpec, NetSpec, RestoreMemory, RestoreSpec, TpmSpec,
+    EARLY_WINDOW, MachineSpec, MemorySpec, NetSpec, RestoreMemory, RestoreSpec, TpmSpec,
 };
 #[cfg(target_os = "macos")]
 pub use vz::{MacOsBoot, Requirements, VzConfig};

@@ -684,6 +684,10 @@ pub struct MemoryPlan {
     /// Where to write the offsets this VM faults on, to become a future
     /// prefetch plan.
     pub record_to: Option<PathBuf>,
+    /// Where to write the offsets this VM faults on in its first
+    /// [`crate::EARLY_WINDOW`], in the order it first did, once the window
+    /// closes.
+    pub record_early_to: Option<PathBuf>,
     /// Where the oldest layer is still being filled in from.
     pub base_source: Option<Arc<dyn super::PageSource>>,
     /// The data keys of the owners of the sealed files in `chain`.
@@ -732,12 +736,9 @@ fn write_plan(path: &Path, offsets: &[u64]) -> io::Result<()> {
     std::fs::rename(&temp, path)
 }
 
-/// Populates the pages a plan names, before the guest is running.
-///
-/// This is the whole point of recording: a restored guest otherwise takes
-/// thousands of individual faults, each one a stalled vCPU and a round trip
-/// into this process. Filling them in one pass turns that into a sequential
-/// copy. With huge pages on, their blocks are filled once the handler is idle.
+/// Populates the pages `offsets` names, sorted, skipping any not there to
+/// fill. With huge pages on, their blocks are filled once the handler is
+/// idle.
 fn prefetch(
     fd: RawFd,
     regions: &[RegionMapping],
@@ -746,15 +747,6 @@ fn prefetch(
     served: &Served,
     offsets: &[u64],
 ) -> usize {
-    // A base still arriving is asked for the whole plan in one go, so its
-    // pages come in parallel rather than one blocking fetch per offset below.
-    if let (Some(source), Some(region)) = (
-        layers.first().and_then(|layer| layer.source.as_ref()),
-        regions.first(),
-    ) && let Err(err) = source.ensure_all(offsets, region.page_size as u64)
-    {
-        tracing::warn!(%err, "could not fetch the prefetch plan's pages ahead of the guest");
-    }
     let mut filled = 0;
     let mut at = 0;
     while at < offsets.len() {
@@ -800,6 +792,71 @@ fn prefetch(
         at = end;
     }
     filled
+}
+
+/// Pages filled at a time while the handler has nothing else to do, few
+/// enough that a fault arriving meanwhile waits on no more than a few runs.
+const PREFETCH_BATCH: usize = 64;
+
+/// A plan's pages, filled in the order they were recorded whenever no fault
+/// is waiting, so the guest finds them in place before it reaches for them.
+///
+/// This is the whole point of recording: a restored guest otherwise takes
+/// each of them as a fault, a stalled vCPU and a round trip into this
+/// process. Faults come first, so the plan never holds the guest up.
+struct Prefetch {
+    offsets: Vec<u64>,
+    next: usize,
+    filled: usize,
+    started: Instant,
+    took: Option<Duration>,
+}
+
+impl Prefetch {
+    fn new(offsets: Vec<u64>) -> Self {
+        Self {
+            offsets,
+            next: 0,
+            filled: 0,
+            started: Instant::now(),
+            took: None,
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.next < self.offsets.len()
+    }
+
+    /// Fills the next batch of the plan, in runs.
+    fn step(
+        &mut self,
+        fd: RawFd,
+        regions: &[RegionMapping],
+        layers: &[Layer],
+        blocks: Option<&mut Blocks>,
+        served: &Served,
+    ) {
+        let end = (self.next + PREFETCH_BATCH).min(self.offsets.len());
+        let mut batch = self.offsets[self.next..end].to_vec();
+        self.next = end;
+        batch.sort_unstable();
+        batch.dedup();
+        {
+            let served = served.lock().unwrap();
+            batch.retain(|offset| !served.contains(offset / memfile::PAGE));
+        }
+        self.filled += prefetch(fd, regions, layers, blocks, served, &batch);
+        if !self.is_pending() {
+            let took = self.started.elapsed();
+            self.took = Some(took);
+            tracing::debug!(
+                pages = self.filled,
+                of = self.offsets.len(),
+                took_ms = took.as_millis() as u64,
+                "prefetched guest memory"
+            );
+        }
+    }
 }
 
 /// Serves page faults for one restored VM.
@@ -890,6 +947,12 @@ impl UffdBackend {
         })
     }
 
+    /// Removes the socket from `workdir` when the handler stops, the VM's
+    /// directory having moved there.
+    pub fn move_to(&mut self, workdir: &Path) {
+        self.socket_path = workdir.join(UFFD_SOCK);
+    }
+
     /// Tells the handler the VM is restored, so it may fill blocks.
     pub fn restored(&self) {
         self.stop.restored();
@@ -957,30 +1020,27 @@ fn serve(
         "serving guest memory lazily"
     );
 
-    // Before the guest is unpaused, not while it runs: a page filled here is
-    // a fault the guest never takes.
-    if let Some(path) = &plan.prefetch {
-        let offsets = read_plan(path);
-        if !offsets.is_empty() {
-            let started = Instant::now();
-            let filled = prefetch(
-                uffd.as_raw_fd(),
-                &regions,
-                &layers,
-                blocks.as_mut(),
-                served,
-                &offsets,
-            );
-            tracing::debug!(
-                pages = filled,
-                of = offsets.len(),
-                took_ms = started.elapsed().as_millis() as u64,
-                "prefetched guest memory"
-            );
-        }
+    // Fetched from the store all at once on a thread of its own, so its
+    // pages come in parallel while faults are answered, rather than one
+    // blocking fetch per run of the plan.
+    let offsets = plan.prefetch.as_deref().map(read_plan).unwrap_or_default();
+    if let (Some(source), Some(region)) = (
+        layers.first().and_then(|layer| layer.source.clone()),
+        regions.first(),
+    ) && !offsets.is_empty()
+    {
+        let (offsets, page_size) = (offsets.clone(), region.page_size as u64);
+        std::thread::spawn(move || {
+            if let Err(err) = source.ensure_all(&offsets, page_size) {
+                tracing::warn!(%err, "could not fetch the prefetch plan's pages ahead of the guest");
+            }
+        });
     }
-
-    let mut recorder = Recorder::default();
+    let mut prefetch = Prefetch::new(offsets);
+    let mut recorder = Recorder {
+        early_to: plan.record_early_to.clone(),
+        ..Default::default()
+    };
     handle_faults(
         &uffd,
         &regions,
@@ -988,19 +1048,18 @@ fn serve(
         served,
         stop,
         blocks.as_mut(),
+        &mut prefetch,
         &mut recorder,
     )?;
     if !recorder.is_early_closed {
-        recorder.close_early();
+        recorder.close_early(&prefetch);
     }
 
     if let Some(path) = &plan.record_to {
-        let mut offsets = recorder.order;
-        offsets.sort_unstable();
-        if let Err(err) = write_plan(path, &offsets) {
+        if let Err(err) = write_plan(path, &recorder.order) {
             tracing::warn!(path = %path.display(), %err, "could not write the prefetch plan");
         } else {
-            tracing::info!(pages = offsets.len(), path = %path.display(), "recorded a prefetch plan");
+            tracing::info!(pages = recorder.order.len(), path = %path.display(), "recorded a prefetch plan");
         }
     }
     Ok(())
@@ -1083,14 +1142,11 @@ fn receive_layout(stream: &UnixStream) -> io::Result<(Vec<RegionMapping>, OwnedF
     )))
 }
 
-/// How long after a restore the faults a guest takes are its early working
-/// set: what it reaches for on the way to its first commands.
-pub const EARLY_WINDOW: Duration = Duration::from_secs(5);
-
 /// The pages a VM faulted on, in the order it first did, and what answering
 /// its faults cost.
 #[derive(Default)]
 struct Recorder {
+    early_to: Option<PathBuf>,
     order: Vec<u64>,
     seen: std::collections::HashSet<u64>,
     faults: u64,
@@ -1116,21 +1172,30 @@ impl Recorder {
     fn early_deadline(&self) -> Option<Instant> {
         self.restored_at
             .filter(|_| !self.is_early_closed)
-            .map(|at| at + EARLY_WINDOW)
+            .map(|at| at + crate::EARLY_WINDOW)
     }
 
-    fn close_early(&mut self) {
+    /// Ends the early window, writing what the guest faulted on in it.
+    fn close_early(&mut self, prefetch: &Prefetch) {
         self.is_early_closed = true;
         tracing::debug!(
             faults = self.faults,
             pages = self.order.len(),
             serving_us = self.serving.as_micros() as u64,
+            prefetched = prefetch.filled,
+            prefetch_ms = prefetch.took.map(|took| took.as_millis() as u64),
             "early working set"
         );
+        if let Some(path) = &self.early_to
+            && let Err(err) = write_plan(path, &self.order)
+        {
+            tracing::warn!(path = %path.display(), %err, "could not write the early working set");
+        }
     }
 }
 
 /// The fault-serving loop. Returns when Firecracker closes the descriptor.
+#[allow(clippy::too_many_arguments)]
 fn handle_faults(
     uffd: &OwnedFd,
     regions: &[RegionMapping],
@@ -1138,6 +1203,7 @@ fn handle_faults(
     served: &Served,
     stop: &Stop,
     mut blocks: Option<&mut Blocks>,
+    prefetch: &mut Prefetch,
     recorder: &mut Recorder,
 ) -> io::Result<()> {
     let fd = uffd.as_raw_fd();
@@ -1151,15 +1217,16 @@ fn handle_faults(
         }
         let now = Instant::now();
         if recorder.early_deadline().is_some_and(|at| now >= at) {
-            recorder.close_early();
+            recorder.close_early(prefetch);
         }
         // Firecracker makes the descriptor non-blocking, so a bare read spun
-        // a host core for as long as the guest ran. Waiting blocks are filled
-        // only while no fault is.
-        let is_filling = stop.is_restored()
-            && blocks
-                .as_deref()
-                .is_some_and(|blocks| !blocks.waiting.is_empty());
+        // a host core for as long as the guest ran. The plan and waiting
+        // blocks are filled only while no fault is.
+        let is_filling = prefetch.is_pending()
+            || stop.is_restored()
+                && blocks
+                    .as_deref()
+                    .is_some_and(|blocks| !blocks.waiting.is_empty());
         let timeout = match (is_filling, recorder.early_deadline()) {
             (true, _) => 0,
             (false, Some(at)) => {
@@ -1169,8 +1236,13 @@ fn handle_faults(
             (false, None) => -1,
         };
         if !stop.wait(fd, timeout)? {
-            if let Some(blocks) = blocks.as_deref_mut()
-                && !stop.is_set()
+            if stop.is_set() {
+                continue;
+            }
+            if prefetch.is_pending() {
+                prefetch.step(fd, regions, layers, blocks.as_deref_mut(), served);
+            } else if let Some(blocks) = blocks.as_deref_mut()
+                && stop.is_restored()
             {
                 blocks.fill_next(fd, regions, layers, served)?;
             }
@@ -1437,6 +1509,7 @@ mod tests {
                     &served,
                     &stop,
                     None,
+                    &mut Prefetch::new(Vec::new()),
                     &mut Recorder::default(),
                 )
             })
@@ -1706,6 +1779,7 @@ mod tests {
                             served,
                             stop,
                             blocks,
+                            &mut Prefetch::new(Vec::new()),
                             &mut recorder,
                         )
                         .map(|()| recorder.seen)

@@ -699,7 +699,8 @@ impl MicroVm {
         // A prefetch plan can only be served by the handler, so asking for one
         // is asking for lazy memory.
         let prefetching = self.spec.restore.memory.prefetch.is_some()
-            || self.spec.restore.memory.record_prefetch.is_some();
+            || self.spec.restore.memory.record_prefetch.is_some()
+            || self.spec.restore.memory.record_early.is_some();
         if !self.spec.restore.memory.is_lazy
             && !chained
             && !prefetching
@@ -736,6 +737,13 @@ impl MicroVm {
                     .restore
                     .memory
                     .record_prefetch
+                    .as_ref()
+                    .map(|name| self.spec.workdir.join(name)),
+                record_early_to: self
+                    .spec
+                    .restore
+                    .memory
+                    .record_early
                     .as_ref()
                     .map(|name| self.spec.workdir.join(name)),
                 base_source: self

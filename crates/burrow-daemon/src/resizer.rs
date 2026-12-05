@@ -107,6 +107,7 @@ impl Resizer {
         spec.restore.memory.chain.clear();
         spec.restore.memory.prefetch = None;
         spec.restore.memory.record_prefetch = None;
+        spec.restore.memory.record_early = None;
         spec.restore.memory.source = None;
         let result = run(spec, target_bytes, agent_timeout).await;
         let _ = tokio::fs::remove_file(&linked).await;

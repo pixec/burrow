@@ -143,6 +143,26 @@ pub fn shipped_agent(guest_os: burrow_vmm::GuestOs) -> String {
 /// snapshot is built and replayed on every create from it.
 pub const PREFETCH_PLAN: &str = "prefetch.bin";
 
+/// What a create from a warm snapshot faulted on in its first moments, in
+/// the order it did, which [`learn`] folds into the snapshot's plan.
+pub const EARLY_SET: &str = "early.bin";
+
+/// How many creates from a snapshot its plan learns from. The first few
+/// show what its guests reach for on the way to their first commands; past
+/// them a plan would only collect what particular sandboxes went on to do.
+const LEARNED_CREATES: u32 = 8;
+
+/// How many creates a snapshot's plan has learned from.
+const LEARNED_FILE: &str = "learned";
+
+/// The most pages a plan grows to by learning: 64 MiB, which every create
+/// from the snapshot populates.
+const LEARNED_PAGES_MAX: usize = 16 << 10;
+
+/// Serialises learning across the node: two creates folding into one plan
+/// at once would each drop what the other added.
+static LEARNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The cpu, memory and disk the snapshot was taken with.
 ///
 /// Firecracker restores machine configuration *from the snapshot*, so a
@@ -753,6 +773,79 @@ pub async fn link_warm(
     }
     phases.mark("link");
     Ok(())
+}
+
+/// Whether a create from the snapshot in `dir` is one its plan learns from.
+pub async fn is_learning(dir: &Path) -> bool {
+    learned(dir).await < LEARNED_CREATES
+}
+
+async fn learned(dir: &Path) -> u32 {
+    tokio::fs::read_to_string(dir.join(LEARNED_FILE))
+        .await
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Folds what the guest in `workdir`, restored from the snapshot in `dir`,
+/// faulted on in its first moments into the snapshot's plan, after the pages
+/// the plan names already and in the order the guest reached for them, so
+/// every later create finds them prefetched. Returns how many it added.
+///
+/// The plan is replaced by rename, since every sandbox restored from the
+/// snapshot links it. Nothing is learned once the snapshot has been rebuilt
+/// under the sandbox, whose memory file is then no longer the snapshot's.
+pub async fn learn(dir: &Path, workdir: &Path, hypervisor: Hypervisor) -> std::io::Result<usize> {
+    use std::os::unix::fs::MetadataExt as _;
+    let _learning = LEARNING.lock().await;
+    let Some(memory) = hypervisor.layout().memory else {
+        return Ok(0);
+    };
+    let (ours, theirs) = tokio::join!(
+        tokio::fs::metadata(workdir.join(memory)),
+        tokio::fs::metadata(dir.join(memory))
+    );
+    if ours?.ino() != theirs?.ino() {
+        return Ok(0);
+    }
+    let learned = learned(dir).await;
+    if learned >= LEARNED_CREATES {
+        return Ok(0);
+    }
+    let read = |path: PathBuf| async move {
+        let bytes = tokio::fs::read(path).await.unwrap_or_default();
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| u64::from_le_bytes(*chunk))
+            .collect::<Vec<u64>>()
+    };
+    let early = read(workdir.join(EARLY_SET)).await;
+    let mut plan = read(dir.join(PREFETCH_PLAN)).await;
+    let mut known: std::collections::HashSet<u64> = plan.iter().copied().collect();
+    let before = plan.len();
+    for offset in early {
+        if plan.len() >= LEARNED_PAGES_MAX {
+            break;
+        }
+        if known.insert(offset) {
+            plan.push(offset);
+        }
+    }
+    let added = plan.len() - before;
+    if added > 0 {
+        let bytes: Vec<u8> = plan
+            .iter()
+            .flat_map(|offset| offset.to_le_bytes())
+            .collect();
+        let temp = dir.join(format!(".{PREFETCH_PLAN}.learning"));
+        tokio::fs::write(&temp, bytes).await?;
+        tokio::fs::rename(&temp, dir.join(PREFETCH_PLAN)).await?;
+    }
+    tokio::fs::write(dir.join(LEARNED_FILE), (learned + 1).to_string()).await?;
+    Ok(added)
 }
 
 /// Gives `workdir` its own copy of the snapshot's disk, the one file of it
