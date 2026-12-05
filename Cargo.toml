@@ -48,7 +48,7 @@ burrow-net = { path = "crates/burrow-net" }
 burrow-proxy = { path = "crates/burrow-proxy" }
 burrow-store = { path = "crates/burrow-store" }
 burrow-diskread = { path = "crates/burrow-diskread" }
-tailcat-rs = { git = "https://github.com/pixec/tailcat-rs", rev = "641ba434e452be85ddcfd181dbea040c93cfa4e7" }
+tailcat-rs = { git = "https://github.com/pixec/tailcat-rs", rev = "5457f7b4ab225406ac6eeefe16fee351f8ab8d4c" }
 
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
