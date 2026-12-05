@@ -111,6 +111,8 @@ pub async fn run(mut inbound: Streaming<guestpb::ExecInput>) -> Result<OutputRx,
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    crate::linux::oom::unprotect(&mut command);
 
     if start.is_pty {
         run_pty(command, &start, credentials, inbound, namespaces.as_ref())

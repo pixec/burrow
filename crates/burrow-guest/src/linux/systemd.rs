@@ -422,6 +422,7 @@ fn spawn(binary: &'static str) -> std::io::Result<i32> {
         .stdin(Stdio::null())
         .stdout(console())
         .stderr(console());
+    super::oom::unprotect(&mut command);
     // SAFETY: runs between fork and exec, so only async-signal-safe calls:
     // these are bare syscalls on strings prepared before the fork.
     unsafe { command.pre_exec(move || isolate(&procs)) };

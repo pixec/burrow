@@ -5,6 +5,7 @@
 
 mod init;
 mod netconf;
+pub mod oom;
 mod resume;
 mod rootdisk;
 pub mod systemd;
@@ -474,6 +475,7 @@ pub async fn main() {
             }
         }
     }
+    oom::protect();
     let is_systemd = is_init && systemd::is_requested();
     if is_systemd && is_reexec {
         systemd::adopt();
