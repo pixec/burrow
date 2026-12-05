@@ -22,6 +22,7 @@ mod config;
 pub mod jail;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hyper::Method;
@@ -120,6 +121,10 @@ pub struct ChVm {
     /// The memory the guest booted with, in bytes, which the hotplug region
     /// sits above.
     boot_mem: u64,
+    /// The drives' counts the VMM last reported, and whether a request for
+    /// the next report is in flight.
+    drive_counts: Arc<std::sync::Mutex<Option<Vec<crate::DriveIo>>>>,
+    is_counting: Arc<std::sync::atomic::AtomicBool>,
     /// What its snapshots' memory is sealed for, through the tmpfs.
     seal: Option<crate::sealed::Sealer>,
     /// The most memory a snapshot of it holds, in MiB.
@@ -318,6 +323,8 @@ impl ChVm {
             tpm: spec.devices.tpm.clone(),
             is_display_enabled: spec.devices.display.is_some(),
             boot_mem: u64::from(spec.memory.mib) * 1024 * 1024,
+            drive_counts: Default::default(),
+            is_counting: Default::default(),
             seal: spec.seal.clone(),
             snapshot_mib: spec.memory.mib + spec.memory.hotplug_mib,
         };
@@ -662,9 +669,25 @@ impl Machine for ChVm {
         Ok((actual.saturating_sub(self.boot_mem) / (1024 * 1024)) as u32)
     }
 
+    /// The drives' counts the VMM last reported, asking for the next report
+    /// without waiting for it: a VMM slow to answer delays the figures by a
+    /// read, never the read.
     async fn drive_io(&self) -> Option<Vec<crate::DriveIo>> {
-        let counters: Value = self.api.get_json("/api/v1/vm.counters").await.ok()?;
-        Some(drives_of(&counters))
+        use std::sync::atomic::Ordering;
+        if !self.is_counting.swap(true, Ordering::AcqRel) {
+            let api = UnixHttp::new(self.api.socket_path());
+            let (counts, is_counting) = (
+                Arc::clone(&self.drive_counts),
+                Arc::clone(&self.is_counting),
+            );
+            tokio::spawn(async move {
+                if let Ok(counters) = api.get_json::<Value>("/api/v1/vm.counters").await {
+                    *counts.lock().unwrap() = Some(drives_of(&counters));
+                }
+                is_counting.store(false, Ordering::Release);
+            });
+        }
+        self.drive_counts.lock().unwrap().clone()
     }
 
     fn process(&self) -> Option<&VmmProcess> {

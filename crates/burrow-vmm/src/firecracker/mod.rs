@@ -793,8 +793,17 @@ impl Machine for MicroVm {
         Some(self.metrics.read())
     }
 
+    /// The drives' counts as of the last flush, asking for the next one
+    /// without waiting for it: a VMM slow to answer delays the figures by a
+    /// read, never the read.
     async fn drive_io(&self) -> Option<Vec<crate::DriveIo>> {
-        self.api.flush_metrics().await.ok()?;
+        if let Some(flushing) = self.metrics.claim_flush() {
+            let api = FcApi::new(self.api.socket_path());
+            tokio::spawn(async move {
+                let _ = api.flush_metrics().await;
+                flushing.store(false, std::sync::atomic::Ordering::Release);
+            });
+        }
         Some(self.metrics.drives())
     }
 

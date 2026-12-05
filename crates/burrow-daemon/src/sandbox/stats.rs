@@ -2,11 +2,11 @@
 //! VMM process, the node's byte counters and the VMM's drive counters.
 //! Nothing the guest says is read, so nothing here is the guest's to set.
 //!
-//! A watched sandbox has one sampler, on a timer of its own, that every
-//! watcher and every one-off read of it shares: it starts with the first and
-//! stops with the last, so any number of them cost one reading a second. The
-//! timers of every sampler on the node tick together, so one listing of the
-//! byte counters serves them all.
+//! A watched sandbox has one sampler that every watcher and every one-off
+//! read of it shares: it starts with the first and stops with the last, so
+//! any number of them cost one reading a second. One timer on the node reads
+//! every sampled sandbox together, after one listing of the byte counters
+//! for them all, and stops once nothing is sampled.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -22,9 +22,6 @@ use super::{RunningSandbox, SandboxManager};
 pub const PERIOD: Duration = Duration::from_secs(1);
 const MAX_INTERVAL: Duration = Duration::from_secs(3600);
 const DRIVE_TIMEOUT: Duration = Duration::from_millis(500);
-/// How old a listing of the byte counters may be and still serve a sampler
-/// ticking with the one that took it.
-const COUNTERS_REUSE: Duration = Duration::from_millis(250);
 const MAX_WATCHERS_PER_SANDBOX: usize = 16;
 const MAX_WATCHERS: usize = 256;
 
@@ -34,58 +31,39 @@ type Latest = Option<Result<Arc<Raw>, Status>>;
 type Counters = Arc<HashMap<std::net::Ipv4Addr, burrow_net::firewall::Traffic>>;
 
 pub struct Hub {
-    samplers: std::sync::Mutex<HashMap<String, Weak<Sampler>>>,
+    sampled: std::sync::Mutex<Sampled>,
     watchers: Arc<Semaphore>,
-    /// What every sampler's timer is aligned to.
-    epoch: tokio::time::Instant,
-    counters: tokio::sync::Mutex<Option<(Instant, Counters)>>,
 }
 
 impl Default for Hub {
     fn default() -> Self {
         Self {
-            samplers: Default::default(),
+            sampled: Default::default(),
             watchers: Arc::new(Semaphore::new(MAX_WATCHERS)),
-            epoch: tokio::time::Instant::now(),
-            counters: Default::default(),
         }
     }
 }
 
-impl Hub {
-    /// The next whole period after the epoch.
-    fn next_tick(&self) -> tokio::time::Instant {
-        let periods = self.epoch.elapsed().as_millis() / PERIOD.as_millis() + 1;
-        self.epoch + PERIOD * u32::try_from(periods).unwrap_or(u32::MAX)
-    }
-
-    /// The node's byte counters, listed once for every sampler ticking
-    /// together.
-    async fn counters(&self) -> Counters {
-        let mut cached = self.counters.lock().await;
-        if let Some((at, counters)) = cached.as_ref()
-            && at.elapsed() < COUNTERS_REUSE
-        {
-            return Arc::clone(counters);
-        }
-        let counters = Arc::new(burrow_net::firewall::counters().await.unwrap_or_default());
-        *cached = Some((Instant::now(), Arc::clone(&counters)));
-        counters
-    }
+/// Every sandbox being sampled, and whether the timer that reads them runs.
+#[derive(Default)]
+struct Sampled {
+    entries: HashMap<String, Entry>,
+    is_ticking: bool,
 }
 
-/// Held by every watcher and read of one sandbox; the last to let go stops
-/// its timer.
+/// One sampled sandbox: who holds its sampler, where its readings go, and
+/// its last reading, which the next one's rates are measured from.
+struct Entry {
+    sampler: Weak<Sampler>,
+    tx: watch::Sender<Latest>,
+    previous: Option<Arc<Raw>>,
+}
+
+/// Held by every watcher and read of one sandbox; once the last lets go,
+/// the next tick stops reading it.
 struct Sampler {
     latest: watch::Receiver<Latest>,
     watchers: Arc<Semaphore>,
-    task: tokio::task::AbortHandle,
-}
-
-impl Drop for Sampler {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 /// One reading of the counters, and the figures it produced with the
@@ -116,50 +94,86 @@ pub fn interval(requested_ms: u32) -> Duration {
 }
 
 impl SandboxManager {
-    /// The running sampler for `id`, or a new one.
+    /// The sampler for `id`, or a new one, starting the timer if it is not
+    /// running.
     fn sampler(&self, id: &str) -> Arc<Sampler> {
-        let mut samplers = self.stats.samplers.lock().unwrap();
-        samplers.retain(|_, sampler| sampler.strong_count() > 0);
-        if let Some(sampler) = samplers.get(id).and_then(Weak::upgrade) {
+        let mut sampled = self.stats.sampled.lock().unwrap();
+        if let Some(sampler) = sampled.entries.get(id).and_then(|e| e.sampler.upgrade()) {
             return sampler;
         }
         let (tx, latest) = watch::channel(None);
-        let manager = self.clone();
-        let sandbox_id = id.to_string();
-        let task = tokio::spawn(async move { manager.sample_every(&sandbox_id, tx).await });
         let sampler = Arc::new(Sampler {
             latest,
             watchers: Arc::new(Semaphore::new(MAX_WATCHERS_PER_SANDBOX)),
-            task: task.abort_handle(),
         });
-        samplers.insert(id.to_string(), Arc::downgrade(&sampler));
+        sampled.entries.insert(
+            id.to_string(),
+            Entry {
+                sampler: Arc::downgrade(&sampler),
+                tx,
+                previous: None,
+            },
+        );
+        if !sampled.is_ticking {
+            sampled.is_ticking = true;
+            let manager = self.clone();
+            tokio::spawn(async move { manager.sample_all().await });
+        }
         sampler
     }
 
-    /// Reads the sandbox every [`PERIOD`] until the sampler is dropped or the
-    /// sandbox leaves this node.
-    async fn sample_every(&self, id: &str, tx: watch::Sender<Latest>) {
-        let mut ticks = tokio::time::interval_at(self.stats.next_tick(), PERIOD);
+    /// Reads every sampled sandbox each [`PERIOD`], until none is.
+    async fn sample_all(&self) {
+        let mut ticks = tokio::time::interval(PERIOD);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut previous: Option<Arc<Raw>> = None;
         loop {
             ticks.tick().await;
-            let sandbox = match self.get(id).await {
-                Ok(sandbox) => sandbox,
-                Err(err) => {
-                    let _ = tx.send(Some(Err(err)));
+            let due: Vec<(String, Option<Arc<Raw>>)> = {
+                let mut sampled = self.stats.sampled.lock().unwrap();
+                sampled
+                    .entries
+                    .retain(|_, entry| entry.sampler.strong_count() > 0);
+                if sampled.entries.is_empty() {
+                    sampled.is_ticking = false;
                     return;
                 }
+                sampled
+                    .entries
+                    .iter()
+                    .map(|(id, entry)| (id.clone(), entry.previous.clone()))
+                    .collect()
             };
-            let raw = Arc::new(self.read_raw(&sandbox, previous.as_deref()).await);
+            let started = Instant::now();
+            let counters: Counters =
+                Arc::new(burrow_net::firewall::counters().await.unwrap_or_default());
+            let listed = started.elapsed();
+            let readings = futures::future::join_all(due.iter().map(|(id, previous)| async {
+                let sandbox = self.get(id).await?;
+                Ok(Arc::new(
+                    self.read_raw(&sandbox, previous.as_deref(), &counters)
+                        .await,
+                ))
+            }))
+            .await;
             tracing::debug!(
-                sandbox = id,
-                cost_us = raw.at.elapsed().as_micros() as u64,
-                "read a sandbox's stats"
+                sandboxes = due.len(),
+                counters_us = listed.as_micros() as u64,
+                cost_us = started.elapsed().as_micros() as u64,
+                "read the sampled sandboxes' stats"
             );
-            previous = Some(Arc::clone(&raw));
-            if tx.send(Some(Ok(raw))).is_err() {
-                return;
+            let mut sampled = self.stats.sampled.lock().unwrap();
+            for ((id, _), reading) in due.into_iter().zip(readings) {
+                let Some(entry) = sampled.entries.get_mut(&id) else {
+                    continue;
+                };
+                let is_gone = reading.is_err();
+                if let Ok(raw) = &reading {
+                    entry.previous = Some(Arc::clone(raw));
+                }
+                let _ = entry.tx.send(Some(reading));
+                if is_gone {
+                    sampled.entries.remove(&id);
+                }
             }
         }
     }
@@ -208,16 +222,17 @@ impl SandboxManager {
 
     /// Takes a reading. Folding the counters in here is what the reaper's
     /// sample does, so the sandbox's totals stay one series.
-    async fn read_raw(&self, sandbox: &RunningSandbox, previous: Option<&Raw>) -> Raw {
+    async fn read_raw(
+        &self,
+        sandbox: &RunningSandbox,
+        previous: Option<&Raw>,
+        counters: &HashMap<std::net::Ipv4Addr, burrow_net::firewall::Traffic>,
+    ) -> Raw {
         let at = Instant::now();
         let sampled_at_unix_ms = burrow_proxy::policy::now_unix_ms() as i64;
         let is_running = sandbox.is_running();
         if is_running {
-            let traffic = match self.usernets.traffic(sandbox.id()) {
-                Some(_) => Default::default(),
-                None => self.stats.counters().await,
-            };
-            self.absorb_traffic(sandbox, &traffic, !sandbox.is_parked());
+            self.absorb_traffic(sandbox, counters, !sandbox.is_parked());
         }
         let mut is_live = false;
         let mut resident_bytes = previous.map_or(0, |prev| prev.resident_bytes);

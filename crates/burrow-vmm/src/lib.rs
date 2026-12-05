@@ -432,8 +432,9 @@ impl Vm {
         dispatch!(self, vm => vm.resident_bytes())
     }
 
-    /// Each drive's bytes and requests since this VM started; `None` for a
-    /// backend that does not count them.
+    /// Each drive's bytes and requests since this VM started, as of the
+    /// VMM's last report, which each read asks it to renew; `None` for a
+    /// backend that does not count them, or before its first report.
     pub async fn drive_io(&self) -> Option<Vec<DriveIo>> {
         dispatch!(self, vm => vm.drive_io().await)
     }

@@ -107,6 +107,44 @@ pub struct Cgroup {
     path: PathBuf,
     /// CPU the VMM spent in its snapshot cgroups, in microseconds.
     snapshot_usec: std::sync::atomic::AtomicU64,
+    cpu_stat: Counter,
+    memory_current: Counter,
+}
+
+/// A cgroup file read once a second for as long as its VM runs, held open
+/// and read from the start into a buffer on the stack each time.
+#[derive(Default)]
+struct Counter(std::sync::Mutex<Option<std::fs::File>>);
+
+impl Counter {
+    /// The file `name` in `dir`, read whole, handed to `parse`.
+    fn read<T>(&self, dir: &Path, name: &str, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+        use std::os::unix::fs::FileExt;
+        let mut file = self.0.lock().unwrap();
+        if file.is_none() {
+            *file = Some(std::fs::File::open(dir.join(name)).ok()?);
+        }
+        let mut buf = [0u8; 1024];
+        match file.as_ref()?.read_at(&mut buf, 0) {
+            Ok(len) => parse(&buf[..len]),
+            Err(_) => {
+                *file = None;
+                None
+            }
+        }
+    }
+}
+
+/// The number after `key` and a space at the start of a line of `stat`.
+fn stat_field(stat: &[u8], key: &[u8]) -> Option<u64> {
+    stat.split(|byte| *byte == b'\n').find_map(|line| {
+        let value = line.strip_prefix(key)?.strip_prefix(b" ")?;
+        number(value)
+    })
+}
+
+fn number(text: &[u8]) -> Option<u64> {
+    std::str::from_utf8(text).ok()?.trim().parse().ok()
 }
 
 impl Cgroup {
@@ -125,6 +163,8 @@ impl Cgroup {
         let cgroup = Self {
             path,
             snapshot_usec: Default::default(),
+            cpu_stat: Default::default(),
+            memory_current: Default::default(),
         };
         let limited = cgroup.limit(limits);
         if limited.is_err() && is_new {
@@ -315,18 +355,18 @@ impl Cgroup {
         let snapshots = self
             .snapshot_usec
             .load(std::sync::atomic::Ordering::Relaxed);
-        Some(usage_usec(&self.path)? + snapshots)
+        let usage = self.cpu_stat.read(&self.path, "cpu.stat", |stat| {
+            stat_field(stat, b"usage_usec")
+        })?;
+        Some(usage + snapshots)
     }
 
     /// Memory charged to the VMM, in bytes: the guest memory it has touched,
     /// its own, and the page cache its I/O filled. `None` where the memory
     /// controller is not delegated.
     pub fn memory_current(&self) -> Option<u64> {
-        std::fs::read_to_string(self.path.join("memory.current"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        self.memory_current
+            .read(&self.path, "memory.current", number)
     }
 }
 
@@ -378,10 +418,7 @@ pub fn sweep_empty_cgroups(root: &Path) {
 
 /// `usage_usec` from a cgroup's `cpu.stat`.
 fn usage_usec(cgroup: &Path) -> Option<u64> {
-    let stat = std::fs::read_to_string(cgroup.join("cpu.stat")).ok()?;
-    stat.lines()
-        .find_map(|line| line.strip_prefix("usage_usec "))
-        .and_then(|value| value.trim().parse().ok())
+    stat_field(&std::fs::read(cgroup.join("cpu.stat")).ok()?, b"usage_usec")
 }
 
 /// A VMM moved out of its cgroup for a snapshot. On drop it rejoins its own,
@@ -574,7 +611,33 @@ mod tests {
         Cgroup {
             path,
             snapshot_usec: Default::default(),
+            cpu_stat: Default::default(),
+            memory_current: Default::default(),
         }
+    }
+
+    /// A held file is read again from its start, so a counter rewritten in
+    /// place reads its new value.
+    #[test]
+    fn counters_are_read_from_held_files() {
+        let root = std::env::temp_dir().join(format!("burrow-cg-held-{}", std::process::id()));
+        let cgroup = at(root.join("vm"));
+        std::fs::create_dir_all(&cgroup.path).unwrap();
+        let stat = |usage: u64| format!("usage_usec {usage}\nuser_usec 1\nsystem_usec 2\n");
+        std::fs::write(cgroup.path.join("cpu.stat"), stat(1_500)).unwrap();
+        std::fs::write(cgroup.path.join("memory.current"), "4096\n").unwrap();
+        assert_eq!(cgroup.cpu_usage_usec(), Some(1_500));
+        assert_eq!(cgroup.memory_current(), Some(4096));
+        std::fs::write(cgroup.path.join("cpu.stat"), stat(2_750_000)).unwrap();
+        std::fs::write(cgroup.path.join("memory.current"), "8192\n").unwrap();
+        assert_eq!(cgroup.cpu_usage_usec(), Some(2_750_000));
+        assert_eq!(cgroup.memory_current(), Some(8192));
+        assert_eq!(
+            stat_field(b"user_usec 1\nusage_usec 9", b"usage_usec"),
+            Some(9)
+        );
+        assert_eq!(stat_field(b"usage_usec_x 9\n", b"usage_usec"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A snapshot is written from outside the VMM's cgroup, and the VMM is

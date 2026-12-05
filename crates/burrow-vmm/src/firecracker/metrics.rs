@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
@@ -30,6 +31,7 @@ pub struct Throttled {
 
 pub(crate) struct MetricsPipe {
     state: Mutex<State>,
+    is_flushing: Arc<AtomicBool>,
 }
 
 struct State {
@@ -67,7 +69,14 @@ impl MetricsPipe {
                 totals: Throttled::default(),
                 drives: BTreeMap::new(),
             }),
+            is_flushing: Default::default(),
         })
+    }
+
+    /// The flag of the one flush a read may leave running, if none is: it is
+    /// cleared once the flush is answered.
+    pub fn claim_flush(&self) -> Option<Arc<AtomicBool>> {
+        (!self.is_flushing.swap(true, Ordering::AcqRel)).then(|| Arc::clone(&self.is_flushing))
     }
 
     /// Folds every whole line written since the last read into the totals.
