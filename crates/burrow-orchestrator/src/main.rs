@@ -471,6 +471,7 @@ impl NodeRegistry for NodeRegistryService {
         }
         let mut status = req.status.unwrap_or_default();
         let volumes = std::mem::take(&mut status.volumes);
+        let mut lost_volumes = Vec::new();
         self.0.nodes.touch(&req.node_id);
         let mut info = req.info.clone().unwrap_or_default();
         info.id = req.node_id.clone();
@@ -599,9 +600,15 @@ impl NodeRegistry for NodeRegistryService {
                     "forgot snapshots the node no longer holds"
                 );
             }
+            lost_volumes = held_elsewhere(&self.0, &req.node_id, &volumes)
+                .await
+                .map_err(|err| Status::unavailable(format!("reading volume holders: {err}")))?;
             let volumes = volumes
                 .into_iter()
-                .filter(|volume| !reconciled.destroy_volumes.contains(&volume.name))
+                .filter(|volume| {
+                    !reconciled.destroy_volumes.contains(&volume.name)
+                        && !lost_volumes.contains(&volume.name)
+                })
                 .collect();
             self.0.volumes.reconcile_node(&req.node_id, volumes);
             if !reconciled.destroy_snapshots.is_empty() || !reconciled.destroy_volumes.is_empty() {
@@ -677,6 +684,7 @@ impl NodeRegistry for NodeRegistryService {
             destroyed_sandboxes: reconciled.destroy,
             destroyed_snapshots: reconciled.destroy_snapshots,
             destroyed_volumes: reconciled.destroy_volumes,
+            lost_volumes,
             access_keys: access_keys(&self.0),
         }))
     }
@@ -846,6 +854,21 @@ impl NodeRegistry for NodeRegistryService {
         Ok(Response::new(nodepb::RecordStoredResponse {}))
     }
 
+    async fn volume_pins(
+        &self,
+        req: Request<nodepb::VolumePinsRequest>,
+    ) -> Result<Response<nodepb::VolumePinsResponse>, Status> {
+        let caller =
+            nodeauth::authenticate(self.0.sandboxes.store(), &self.0.node_keys, req.metadata())
+                .await?;
+        let req = req.into_inner();
+        caller.require(&req.node_id)?;
+        let pins = volume_pins(&self.0, &caller.node_id, &req.names)
+            .await
+            .map_err(|err| Status::unavailable(format!("reading volume readers: {err}")))?;
+        Ok(Response::new(nodepb::VolumePinsResponse { pins }))
+    }
+
     async fn data_keys(
         &self,
         req: Request<nodepb::DataKeysRequest>,
@@ -894,6 +917,73 @@ impl NodeRegistry for NodeRegistryService {
         tracing::debug!(node_id, keys = keys.len(), "handed out data keys");
         Ok(Response::new(nodepb::DataKeysResponse { keys }))
     }
+}
+
+/// The volumes of `volumes`, as `node_id` reports holding them, that the
+/// orchestrator records another node as holding: taken from it while it was
+/// written off.
+async fn held_elsewhere(
+    state: &OrchestratorState,
+    node_id: &str,
+    volumes: &[burrow_proto::common::v1::Volume],
+) -> burrow_store::Result<Vec<String>> {
+    let store = state.sandboxes.store();
+    let mut lost = Vec::new();
+    for volume in volumes {
+        if store
+            .volume_node(&volume.name)
+            .await?
+            .is_some_and(|holder| !holder.is_empty() && holder != node_id)
+        {
+            lost.push(volume.name.clone());
+        }
+    }
+    Ok(lost)
+}
+
+/// The generations of `node_id`'s volumes among `names` that a sandbox on
+/// any node mounts read-only from a copy.
+async fn volume_pins(
+    state: &OrchestratorState,
+    node_id: &str,
+    names: &[String],
+) -> burrow_store::Result<Vec<nodepb::VolumePin>> {
+    let store = state.sandboxes.store();
+    let mut held = std::collections::BTreeMap::new();
+    for name in names {
+        if store
+            .volume_node(name)
+            .await?
+            .is_some_and(|holder| holder == node_id)
+        {
+            held.insert(name.clone(), std::collections::BTreeSet::new());
+        }
+    }
+    for row in store.list_placements().await? {
+        let Some(record) = sandboxes::decode(&row.record) else {
+            continue;
+        };
+        let mounts = record
+            .policy
+            .map(|policy| policy.volumes)
+            .unwrap_or_default();
+        for mount in mounts
+            .iter()
+            .filter(|mount| mount.is_read_only && mount.generation != 0)
+        {
+            if let Some(generations) = held.get_mut(&mount.volume) {
+                generations.insert(mount.generation);
+            }
+        }
+    }
+    Ok(held
+        .into_iter()
+        .filter(|(_, generations)| !generations.is_empty())
+        .map(|(name, generations)| nodepb::VolumePin {
+            name,
+            generations: generations.into_iter().collect(),
+        })
+        .collect())
 }
 
 /// The sandbox, snapshot or volume a node call names.
@@ -1893,6 +1983,63 @@ mod tests {
             keys(&registry, &store, "n3", vec![key("snapshot", "snap_1")])
                 .await
                 .is_err()
+        );
+    }
+
+    /// A node back from a write-off reports a volume another node took from
+    /// it: that copy is lost. Its holder is told which generations readers
+    /// elsewhere mount, and no other node is.
+    #[tokio::test]
+    async fn a_volume_taken_elsewhere_is_lost_and_its_read_generations_pinned() {
+        let (registry, store) = registry().await;
+        store.insert_volume("data", "n2", 1).await.unwrap();
+        store.insert_volume("mine", "n1", 1).await.unwrap();
+        let reported = |name: &str| common::Volume {
+            name: name.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            held_elsewhere(&registry.0, "n1", &[reported("data"), reported("mine")])
+                .await
+                .unwrap(),
+            ["data"]
+        );
+        let record = common::Sandbox {
+            id: "sbx_reader".into(),
+            node_id: "n3".into(),
+            policy: Some(common::Policy {
+                volumes: vec![common::VolumeMount {
+                    volume: "data".into(),
+                    is_read_only: true,
+                    generation: 7,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store
+            .insert_placement(&burrow_store::PlacementRow {
+                id: "sbx_reader".into(),
+                node_id: "n3".into(),
+                record: record.encode_to_vec(),
+                generation: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let names = ["data".to_string(), "mine".to_string()];
+        let pins = volume_pins(&registry.0, "n2", &names).await.unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(
+            (pins[0].name.as_str(), pins[0].generations.as_slice()),
+            ("data", &[7][..])
+        );
+        assert!(
+            volume_pins(&registry.0, "n1", &names)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

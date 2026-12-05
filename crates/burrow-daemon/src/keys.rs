@@ -68,6 +68,9 @@ pub struct DataKeys {
     source: Source,
     cache: Mutex<HashMap<(Kind, String), Cached>>,
     builds: burrow_common::datakey::ClusterKey,
+    /// What [`DataKeys::volume_pins`] answers in tests.
+    #[cfg(test)]
+    pub test_pins: Mutex<HashMap<String, std::collections::HashSet<u64>>>,
 }
 
 fn is_build(kind: Kind, id: &str) -> bool {
@@ -89,6 +92,8 @@ impl DataKeys {
             },
             cache: Mutex::default(),
             builds: burrow_common::datakey::ClusterKey::ephemeral()?,
+            #[cfg(test)]
+            test_pins: Mutex::default(),
         })
     }
 
@@ -100,6 +105,7 @@ impl DataKeys {
             ),
             cache: Mutex::default(),
             builds: burrow_common::datakey::ClusterKey::ephemeral().expect("entropy"),
+            test_pins: Mutex::default(),
         })
     }
 
@@ -349,6 +355,39 @@ impl DataKeys {
             urls: response.urls,
             expires_at_ms: response.expires_at_unix_ms,
         })
+    }
+
+    /// The generations of `names`, volumes this node holds, that sandboxes
+    /// elsewhere read from copies, by volume.
+    pub async fn volume_pins(
+        &self,
+        names: &[String],
+    ) -> Result<HashMap<String, std::collections::HashSet<u64>>, Status> {
+        #[cfg(test)]
+        if let Source::Local(_) = &self.source {
+            return Ok(self.test_pins.lock().unwrap().clone());
+        }
+        use burrow_proto::node::v1 as nodepb;
+        let (mut client, node_id) = self.client().await?;
+        let response = client
+            .volume_pins(nodepb::VolumePinsRequest {
+                node_id,
+                names: names.to_vec(),
+            })
+            .await
+            .map_err(|err| {
+                self.drop_client();
+                Status::unavailable(format!(
+                    "the orchestrator did not say which volume generations are read: {}",
+                    err.message()
+                ))
+            })?
+            .into_inner();
+        Ok(response
+            .pins
+            .into_iter()
+            .map(|pin| (pin.name, pin.generations.into_iter().collect()))
+            .collect())
     }
 
     /// Tells the orchestrator this node's prefix holds `kind` `id`'s latest

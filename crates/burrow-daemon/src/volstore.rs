@@ -23,9 +23,11 @@
 //! A sandbox on another node may mount the volume read-only. It gets a copy
 //! of the latest generation, fetched whole and never written, and keeps that
 //! generation for as long as it mounts the volume: it sees the volume as of
-//! its last upload, and newer data only on its next mount. A generation an
-//! upload supersedes is kept until the collector's grace has passed, so a
-//! reader placed again within it fetches the same one.
+//! its last upload, and newer data only on its next mount. The holder asks
+//! the orchestrator, whose records name each reader's generation, which
+//! generations are read, and keeps those while they are, so a reader placed
+//! again can still fetch its own. Any other superseded generation is kept
+//! until the collector's grace has passed.
 //!
 //! Layout, under the node's prefix:
 //!
@@ -459,8 +461,8 @@ pub async fn list(store: &ObjectStore) -> Result<Vec<Manifest>, Status> {
 }
 
 /// Adds the chunks every stored volume's current generation names to
-/// `referenced`, with those of older generations still inside `grace`, and
-/// deletes indexes of older generations past it.
+/// `referenced`, with those of generations a reader elsewhere pins and of
+/// older ones still inside `grace`, and deletes indexes of the rest.
 pub async fn collect_refs(
     store: &ObjectStore,
     grace: std::time::Duration,
@@ -480,6 +482,11 @@ pub async fn collect_refs(
         };
         current.insert(name.to_string(), held.manifest.generation);
     }
+    let names: Vec<String> = current.keys().cloned().collect();
+    let pins = match names.is_empty() {
+        true => HashMap::new(),
+        false => crate::keys::installed().volume_pins(&names).await?,
+    };
     let cutoff = std::time::SystemTime::now() - grace;
     let mut stale = 0;
     for (key, modified) in &objects {
@@ -494,7 +501,13 @@ pub async fn collect_refs(
         else {
             continue;
         };
-        if current.get(name) == Some(&generation) || modified.is_none_or(|at| at > cutoff) {
+        let is_pinned = pins
+            .get(name)
+            .is_some_and(|pinned| pinned.contains(&generation));
+        if current.get(name) == Some(&generation)
+            || is_pinned
+            || modified.is_none_or(|at| at > cutoff)
+        {
             if let Some(index) = crate::chunks::read_index(store, key).await? {
                 referenced.extend(index.digests());
             }
@@ -636,10 +649,10 @@ mod tests {
     }
 
     /// A generation a newer upload supersedes is kept, with its chunks, for
-    /// the collector's grace, so a reader placed again within it can still
-    /// fetch it; past the grace it goes.
+    /// the collector's grace, and for as long as a reader elsewhere pins it;
+    /// past both it goes.
     #[tokio::test]
-    async fn a_superseded_generation_is_kept_for_the_grace() {
+    async fn a_superseded_generation_is_kept_while_pinned_or_young() {
         let store = crate::objstore::fake::store(true).await;
         let a = scratch("superseded");
         let image = a.join("volume.ext4");
@@ -675,6 +688,20 @@ mod tests {
         assert_eq!(bytes[..4096], [1u8; 4096]);
         assert!(bytes[1 << 20..(1 << 20) + 4096].iter().all(|&b| b == 0));
 
+        let keys = crate::keys::installed();
+        keys.test_pins
+            .lock()
+            .unwrap()
+            .insert("shared".into(), HashSet::from([first.manifest.generation]));
+        let mut referenced = HashSet::new();
+        assert_eq!(
+            collect_refs(&store, std::time::Duration::ZERO, &mut referenced)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(first.index.digests().all(|d| referenced.contains(&d)));
+        keys.test_pins.lock().unwrap().clear();
         let mut referenced = HashSet::new();
         assert_eq!(
             collect_refs(&store, std::time::Duration::ZERO, &mut referenced)

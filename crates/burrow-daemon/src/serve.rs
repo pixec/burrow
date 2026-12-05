@@ -1475,6 +1475,11 @@ async fn registration_loop(
                         sandboxes.destroy_unlisted(&resp.destroyed_sandboxes);
                         sandboxes
                             .destroy_unnamed(&resp.destroyed_snapshots, &resp.destroyed_volumes);
+                        if !resp.lost_volumes.is_empty() {
+                            let volumes = sandboxes.volumes().clone();
+                            let lost = resp.lost_volumes.clone();
+                            tokio::spawn(async move { volumes.drop_lost(&lost).await });
+                        }
                     }
                     crate::access::apply_keys(&access_keys, &resp.access_keys);
                     crate::cpuid::set_baseline(resp.cpu_baseline.as_ref());

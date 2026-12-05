@@ -264,6 +264,13 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn volume_pins(
+            &self,
+            _: tonic::Request<nodepb::VolumePinsRequest>,
+        ) -> Result<tonic::Response<nodepb::VolumePinsResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn push_events(
             &self,
             req: tonic::Request<nodepb::PushEventsRequest>,

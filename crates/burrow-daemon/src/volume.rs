@@ -982,44 +982,15 @@ impl VolumeStore {
         crate::volstore::purge(store, name, None).await
     }
 
-    /// Marks lost every copy here whose manifest names another holder, and
-    /// removes the lost copies nothing holds. Run once the node knows its id.
-    pub async fn reconcile_ownership(&self) {
-        let Some(store) = &self.object_store else {
-            return;
-        };
-        let node_id = self.node_id();
-        if node_id.is_empty() {
-            return;
-        }
-        let Ok(mut entries) = tokio::fs::read_dir(&self.root).await else {
-            return;
-        };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let Ok(meta) = self.meta(&name).await else {
-                continue;
-            };
-            if !meta.is_lost
-                && crate::volstore::load_local(&self.dir(&name))
-                    .await
-                    .is_some_and(|local| local.is_published)
-            {
-                match crate::volstore::read(store, &name).await {
-                    Ok(Some(held))
-                        if held.manifest.node_id == node_id
-                            && held.manifest.state == crate::volstore::STATE_HELD => {}
-                    Ok(_) => self.mark_lost(&name).await,
-                    Err(err) => {
-                        tracing::warn!(volume = name, %err, "could not check who holds the volume");
-                    }
-                }
+    /// Marks lost each copy here of `names`, which the orchestrator records
+    /// another node as holding, and removes the lost copies nothing holds.
+    pub async fn drop_lost(&self, names: &[String]) {
+        for name in names {
+            if self.meta(name).await.is_ok_and(|meta| !meta.is_lost) {
+                self.mark_lost(name).await;
             }
-            if self.meta(&name).await.is_ok_and(|meta| meta.is_lost) && self.holder(&name).is_none()
-            {
-                let _ = tokio::fs::remove_dir_all(self.dir(&name)).await;
+            if self.meta(name).await.is_ok_and(|meta| meta.is_lost) && self.holder(name).is_none() {
+                let _ = tokio::fs::remove_dir_all(self.dir(name)).await;
             }
         }
     }
@@ -1704,7 +1675,7 @@ mod tests {
         );
         assert_eq!(b.list_remote().await.unwrap()[0].node_id, "node-b");
 
-        a.reconcile_ownership().await;
+        a.drop_lost(&["data".into()]).await;
         assert!(a.list().await.is_empty());
         assert!(!a.dir("data").exists());
         std::fs::remove_dir_all(&dir_a).unwrap();

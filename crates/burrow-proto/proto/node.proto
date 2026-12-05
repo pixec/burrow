@@ -27,6 +27,24 @@ service NodeRegistry {
   // a sandbox, snapshot or volume it holds, after the upload that put it
   // there.
   rpc RecordStored(RecordStoredRequest) returns (RecordStoredResponse);
+  // The generations of the node's volumes that sandboxes on other nodes
+  // read from copies, which the node keeps for as long as they do.
+  rpc VolumePins(VolumePinsRequest) returns (VolumePinsResponse);
+}
+
+message VolumePinsRequest {
+  string node_id = 1;
+  // Volumes this node holds.
+  repeated string names = 2;
+}
+
+message VolumePinsResponse {
+  repeated VolumePin pins = 1;
+}
+
+message VolumePin {
+  string name = 1;
+  repeated uint64 generations = 2;
 }
 
 message GrantReadsRequest {
@@ -616,6 +634,10 @@ message HeartbeatResponse {
   // As in RegisterResponse, on every beat, so a recomputed baseline reaches
   // the node without a re-registration.
   burrow.common.v1.CpuFingerprint cpu_baseline = 22;
+  // Volumes the node reported holding that the orchestrator records another
+  // node as holding: the copy here is no longer the volume, and is not
+  // served or uploaded from here again.
+  repeated string lost_volumes = 23;
 }
 
 message SandboxGeneration {

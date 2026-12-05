@@ -12732,7 +12732,6 @@ impl SandboxManager {
         let mut last = std::time::Instant::now();
         loop {
             tokio::time::sleep(tick).await;
-            self.volumes.reconcile_ownership().await;
             if every.is_zero() || last.elapsed() < every {
                 continue;
             }
