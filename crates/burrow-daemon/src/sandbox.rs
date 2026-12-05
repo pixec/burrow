@@ -5861,9 +5861,17 @@ impl SandboxManager {
         }
     }
 
-    /// [`Self::register`], tearing the sandbox down when it fails.
-    async fn register_or_discard(&self, sandbox: &Arc<RunningSandbox>) -> Result<(), Status> {
-        let Err(err) = self.register(sandbox).await else {
+    /// [`Self::register`], tearing the sandbox down when it fails. The
+    /// charge the sandbox was admitted under goes either way: once
+    /// registered, the sandbox is counted on its own.
+    async fn register_or_discard(
+        &self,
+        sandbox: &Arc<RunningSandbox>,
+        admitted: Admitted,
+    ) -> Result<(), Status> {
+        let registered = self.register(sandbox).await;
+        drop(admitted);
+        let Err(err) = registered else {
             return Ok(());
         };
         if let Err(teardown) = self.tear_down(Arc::clone(sandbox)).await {
@@ -9614,7 +9622,7 @@ impl SandboxManager {
         let provisioned = self
             .provision_with(id.clone(), template, policy, seed, node_id, &mut phases)
             .await;
-        let (sandbox, _disk, from_warm) = match provisioned {
+        let (sandbox, disk, from_warm) = match provisioned {
             Ok(provisioned) => provisioned,
             Err(err) => {
                 self.creating.lock().await.remove(&id);
@@ -9639,7 +9647,7 @@ impl SandboxManager {
         // open is closed at the source instead, by [`Self::delete`] returning
         // the lease only after the render that stopped naming it.
         phases.mark("stamp");
-        let registered = self.register_or_discard(&sandbox).await;
+        let registered = self.register_or_discard(&sandbox, disk).await;
         self.creating.lock().await.remove(&id);
         registered?;
         phases.mark("register");
@@ -10894,17 +10902,17 @@ impl SandboxManager {
                 Vec::new(),
             )
             .await;
-        let registered = match &provisioned {
-            Ok((sandbox, _)) => {
+        let registered = match provisioned {
+            Ok((sandbox, disk)) => {
                 sandbox.base_record.lock().unwrap().create_request_id = request_id;
-                self.register_or_discard(sandbox).await
+                self.register_or_discard(&sandbox, disk)
+                    .await
+                    .map(|()| sandbox)
             }
-            Err(_) => Ok(()),
+            Err(err) => Err(err),
         };
         self.creating.lock().await.remove(&id);
-        let (sandbox, disk) = provisioned?;
-        registered?;
-        drop(disk);
+        let sandbox = registered?;
         if let Err(err) = self.apply_reshape(&sandbox, reshape, growth).await {
             self.discard_restored(&sandbox).await;
             return Err(err);
@@ -11052,18 +11060,18 @@ impl SandboxManager {
         self.compact_behind(&source, MAX_MEMORY_CHAIN);
         // The child has its own address and its own policy, neither of which
         // the ruleset knows about until now.
-        let registered = match &forked {
-            Ok((sandbox, ..)) => {
+        let registered = match forked {
+            Ok((sandbox, disk, growth, reshape)) => {
                 let chosen = source.base_record.lock().unwrap().chosen_kernel.clone();
                 sandbox.base_record.lock().unwrap().chosen_kernel = chosen;
-                self.register_or_discard(sandbox).await
+                self.register_or_discard(&sandbox, disk)
+                    .await
+                    .map(|()| (sandbox, growth, reshape))
             }
-            Err(_) => Ok(()),
+            Err(err) => Err(err),
         };
         self.creating.lock().await.remove(&child_id);
-        let (sandbox, disk, growth, reshape) = forked?;
-        registered?;
-        drop(disk);
+        let (sandbox, growth, reshape) = registered?;
         if let Err(err) = self.apply_reshape(&sandbox, reshape, growth).await {
             self.discard_restored(&sandbox).await;
             return Err(err);
@@ -16866,10 +16874,41 @@ pub(crate) mod tests {
         let sandbox = running("sbx_unruled");
         tokio::fs::create_dir_all(&sandbox.workdir).await.unwrap();
 
-        let err = manager.register_or_discard(&sandbox).await.unwrap_err();
+        let admitted = Admitted {
+            _disk: manager.admit_disk("", "create a sandbox", 0).await.unwrap(),
+            _cpu: manager.hold_cpu(1000).await.unwrap(),
+        };
+        let err = manager
+            .register_or_discard(&sandbox, admitted)
+            .await
+            .unwrap_err();
         assert!(err.message().contains("firewall"), "{}", err.message());
         assert_eq!(manager.sandboxes.lock().await.len(), 0);
         assert!(!sandbox.workdir.exists());
+        assert_eq!(manager.committed_cpu_millis().await, 0);
+    }
+
+    /// A registered sandbox is counted once: the charge it was admitted
+    /// under goes as it is registered, not once its create has finished
+    /// writing its record, while heartbeats would report it twice.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_registered_sandbox_is_charged_once() {
+        let manager = manager().await;
+        let mut untapped = Arc::into_inner(running("sbx_untapped")).unwrap();
+        untapped.hypervisor = Hypervisor::Vz;
+        let sandbox = Arc::new(untapped);
+        let admitted = Admitted {
+            _disk: manager.admit_disk("", "create a sandbox", 0).await.unwrap(),
+            _cpu: manager.hold_cpu(sandbox.cpu_charge_millis()).await.unwrap(),
+        };
+        let charge = manager.committed_cpu_millis().await;
+        assert!(charge > 0);
+        manager
+            .register_or_discard(&sandbox, admitted)
+            .await
+            .unwrap();
+        assert_eq!(manager.committed_cpu_millis().await, charge);
     }
 
     #[cfg(target_os = "macos")]
