@@ -19,6 +19,50 @@ pub struct MachineConfig {
     pub is_dirty_pages_tracked: bool,
 }
 
+/// A custom CPU template: bits of the guest's CPUID forced on or off.
+#[derive(Debug, Clone, Serialize)]
+pub struct CpuConfig {
+    pub cpuid_modifiers: Vec<CpuidModifier>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CpuidModifier {
+    pub leaf: String,
+    pub subleaf: String,
+    pub flags: u32,
+    pub modifiers: Vec<RegisterModifier>,
+}
+
+/// `bitmap` is `0b` and one character per bit, most significant first: `0`
+/// or `1` forces the bit, `x` leaves it as Firecracker found it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RegisterModifier {
+    pub register: String,
+    pub bitmap: String,
+}
+
+impl CpuConfig {
+    /// Clears VMX (CPUID 1, ECX bit 5) and SVM (CPUID 0x80000001, ECX bit 2).
+    /// Firecracker passes on whichever the host's KVM offers, but saves no
+    /// nested state in a snapshot, so a guest that ran a VM of its own
+    /// restores into a triple fault. Each bit is reserved on the other
+    /// vendor's CPUs, so both are cleared on either.
+    pub fn without_virtualization() -> Self {
+        let clear = |leaf: &str, bit: usize| CpuidModifier {
+            leaf: leaf.into(),
+            subleaf: "0x0".into(),
+            flags: 0,
+            modifiers: vec![RegisterModifier {
+                register: "ecx".into(),
+                bitmap: format!("0b{}0{}", "x".repeat(31 - bit), "x".repeat(bit)),
+            }],
+        };
+        Self {
+            cpuid_modifiers: vec![clear("0x1", 5), clear("0x80000001", 2)],
+        }
+    }
+}
+
 /// The virtio-mem device, configured before boot. Block and slot sizes are
 /// Firecracker's defaults: 2 MiB blocks the guest can unplug one at a time,
 /// in 128 MiB slots Firecracker removes from the guest once all of a slot's
@@ -295,6 +339,22 @@ impl VmState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cpu_template_clears_only_vmx_and_svm() {
+        let config = serde_json::to_value(CpuConfig::without_virtualization()).unwrap();
+        assert_eq!(
+            config,
+            serde_json::json!({"cpuid_modifiers": [
+                {"leaf": "0x1", "subleaf": "0x0", "flags": 0, "modifiers": [
+                    {"register": "ecx", "bitmap": "0bxxxxxxxxxxxxxxxxxxxxxxxxxx0xxxxx"}
+                ]},
+                {"leaf": "0x80000001", "subleaf": "0x0", "flags": 0, "modifiers": [
+                    {"register": "ecx", "bitmap": "0bxxxxxxxxxxxxxxxxxxxxxxxxxxxxx0xx"}
+                ]}
+            ]})
+        );
+    }
 
     /// Every drive, the read-only root and a volume as much as the scratch
     /// disk, goes to Firecracker with a write cache it flushes.

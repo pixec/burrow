@@ -181,8 +181,9 @@ pub struct Capabilities {
     /// until the guest boots again.
     pub is_acpi_memory_hotplug_supported: bool,
     /// A guest can be shown the host's virtualization extensions and run
-    /// KVM itself ([`MachineSpec::is_nested_virt_enabled`]). Firecracker masks
-    /// them out of every guest's CPUID.
+    /// KVM itself ([`MachineSpec::is_nested_virt_enabled`]). Every Firecracker
+    /// guest has them masked out of its CPUID, as Firecracker snapshots no
+    /// nested state.
     pub is_nested_virt_supported: bool,
     /// The guest can be given a display and input devices
     /// ([`crate::Devices::display`]), whose frames and input go through

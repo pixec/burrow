@@ -258,6 +258,11 @@ impl MicroVm {
                 is_dirty_pages_tracked: false,
             })
             .await?;
+        if cfg!(target_arch = "x86_64") {
+            self.api
+                .set_cpu_config(&CpuConfig::without_virtualization())
+                .await?;
+        }
 
         if self.spec.memory.hotplug_mib > 0 {
             self.api

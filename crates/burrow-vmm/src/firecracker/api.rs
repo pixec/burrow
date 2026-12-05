@@ -32,6 +32,11 @@ impl FcApi {
     }
 
     /// Only valid before `InstanceStart`.
+    pub async fn set_cpu_config(&self, config: &CpuConfig) -> Result<()> {
+        self.http.put("/cpu-config", config).await
+    }
+
+    /// Only valid before `InstanceStart`.
     pub async fn set_memory_hotplug(&self, hotplug: &MemoryHotplug) -> Result<()> {
         self.http.put("/hotplug/memory", hotplug).await
     }
