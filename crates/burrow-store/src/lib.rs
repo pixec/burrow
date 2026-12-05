@@ -197,6 +197,16 @@ pub struct NodeCredentialRow {
     pub issued_at_ms: i64,
 }
 
+/// A pool's CPU baseline: `pool` is `label=value`, or empty for all of the
+/// vendor's nodes, and `cpu` the encoded fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct CpuBaselineRow {
+    pub vendor: String,
+    pub pool: String,
+    pub cpu: Vec<u8>,
+    pub pinned_at_ms: i64,
+}
+
 /// An orchestrator's record of where a sandbox lives: every sandbox that
 /// should exist has one, written before any node is asked to act on it.
 #[derive(Debug, Clone, Default)]
@@ -1509,6 +1519,47 @@ impl Store {
                 issued_at_ms,
             }),
         )
+    }
+
+    pub async fn cpu_baselines(&self) -> Result<Vec<CpuBaselineRow>> {
+        Ok(on_pool!(self, pool => sqlx::query_as(
+            "SELECT vendor, pool, cpu, pinned_at_ms FROM cpu_baselines ORDER BY vendor, pool",
+        )
+        .fetch_all(pool)
+        .await)?)
+    }
+
+    /// Records `row` as its pool's baseline when the pool has none, and says
+    /// whether it did.
+    pub async fn pin_cpu_baseline(&self, row: &CpuBaselineRow) -> Result<bool> {
+        let done = on_pool!(self, pool => sqlx::query(
+            "INSERT INTO cpu_baselines (vendor, pool, cpu, pinned_at_ms) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (vendor, pool) DO NOTHING",
+        )
+        .bind(&row.vendor)
+        .bind(&row.pool)
+        .bind(&row.cpu)
+        .bind(row.pinned_at_ms)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected()))?;
+        Ok(done == 1)
+    }
+
+    /// Makes `row` its pool's baseline, in place of any it had.
+    pub async fn set_cpu_baseline(&self, row: &CpuBaselineRow) -> Result<()> {
+        on_pool!(self, pool => sqlx::query(
+            "INSERT INTO cpu_baselines (vendor, pool, cpu, pinned_at_ms) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (vendor, pool) DO UPDATE SET cpu=$3, pinned_at_ms=$4",
+        )
+        .bind(&row.vendor)
+        .bind(&row.pool)
+        .bind(&row.cpu)
+        .bind(row.pinned_at_ms)
+        .execute(pool)
+        .await
+        .map(|_| ()))?;
+        Ok(())
     }
 
     /// Every node's sealed call key, by node id.
@@ -4324,6 +4375,30 @@ mod tests {
         assert_eq!(
             store.release_lease("n1", "acme", 1, "").await.unwrap(),
             Released::Released
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cpu_baseline_is_pinned_once_and_replaced_only_when_set() {
+        let store = Store::open_in_memory().await.unwrap();
+        let row = |cpu: &[u8], at| CpuBaselineRow {
+            vendor: "GenuineIntel".into(),
+            pool: "rack=a".into(),
+            cpu: cpu.to_vec(),
+            pinned_at_ms: at,
+        };
+        assert!(store.pin_cpu_baseline(&row(b"wide", 1)).await.unwrap());
+        assert!(!store.pin_cpu_baseline(&row(b"narrow", 2)).await.unwrap());
+        assert_eq!(store.cpu_baselines().await.unwrap(), [row(b"wide", 1)]);
+        store.set_cpu_baseline(&row(b"narrow", 3)).await.unwrap();
+        let other = CpuBaselineRow {
+            pool: String::new(),
+            ..row(b"other", 4)
+        };
+        assert!(store.pin_cpu_baseline(&other).await.unwrap());
+        assert_eq!(
+            store.cpu_baselines().await.unwrap(),
+            [other, row(b"narrow", 3)]
         );
     }
 
