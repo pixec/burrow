@@ -346,7 +346,9 @@ impl ObjectStore {
     /// there is only looked at, so a pre-created one needs no
     /// `s3:CreateBucket`.
     pub async fn ensure_bucket(&self) -> Result<(), Status> {
-        let head = self.bucket_request(http::Method::HEAD, Vec::new()).await?;
+        let head = self
+            .bucket_request(http::Method::HEAD, "", Vec::new())
+            .await?;
         match head.status().as_u16() {
             200 => return Ok(()),
             404 => {}
@@ -367,7 +369,7 @@ impl ObjectStore {
             )
             .into_bytes(),
         };
-        let create = self.bucket_request(http::Method::PUT, body).await?;
+        let create = self.bucket_request(http::Method::PUT, "", body).await?;
         let status = create.status().as_u16();
         let text = create.text().await.unwrap_or_default();
         if status == 200
@@ -382,11 +384,25 @@ impl ObjectStore {
         )))
     }
 
+    /// Whether the bucket keeps every version of an object, so what any
+    /// node's key overwrites or deletes can be brought back. `None` when the
+    /// store does not say.
+    pub async fn is_versioned(&self) -> Option<bool> {
+        let response = self
+            .bucket_request(http::Method::GET, "?versioning", Vec::new())
+            .await
+            .ok()
+            .filter(|response| response.status().is_success())?;
+        let text = response.text().await.ok()?;
+        Some(text.contains("<Status>Enabled</Status>"))
+    }
+
     /// A signed request to the bucket itself, tried as often as any other
     /// while the store cannot be reached or answers with a server error.
     async fn bucket_request(
         &self,
         method: http::Method,
+        query: &str,
         body: Vec<u8>,
     ) -> Result<reqwest::Response, Status> {
         let fail = |err: &dyn std::fmt::Display| {
@@ -400,7 +416,7 @@ impl ObjectStore {
         loop {
             let (mut parts, ()) = http::Request::builder()
                 .method(method.clone())
-                .uri(format!("{}/{}", self.endpoint, self.bucket))
+                .uri(format!("{}/{}{query}", self.endpoint, self.bucket))
                 .body(())
                 .map_err(|err| fail(&err))?
                 .into_parts();

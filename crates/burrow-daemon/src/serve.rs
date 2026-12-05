@@ -2288,6 +2288,13 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
                 .ensure_bucket()
                 .await
                 .map_err(|err| anyhow::anyhow!("--object-store: {}", err.message()))?;
+            if store.is_versioned().await != Some(true) {
+                tracing::warn!(
+                    store = store.describe(),
+                    "the object store bucket does not keep object versions, so whatever a \
+                     node's key overwrites or deletes there is gone; enable versioning on it"
+                );
+            }
             let is_conditional = store
                 .probe_conditional_writes()
                 .await
