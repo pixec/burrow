@@ -933,6 +933,29 @@ fn render_host_input(out: &mut String, sandboxes: &[SandboxRules], log: DropLog)
         out,
         "add rule inet {FILTER_TABLE} input iifname \"{TAP_PREFIX}*\" jump tohost"
     );
+    // The resolver and the proxy bind every interface, so that each tap's
+    // gateway address reaches them. They answer sandboxes alone: from any
+    // other interface they take only loopback, from a loopback address, so a
+    // process beside the node cannot reach them, nor reach them under a
+    // sandbox's forged address.
+    let _ = writeln!(out, "add chain inet {FILTER_TABLE} fenced");
+    let _ = writeln!(
+        out,
+        "add rule inet {FILTER_TABLE} input udp dport {DNS_PORT} jump fenced"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {FILTER_TABLE} input tcp dport {{ {DNS_PORT}, {PROXY_PORT} }} jump fenced"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {FILTER_TABLE} fenced iifname \"lo\" ip saddr 127.0.0.0/8 return"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {FILTER_TABLE} fenced iifname \"lo\" ip6 saddr ::1 return"
+    );
+    let _ = writeln!(out, "add rule inet {FILTER_TABLE} fenced counter drop");
     let _ = writeln!(
         out,
         "add rule inet {FILTER_TABLE} tohost ct state established,related accept"
@@ -2367,6 +2390,30 @@ mod tests {
         assert!(!ruleset.contains("antispoof iifname \"bt1\" ip saddr 10.99.0.10 return"));
     }
 
+    /// The resolver and proxy take traffic from a tap, which the tap's own
+    /// chain decides, or from loopback addresses on loopback, and nothing
+    /// from any other interface or under any other source.
+    #[test]
+    fn the_resolver_and_proxy_answer_only_sandboxes_and_loopback() {
+        let ruleset = render(&[sandbox(Mode::Allowlist)]);
+        let line = |rule: &str| {
+            ruleset
+                .find(&format!("add rule inet {FILTER_TABLE} {rule}\n"))
+                .unwrap_or_else(|| panic!("missing {rule}"))
+        };
+        let tohost = line(&format!("input iifname \"{TAP_PREFIX}*\" jump tohost"));
+        assert!(tohost < line(&format!("input udp dport {DNS_PORT} jump fenced")));
+        assert!(
+            tohost
+                < line(&format!(
+                    "input tcp dport {{ {DNS_PORT}, {PROXY_PORT} }} jump fenced"
+                ))
+        );
+        let loopback = line("fenced iifname \"lo\" ip saddr 127.0.0.0/8 return");
+        line("fenced iifname \"lo\" ip6 saddr ::1 return");
+        assert!(loopback < line("fenced counter drop"));
+    }
+
     #[test]
     fn host_services_are_denied_by_default() {
         // Reaching the host means reaching burrowd's own API, so every mode
@@ -3718,7 +3765,10 @@ mod tests {
         let lines: Vec<&str> = ruleset.lines().collect();
         let mut seen = std::collections::BTreeSet::new();
         for (i, line) in lines.iter().enumerate() {
+            // The fence drops what no sandbox sent, which no sandbox's audit
+            // log is for.
             if !line.ends_with(" drop")
+                || line.contains(" fenced ")
                 || line.contains("kbytes/second")
                 || line.contains("ct state new limit")
             {

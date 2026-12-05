@@ -45,8 +45,10 @@ spec:
             - serve
             - --orchestrator
             - http://orchestrator.burrow.svc.cluster.local:7070
+            # The machine's address alone, not every interface hostNetwork
+            # shares with it. Fence it to the orchestrator's pods as well.
             - --listen
-            - 0.0.0.0:7071
+            - $(HOST_IP):7071
             # The orchestrator dials this to reach the node, and peers dial the
             # mesh endpoint. Both are the machine's address under hostNetwork.
             - --advertise
