@@ -1400,49 +1400,41 @@ impl ApiService {
         !self.0.nodes.health(node_id).unwrap_or(false)
     }
 
-    /// Asks a healthy node what the object store holds and records it,
-    /// returning whether `id` turned out to be there.
+    /// Reads what is recorded as stored, returning whether snapshot `id`
+    /// turned out to be durable there.
     async fn refresh_durable(&self, id: &str) -> bool {
-        let Some((_, listed)) = self.store_node().await else {
-            return false;
-        };
-        let is_there = listed.iter().any(|snapshot| snapshot.id == id);
-        self.0.snapshots.reconcile_remote(listed);
+        crate::reconcile_stored(&self.0).await;
+        let is_there = self
+            .0
+            .sandboxes
+            .store()
+            .stored_on(Kind::Snapshot.as_str(), id)
+            .await
+            .is_ok_and(|on| on.is_some());
         if is_there {
             self.0.snapshots.mark_durable(id);
         }
         is_there
     }
 
-    /// A healthy node with the object store configured, and what the store
-    /// lists. A node without one refuses the listing, so it is skipped.
-    async fn store_node(&self) -> Option<(NodeClient, Vec<common::Snapshot>)> {
-        for node_id in self.0.nodes.healthy_ids() {
-            let Some(endpoint) = self.0.nodes.endpoint(&node_id) else {
-                continue;
-            };
-            let Ok(mut client) = self
-                .0
-                .channels
-                .get(&endpoint, &node_id, &self.0.node_keys)
-                .await
-            else {
-                continue;
-            };
-            let Ok(resp) = client
-                .list_durable_snapshots(nodepb::NodeListSnapshotsRequest {
-                    sandbox_id: String::new(),
-                })
-                .await
-            else {
-                continue;
-            };
-            let listed = crate::named_snapshots(&self.0, resp.into_inner().snapshots)
-                .await
-                .ok()?;
-            return Some((client, listed));
-        }
-        None
+    /// A client for the node whose prefix holds `kind` `id`'s stored state,
+    /// the only one whose key can delete it.
+    async fn stored_client(&self, kind: Kind, id: &str) -> Option<NodeClient> {
+        let node_id = self
+            .0
+            .sandboxes
+            .store()
+            .stored_on(kind.as_str(), id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|node| !node.is_empty())?;
+        let endpoint = self.0.nodes.endpoint(&node_id)?;
+        self.0
+            .channels
+            .get(&endpoint, &node_id, &self.0.node_keys)
+            .await
+            .ok()
     }
 
     /// A snapshot this replica has not heard of, asked of every node.
@@ -1519,12 +1511,7 @@ impl ApiService {
         };
         match found {
             Some((node_id, volume)) => self.0.volumes.insert(&node_id, volume),
-            None => {
-                let (_, listed) = self.store_volumes().await?;
-                self.0
-                    .volumes
-                    .reconcile_remote(listed, |node| self.0.nodes.knows(node));
-            }
+            None => crate::reconcile_stored(&self.0).await,
         }
         self.0.volumes.get(name)
     }
@@ -1581,8 +1568,8 @@ impl ApiService {
             && self.0.nodes.endpoint(&snapshot.node_id).is_some())
         .then(|| snapshot.node_id.clone());
         // A node that uploaded a snapshot and died before its next heartbeat
-        // never said so. The store knows, and any node with it configured can
-        // ask, so one is asked before the snapshot is declared stranded.
+        // never said so. The orchestrator recorded the upload, so that is
+        // read before the snapshot is declared stranded.
         if holder.is_none() && !snapshot.is_durable && self.refresh_durable(id).await {
             snapshot.is_durable = true;
         }
@@ -1827,37 +1814,6 @@ impl ApiService {
             );
         }
         Ok(())
-    }
-
-    /// A healthy node with the object store configured, and the volumes the
-    /// store lists.
-    async fn store_volumes(&self) -> Option<(NodeClient, Vec<common::Volume>)> {
-        for node_id in self.0.nodes.healthy_ids() {
-            let Some(endpoint) = self.0.nodes.endpoint(&node_id) else {
-                continue;
-            };
-            let Ok(mut client) = self
-                .0
-                .channels
-                .get(&endpoint, &node_id, &self.0.node_keys)
-                .await
-            else {
-                continue;
-            };
-            let Ok(resp) = client
-                .list_durable_volumes(api::ListVolumesRequest {
-                    node_id: String::new(),
-                })
-                .await
-            else {
-                continue;
-            };
-            let listed = crate::named_volumes(&self.0, resp.into_inner().volumes)
-                .await
-                .ok()?;
-            return Some((client, listed));
-        }
-        None
     }
 
     /// A client for the node holding one volume.
@@ -2625,40 +2581,20 @@ impl ApiService {
             .filter(|sandbox| sandbox.node_id.is_empty())
     }
 
-    /// Deletes the stored state of a sandbox no node holds, through any node
-    /// that can reach the object store.
+    /// Deletes the stored state of a sandbox no node holds, through the node
+    /// whose prefix holds it, the only one whose key can.
     async fn purge(&self, id: &str) -> Result<(), Status> {
-        let mut last = Status::unavailable(format!(
-            "no healthy node to delete sandbox {id}'s stored state through"
-        ));
-        for (node_id, endpoint) in reachable_nodes(&self.0) {
-            let mut client = match self
-                .0
-                .channels
-                .get(&endpoint, &node_id, &self.0.node_keys)
-                .await
-            {
-                Ok(client) => client,
-                Err(err) => {
-                    last = Status::unavailable(format!("cannot reach node {node_id}: {err}"));
-                    continue;
-                }
-            };
-            match client
-                .purge_sandbox(nodepb::NodeSandboxRef {
-                    sandbox_id: id.to_string(),
-                })
-                .await
-            {
-                Ok(_) => return Ok(()),
-                // A node without the store.
-                Err(status) if status.code() == tonic::Code::FailedPrecondition => {
-                    last = status;
-                }
-                Err(status) => return Err(status),
-            }
-        }
-        Err(last)
+        let mut client = self.stored_client(Kind::Sandbox, id).await.ok_or_else(|| {
+            Status::unavailable(format!(
+                "the node holding sandbox {id}'s stored state is unreachable"
+            ))
+        })?;
+        client
+            .purge_sandbox(nodepb::NodeSandboxRef {
+                sandbox_id: id.to_string(),
+            })
+            .await
+            .map(drop)
     }
 
     /// Returns what a deleted sandbox was charged: its CPU, which the node
@@ -3708,7 +3644,8 @@ impl Burrow for ApiService {
     /// Deletes a snapshot, which always succeeds once its row is gone. The
     /// node holding it is told at once if it answers, and otherwise destroys
     /// its copy at its next heartbeat; a copy in the object store is deleted
-    /// through any node that can reach it, or collected once no row names it.
+    /// through the node whose prefix holds it, or collected once no row
+    /// names it.
     async fn delete_snapshot(
         &self,
         req: Request<api::SnapshotRef>,
@@ -3740,7 +3677,7 @@ impl Burrow for ApiService {
                 .await
                 .ok(),
             None => match held.is_some_and(|snapshot| snapshot.is_durable) {
-                true => self.store_node().await.map(|(client, _)| client),
+                true => self.stored_client(Kind::Snapshot, &id).await,
                 false => None,
             },
         };
@@ -3903,8 +3840,8 @@ impl Burrow for ApiService {
     /// Deletes a volume, which always succeeds once its row is gone, unless
     /// a sandbox has it attached. The node holding it is told at once if it
     /// answers, and otherwise destroys it at its next heartbeat; a copy in
-    /// the object store is deleted through any node that can reach it, or
-    /// collected once no row names it.
+    /// the object store is deleted through the node whose prefix holds it,
+    /// or collected once no row names it.
     async fn delete_volume(
         &self,
         req: Request<api::VolumeRef>,
@@ -3950,13 +3887,15 @@ impl Burrow for ApiService {
             return Err(Status::not_found(format!("no volume {name}")));
         }
         let deleted = match held {
-            Some(volume) if volume.node_id.is_empty() => match self.store_volumes().await {
-                Some((mut client, _)) => client
-                    .purge_volume(api::VolumeRef { name: name.clone() })
-                    .await
-                    .map(drop),
-                None => Ok(()),
-            },
+            Some(volume) if volume.node_id.is_empty() => {
+                match self.stored_client(Kind::Volume, &name).await {
+                    Some(mut client) => client
+                        .purge_volume(api::VolumeRef { name: name.clone() })
+                        .await
+                        .map(drop),
+                    None => Ok(()),
+                }
+            }
             Some(volume) => match self.0.nodes.endpoint(&volume.node_id) {
                 Some(endpoint) => match self
                     .0
@@ -4312,6 +4251,7 @@ impl Burrow for ApiService {
                 true => req.from.clone(),
                 false => String::new(),
             },
+            self.0.object_store.clone(),
         )
         .await?;
         let slot = match self

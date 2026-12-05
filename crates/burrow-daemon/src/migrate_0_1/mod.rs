@@ -7,9 +7,12 @@
 //!   uploaded to the object store.
 //! - [`uids`]: every VMM ran as one uid; each sandbox's files go to its own.
 //! - [`encryption`]: guest data was kept in the clear; it is sealed.
+//! - [`layout`]: stored state was kept at the root of the store's prefix;
+//!   each node now keeps its own under `nodes/<node>/`.
 
 pub mod builds;
 pub mod encryption;
+pub mod layout;
 pub mod uids;
 
 /// What has to happen before the node reads its state: warm snapshots back
@@ -38,7 +41,8 @@ pub fn after_registration(manager: crate::sandbox::SandboxManager, data_dir: std
     STARTED.call_once(|| {
         tokio::spawn(async move {
             if let Ok(store) = manager.object_store()
-                && let Err(err) = builds::upload_missing(&store.plain(), &data_dir).await
+                && let Err(err) =
+                    builds::upload_missing(&store.plain(), &store.shared(), &data_dir).await
             {
                 tracing::warn!(
                     err = err.message(),

@@ -322,7 +322,7 @@ impl SandboxManager {
         let switched = async {
             self.claim_volumes(id, &policy.volumes, guest_os).await?;
             let linked = async {
-                let sources = self.volume_sources(id, &mut policy.volumes, false).await?;
+                let sources = self.volume_sources(&mut policy.volumes, false).await?;
                 self.finish_workdir(
                     &staged_workdir,
                     hypervisor,

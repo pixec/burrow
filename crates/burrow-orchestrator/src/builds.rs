@@ -172,6 +172,9 @@ pub struct Recorder {
     parent: String,
     is_begun: bool,
     is_finished: bool,
+    /// Where each build the node reports is published, from the node's
+    /// prefix into `shared/`, before it is recorded ready.
+    fleet: Option<crate::objstore::FleetStore>,
 }
 
 impl Recorder {
@@ -191,6 +194,7 @@ impl Recorder {
         tag: String,
         node_id: String,
         parent: String,
+        fleet: Option<crate::objstore::FleetStore>,
     ) -> Result<Self, Status> {
         let mut recorder = Self {
             store,
@@ -201,6 +205,7 @@ impl Recorder {
             parent,
             is_begun: false,
             is_finished: false,
+            fleet,
         };
         if !recorder.name.is_empty() {
             recorder.start().await?;
@@ -229,6 +234,7 @@ impl Recorder {
         match &log.event {
             Some(api::build_log::Event::Layer(layer)) => {
                 let digest = verified(layer)?;
+                self.publish(&digest).await?;
                 let template = match self.name.is_empty() {
                     true => layer.template.clone(),
                     false => self.name.clone(),
@@ -249,6 +255,7 @@ impl Recorder {
             }
             Some(api::build_log::Event::Done(done)) => {
                 let digest = verified(done)?;
+                self.publish(&digest).await?;
                 if !self.is_begun {
                     self.name = done.template.clone();
                     self.parent = done.parent_digest.clone();
@@ -284,6 +291,19 @@ impl Recorder {
                 }
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Copies a build the node uploaded to its own prefix into `shared/`,
+    /// where every node fetches builds from.
+    async fn publish(&self, digest: &str) -> Result<(), Status> {
+        match &self.fleet {
+            Some(fleet) => {
+                fleet
+                    .publish_build(&crate::objstore::node_root(&self.node_id), digest)
+                    .await
+            }
+            None => Ok(()),
         }
     }
 

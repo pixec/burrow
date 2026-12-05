@@ -676,13 +676,11 @@ impl VolumeStore {
 
     /// A read-only copy of a durable volume another node holds, for a sandbox
     /// here mounting it read-only: `generation`, or the latest uploaded one.
-    /// Every reader here of one generation shares the copy, and the store
-    /// pins the generation for `sandbox_id` until [`Self::unpin`].
+    /// Every reader here of one generation shares the copy.
     pub async fn reader_copy(
         &self,
         name: &str,
         generation: Option<u64>,
-        sandbox_id: &str,
     ) -> Result<(PathBuf, u64), Status> {
         validate_name(name)?;
         let store = self
@@ -690,6 +688,9 @@ impl VolumeStore {
             .as_ref()
             .ok_or_else(|| Status::not_found(format!("no volume {name} on this node")))?;
         let store = &self.taken_up(store, name).await?;
+        let store = &store
+            .for_object(burrow_common::datakey::Kind::Volume, name)
+            .await?;
         let held = crate::volstore::read(store, name)
             .await?
             .filter(|held| held.manifest.state != crate::volstore::STATE_DELETING)
@@ -731,17 +732,7 @@ impl VolumeStore {
                 "fetched a read-only copy of the volume"
             );
         }
-        crate::volstore::pin(store, name, sandbox_id, generation).await?;
         Ok((image, generation))
-    }
-
-    /// Lets go of the generation a deleted sandbox read from a copy.
-    pub async fn unpin(&self, name: &str, sandbox_id: &str) {
-        if let Some(store) = &self.object_store
-            && let Err(err) = crate::volstore::unpin(store, name, sandbox_id).await
-        {
-            tracing::warn!(volume = name, sandbox = sandbox_id, %err, "could not unpin a volume");
-        }
     }
 
     /// The sandbox writing a volume now, if any.
@@ -912,13 +903,17 @@ impl VolumeStore {
             .await
             .map_err(|err| Status::internal(format!("volume dir: {err}")))?;
         let building = dir.join(format!("{IMAGE}.building"));
-        let local = match crate::volstore::adopt(store, name, &node_id, from, &building).await {
-            Ok(local) => local,
-            Err(err) => {
-                let _ = tokio::fs::remove_dir_all(&dir).await;
-                return Err(err);
-            }
-        };
+        let source = &store
+            .for_object(burrow_common::datakey::Kind::Volume, name)
+            .await?;
+        let local =
+            match crate::volstore::adopt(store, source, name, &node_id, from, &building).await {
+                Ok(local) => local,
+                Err(err) => {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                    return Err(err);
+                }
+            };
         let meta = Meta {
             name: name.to_string(),
             size_mib: local.manifest.size_mib,
@@ -972,18 +967,8 @@ impl VolumeStore {
             .ok_or_else(|| Status::failed_precondition("this node has no object store"))?;
         Ok(crate::volstore::list(store)
             .await?
-            .into_iter()
-            .map(|manifest| common::Volume {
-                name: manifest.name,
-                node_id: manifest.node_id,
-                size_mib: manifest.size_mib,
-                attached_to: String::new(),
-                labels: manifest.labels,
-                created_at_unix_ms: manifest.created_at_ms,
-                is_durable: true,
-                uploaded_at_unix_ms: manifest.uploaded_at_ms,
-                lessee: String::new(),
-            })
+            .iter()
+            .map(crate::volstore::Manifest::to_proto)
             .collect())
     }
 
@@ -1746,7 +1731,7 @@ mod tests {
         assert!(!b.is_local("remote"));
         b.claim("sbx_r1", &[mount("remote", "/data", true)])
             .unwrap();
-        let (copy, generation) = b.reader_copy("remote", None, "sbx_r1").await.unwrap();
+        let (copy, generation) = b.reader_copy("remote", None).await.unwrap();
         assert_eq!(generation, first);
         assert_eq!(std::fs::read(&copy).unwrap(), vec![5u8; 8192]);
         assert!(std::fs::metadata(&copy).unwrap().permissions().readonly());
@@ -1776,20 +1761,16 @@ mod tests {
         assert_eq!(std::fs::read(&copy).unwrap(), vec![5u8; 8192]);
         b.claim("sbx_r2", &[mount("remote", "/data", true)])
             .unwrap();
-        let (newer, generation) = b.reader_copy("remote", None, "sbx_r2").await.unwrap();
+        let (newer, generation) = b.reader_copy("remote", None).await.unwrap();
         assert_eq!(generation, second);
         assert_eq!(std::fs::read(&newer).unwrap()[..4096], [6u8; 4096]);
-        let (pinned, generation) = b
-            .reader_copy("remote", Some(first), "sbx_r3")
-            .await
-            .unwrap();
+        let (pinned, generation) = b.reader_copy("remote", Some(first)).await.unwrap();
         assert_eq!((pinned, generation), (copy.clone(), first));
 
         b.release_all("sbx_r1");
         assert!(copy.exists(), "another reader here still has the volume");
         b.release_all("sbx_r2");
         assert!(!copy.exists() && !newer.exists());
-        b.unpin("remote", "sbx_r1").await;
         std::fs::remove_dir_all(&dir_a).unwrap();
         let _ = std::fs::remove_dir_all(&dir_b);
     }

@@ -31,7 +31,18 @@
 //! the lease a node holds through its heartbeats, that is what keeps one
 //! sandbox from running in two places.
 //!
-//! Layout, under the store's prefix:
+//! Each node keeps what it uploads under its own prefix, and a manifest names
+//! only objects beside it. A node adopting a sandbox reads the holder's
+//! objects through reads the orchestrator signs, claims it in a manifest of
+//! its own, and puts its whole state under its own prefix at its first
+//! upload, after which the orchestrator records it as the place the sandbox
+//! is stored. Exclusion between nodes is the orchestrator's: it places a
+//! sandbox on one node at a time, at a raised placement generation, and a
+//! node stops resuming on its own say once its lease lapses. The holder's
+//! manifest still records `running` before a resume, so an adopter that
+//! reads it refuses state the guest has moved on from.
+//!
+//! Layout, under the node's prefix:
 //!
 //! ```text
 //! sandboxes/<id>/manifest.json
@@ -285,6 +296,11 @@ pub struct LocalState {
     pub memory: ImageIndex,
     pub disk_index: ImageIndex,
     pub logs: std::collections::BTreeMap<String, LogImage>,
+    /// The node whose prefix holds what this names. Only state under this
+    /// node's own prefix is reused by its next upload; anything else is put
+    /// there whole.
+    #[serde(default)]
+    pub store_node: String,
 }
 
 /// One command log file as uploaded.
@@ -455,7 +471,8 @@ pub async fn upload(
     let boot_file = draft.boot_file();
     let kernel = stamp(boot_file)?;
     let rootfs = stamp(TEMPLATE_ROOTFS)?;
-    let known = previous.map(LocalState::digests).unwrap_or_default();
+    let reusable = previous.filter(|p| p.store_node == store.node());
+    let known = reusable.map(LocalState::digests).unwrap_or_default();
 
     let blob = |file: &'static str, stamp: &Stamp, held: Option<(&Stamp, String)>| {
         let path = workdir.join(file);
@@ -472,7 +489,7 @@ pub async fn upload(
     let boot_digest = blob(
         boot_file,
         &kernel,
-        previous.map(|p| (&p.kernel, p.manifest.boot_digest().to_string())),
+        reusable.map(|p| (&p.kernel, p.manifest.boot_digest().to_string())),
     )
     .await?;
     // The image goes to the store once, as chunks every disk cloned from it
@@ -481,21 +498,21 @@ pub async fn upload(
     crate::rootdisk::upload_image(store, &image).await?;
     let rootfs_digest = image.digest.clone();
 
-    let reuse = previous
+    let reuse = reusable
         .filter(|p| layers.starts_with(&p.layers))
         .map(|p| Reuse {
             index: &p.memory,
             covered: p.layers.len(),
         });
     let memory = crate::chunks::put_image(store, workdir, chain, reuse, &known).await?;
-    let disk_index = match previous.filter(|p| p.disk == disk) {
+    let disk_index = match reusable.filter(|p| p.disk == disk) {
         Some(previous) => previous.disk_index.clone(),
         None => {
             crate::chunks::put_disk(store, &workdir.join(disk_file), Some(&image), &known).await?
         }
     };
 
-    let logs = upload_logs(store, logs_dir, previous, &known).await?;
+    let logs = upload_logs(store, logs_dir, reusable, &known).await?;
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -560,6 +577,7 @@ pub async fn upload(
         memory,
         disk_index,
         logs,
+        store_node: store.node().to_string(),
     };
     save_local(workdir, &local).await?;
     // A previous upload that never heard back may or may not have landed.
@@ -568,8 +586,9 @@ pub async fn upload(
     local.is_published = true;
     save_local(workdir, &local).await?;
     crate::rootdisk::confirm_image(store, &image).await?;
+    record_stored(&id).await?;
 
-    if let Some(previous) = previous
+    if let Some(previous) = reusable
         && previous.manifest.generation != generation
     {
         delete_generation(store, &id, previous.manifest.generation).await;
@@ -583,6 +602,15 @@ pub async fn upload(
         "sandbox state is in the object store"
     );
     Ok(local)
+}
+
+/// Tells the orchestrator this node's prefix holds the sandbox's latest
+/// state. Until it has, the upload is not done: a node adopting the sandbox
+/// would read the older state where the orchestrator last recorded it.
+async fn record_stored(id: &str) -> Result<(), Status> {
+    crate::keys::installed()
+        .record_stored(burrow_common::datakey::Kind::Sandbox, id, None, None)
+        .await
 }
 
 /// Records in the store that the sandbox is about to run on `node_id`, which
@@ -681,6 +709,45 @@ pub async fn write_held(
         }
         None if may_create => replace_manifest(store, None, next).await,
         _ => Err(lost(&next.id, current.as_ref())),
+    }
+}
+
+/// Claims a sandbox read from `source` as `claimed`, in this node's own
+/// manifest. Conditional on the version read when `source` is this node's
+/// own prefix; otherwise on whatever this node's prefix holds for it, which
+/// is at most a stale copy from an earlier stay.
+pub async fn claim(
+    store: &ObjectStore,
+    source: &ObjectStore,
+    held: &Held,
+    claimed: &Manifest,
+) -> Result<Held, Status> {
+    if source.owner() == store.node() {
+        return replace_manifest(store, Some(held), claimed).await;
+    }
+    let current = read_manifest(store, &claimed.id).await?;
+    replace_manifest(store, current.as_ref(), claimed).await
+}
+
+/// Takes back what [`claim`] wrote for a failed adopt at `placement`: the
+/// manifest as it was read, when it was this node's own, and otherwise the
+/// claim itself, leaving the holder's manifest as the one to adopt from.
+pub async fn release_claim(
+    store: &ObjectStore,
+    source: &ObjectStore,
+    node_id: &str,
+    read: &Manifest,
+    placement: u64,
+) -> Result<(), Status> {
+    if source.owner() == store.node() {
+        let back = handed_back(read, placement);
+        return write_held(store, node_id, &back, false).await.map(drop);
+    }
+    match read_manifest(store, &read.id).await? {
+        Some(held) if held.manifest.node_id == node_id && held.manifest.placement == placement => {
+            store.delete(&manifest_key(&read.id)).await
+        }
+        _ => Ok(()),
     }
 }
 
@@ -838,6 +905,14 @@ pub async fn stage(
     let fetched_small = started.elapsed();
     keep_image(manifest, dest).await?;
 
+    store
+        .prefetch(
+            memory
+                .chunks
+                .values()
+                .map(|digest| crate::chunks::chunk_key(digest)),
+        )
+        .await?;
     let hydrator = Hydrator::begin(store.clone(), memory.clone(), &dest.join(memory_file))
         .map_err(|err| Status::internal(format!("preparing guest memory: {err}")))?;
     // The pages the guest was using, fetched alongside the disk rather than
@@ -883,6 +958,7 @@ pub async fn stage(
         memory,
         disk_index,
         logs,
+        store_node: store.owner().to_string(),
     };
     save_local(dest, &local).await?;
     tracing::info!(
@@ -983,7 +1059,9 @@ pub async fn upload_disk_checkpoint(
         true => (Stamp::default(), String::new()),
         false => {
             let kernel = stamp(boot_file)?;
-            let digest = match previous.filter(|p| p.kernel == kernel) {
+            let digest = match previous
+                .filter(|p| p.store_node == store.node() && p.kernel == kernel)
+            {
                 Some(previous) => previous.manifest.boot_digest().to_string(),
                 None => crate::snapshot::put_blob(&store.plain(), &workdir.join(boot_file)).await?,
             };
@@ -1006,9 +1084,10 @@ pub async fn upload_disk_checkpoint(
         .as_ref()
         .map(|image| image.digest.clone())
         .unwrap_or_default();
-    let known = previous.map(LocalState::digests).unwrap_or_default();
+    let reusable = previous.filter(|p| p.store_node == store.node());
+    let known = reusable.map(LocalState::digests).unwrap_or_default();
     let base_path = workdir.join(CHECKPOINT_BASE);
-    let previous_disk = previous
+    let previous_disk = reusable
         .filter(|p| p.manifest.checkpoint == CHECKPOINT_DISK && !p.disk_index.chunks.is_empty());
     let base = match previous_disk {
         Some(previous) if tokio::fs::try_exists(&base_path).await.unwrap_or(false) => {
@@ -1067,6 +1146,7 @@ pub async fn upload_disk_checkpoint(
         memory: ImageIndex::default(),
         disk_index,
         logs: Default::default(),
+        store_node: store.node().to_string(),
     };
     save_local(workdir, &local).await?;
     let may_create = previous.is_none_or(|previous| !previous.is_published);
@@ -1076,8 +1156,9 @@ pub async fn upload_disk_checkpoint(
     if let Some(image) = &image {
         crate::rootdisk::confirm_image(store, image).await?;
     }
+    record_stored(&id).await?;
     let _ = tokio::fs::rename(capture, &base_path).await;
-    if let Some(previous) = previous
+    if let Some(previous) = reusable
         && previous.manifest.generation != generation
     {
         delete_generation(store, &id, previous.manifest.generation).await;
@@ -1189,6 +1270,7 @@ pub async fn stage_disk(
         memory: ImageIndex::default(),
         disk_index,
         logs: Default::default(),
+        store_node: store.owner().to_string(),
     };
     save_local(dest, &local).await?;
     Ok(local)
@@ -1390,6 +1472,7 @@ pub async fn collect_garbage(
     }
 
     stale += crate::volstore::collect_refs(store, GARBAGE_GRACE, &mut referenced).await?;
+    stale += crate::buildstore::collect_staged(store, GARBAGE_GRACE).await?;
     crate::buildstore::remote_refs(store, &mut images).await?;
     let images =
         crate::rootdisk::remote_image_refs(store, &images, GARBAGE_GRACE, &mut referenced).await?;
@@ -1497,6 +1580,7 @@ pub(crate) mod tests {
             memory: ImageIndex::default(),
             disk_index: ImageIndex::default(),
             logs: Default::default(),
+            store_node: "test".into(),
         };
         mark_running(&store, &dir, &mut local, "node-a")
             .await

@@ -1,5 +1,12 @@
 //! The fleet's object store, spoken to as S3 through Apache OpenDAL.
 //!
+//! Each node writes only under its own prefix, `nodes/<node>/`, and reads
+//! builds from `shared/`, which the orchestrator alone writes. What another
+//! node stored is read through a handle for that one sandbox, snapshot or
+//! volume ([`ObjectStore::for_object`]), whose requests go to reads the
+//! orchestrator signs for exactly the keys asked: the node's own key never
+//! reaches another node's prefix.
+//!
 //! Whole objects only: put, get, head, delete and a prefix listing. Requests
 //! go out on the node's own TLS stack, reqwest on rustls and ring, so the
 //! musl cross build stays free of a second one. Credentials come from the
@@ -18,6 +25,7 @@
 //! tries together. Sockets carry TCP keepalive, and the pool drops a
 //! connection idle long enough that the network may have forgotten it.
 
+use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::path::Path;
 use std::sync::Arc;
@@ -73,6 +81,124 @@ pub struct ObjectStore {
     /// volume's guest data, under its data key. `None` for what has no
     /// guest data in it: template builds and images.
     seal: Option<Arc<burrow_common::datakey::DataKey>>,
+    /// The node whose prefix this handle is rooted at: this node's own.
+    node: String,
+    /// `shared/`, where the orchestrator publishes builds.
+    shared: Option<Arc<ObjectStore>>,
+    /// The store's prefix itself, where state was kept before node prefixes.
+    /// Read by [`crate::migrate_0_1::layout`] alone.
+    legacy: Option<Arc<ObjectStore>>,
+    /// A handle that only reads: `shared/`, or another node's objects.
+    is_read_only: bool,
+    /// Reads of another node's objects, through URLs the orchestrator signs.
+    grants: Option<Arc<Grants>>,
+}
+
+/// Where the objects of one sandbox, snapshot or volume another node stored
+/// are read from: URLs the orchestrator signed for each key, asked for in
+/// batches and asked for again once they lapse.
+pub struct Grants {
+    kind: burrow_common::datakey::Kind,
+    id: String,
+    /// The node whose prefix holds them, empty for the layout before node
+    /// prefixes.
+    owner: String,
+    urls: std::sync::Mutex<HashMap<String, (String, i64)>>,
+}
+
+/// Keys asked for in one grant.
+const GRANT_BATCH: usize = 500;
+/// A signed URL is asked for again this long before it lapses.
+const GRANT_MARGIN_MS: i64 = 60_000;
+
+impl Grants {
+    async fn url(&self, key: &str) -> Result<String, Status> {
+        let now = burrow_common::unix_now_ms();
+        let stale: Vec<String> = {
+            let urls = self.urls.lock().unwrap();
+            if let Some((url, expires)) = urls.get(key)
+                && *expires - GRANT_MARGIN_MS > now
+            {
+                return Ok(url.clone());
+            }
+            std::iter::once(key.to_string())
+                .chain(
+                    urls.iter()
+                        .filter(|(held, (_, expires))| {
+                            held.as_str() != key && *expires - GRANT_MARGIN_MS <= now
+                        })
+                        .map(|(held, _)| held.clone()),
+                )
+                .take(GRANT_BATCH)
+                .collect()
+        };
+        self.fetch(stale).await?;
+        self.urls
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|(url, _)| url.clone())
+            .ok_or_else(|| Status::internal(format!("no signed read of {key} came back")))
+    }
+
+    async fn fetch(&self, keys: Vec<String>) -> Result<(), Status> {
+        let grant = crate::keys::installed()
+            .grant_reads(self.kind, &self.id, &keys)
+            .await?
+            .ok_or_else(|| {
+                Status::aborted(format!(
+                    "{} {} is now stored on this node",
+                    self.kind.as_str(),
+                    self.id
+                ))
+            })?;
+        if grant.owner != self.owner {
+            return Err(Status::aborted(format!(
+                "{} {} is now stored on node {:?}, not {:?}",
+                self.kind.as_str(),
+                self.id,
+                grant.owner,
+                self.owner
+            )));
+        }
+        let mut urls = self.urls.lock().unwrap();
+        for (key, url) in keys.into_iter().zip(grant.urls) {
+            urls.insert(key, (url, grant.expires_at_ms));
+        }
+        Ok(())
+    }
+
+    fn forget(&self, key: &str) {
+        self.urls.lock().unwrap().remove(key);
+    }
+
+    /// Asks for every key in `keys` not yet granted, in batches.
+    async fn prefetch(&self, keys: Vec<String>) -> Result<(), Status> {
+        let now = burrow_common::unix_now_ms();
+        let missing: Vec<String> = {
+            let urls = self.urls.lock().unwrap();
+            let mut seen = std::collections::HashSet::new();
+            keys.into_iter()
+                .filter(|key| {
+                    urls.get(key)
+                        .is_none_or(|(_, expires)| *expires - GRANT_MARGIN_MS <= now)
+                })
+                .filter(|key| seen.insert(key.clone()))
+                .collect()
+        };
+        for batch in missing.chunks(GRANT_BATCH) {
+            self.fetch(batch.to_vec()).await?;
+        }
+        Ok(())
+    }
+}
+
+/// A grant the orchestrator gave: the node holding the object, a URL per
+/// key asked for, and when they lapse.
+pub struct Grant {
+    pub owner: String,
+    pub urls: Vec<String>,
+    pub expires_at_ms: i64,
 }
 
 /// Where the store is, from the flags: `s3://bucket/prefix` and an endpoint,
@@ -87,6 +213,9 @@ pub struct Options {
     pub uploads: usize,
     /// Chunk puts in flight per upload, which is per sandbox.
     pub uploads_per_sandbox: usize,
+    /// The key's access key id and secret, a line each, in place of the
+    /// environment's.
+    pub credentials_file: Option<std::path::PathBuf>,
 }
 
 struct Credentials {
@@ -145,7 +274,9 @@ impl Timeouts {
 }
 
 impl ObjectStore {
-    pub fn open(options: &Options) -> anyhow::Result<Self> {
+    /// The store as node `node` reaches it: rooted at its own prefix, with
+    /// `shared/` beside it.
+    pub fn open(options: &Options, node: &str) -> anyhow::Result<Self> {
         let rest = options
             .url
             .strip_prefix("s3://")
@@ -157,21 +288,64 @@ impl ObjectStore {
         if bucket.is_empty() {
             anyhow::bail!("--object-store names no bucket");
         }
-        let access_key = std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_default();
-        let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_default();
+        let (access_key, secret_key) = match &options.credentials_file {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|err| {
+                    anyhow::anyhow!("--object-store-credentials-file {}: {err}", path.display())
+                })?;
+                let mut lines = text.lines().map(str::trim);
+                (
+                    lines.next().unwrap_or_default().to_string(),
+                    lines.next().unwrap_or_default().to_string(),
+                )
+            }
+            None => (
+                std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_default(),
+                std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_default(),
+            ),
+        };
         if access_key.is_empty() || secret_key.is_empty() {
-            anyhow::bail!("--object-store needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY");
+            anyhow::bail!(
+                "--object-store needs a key: --object-store-credentials-file, or \
+                 AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
+            );
         }
-        Self::with_timeouts(
+        if node.is_empty() || node.contains('/') {
+            anyhow::bail!(
+                "--object-store needs this node's id, which names its prefix in the store: pass \
+                 --node-id"
+            );
+        }
+        let credentials = || Credentials {
+            access_key: access_key.clone(),
+            secret_key: secret_key.clone(),
+        };
+        let under = |dir: &str| match prefix {
+            "" => dir.to_string(),
+            prefix => format!("{prefix}/{dir}"),
+        };
+        let mut shared = Self::with_timeouts(
             options,
             bucket,
-            prefix,
-            Credentials {
-                access_key,
-                secret_key,
-            },
+            &under("shared"),
+            credentials(),
             Timeouts::DEFAULT,
-        )
+        )?;
+        shared.is_read_only = true;
+        let mut legacy =
+            Self::with_timeouts(options, bucket, prefix, credentials(), Timeouts::DEFAULT)?;
+        legacy.is_read_only = true;
+        let mut store = Self::with_timeouts(
+            options,
+            bucket,
+            &under(&format!("nodes/{node}")),
+            credentials(),
+            Timeouts::DEFAULT,
+        )?;
+        store.node = node.to_string();
+        store.shared = Some(Arc::new(shared));
+        store.legacy = Some(Arc::new(legacy));
+        Ok(store)
     }
 
     fn with_timeouts(
@@ -244,7 +418,82 @@ impl ObjectStore {
             requeue_after: REQUEUE_AFTER,
             timeouts,
             seal: None,
+            node: "test".to_string(),
+            shared: None,
+            legacy: None,
+            is_read_only: false,
+            grants: None,
         })
+    }
+
+    /// The node this store is rooted at.
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    /// The node whose prefix this handle reads: this node's, or the holder
+    /// of the object it was opened for ([`Self::for_object`]).
+    pub fn owner(&self) -> &str {
+        match &self.grants {
+            Some(grants) => &grants.owner,
+            None => &self.node,
+        }
+    }
+
+    /// `shared/`, where published builds are read from.
+    pub fn shared(&self) -> Self {
+        match &self.shared {
+            Some(shared) => shared.as_ref().clone(),
+            None => self.plain(),
+        }
+    }
+
+    /// The store's prefix itself, where state was kept before node prefixes.
+    pub fn legacy(&self) -> Option<Self> {
+        self.legacy.as_ref().map(|legacy| legacy.as_ref().clone())
+    }
+
+    /// A handle reading `kind` `id`'s stored state wherever it is: this one
+    /// when this node's prefix holds it, otherwise one that reads the
+    /// holder's objects through the orchestrator. Sealing carries over.
+    pub async fn for_object(
+        &self,
+        kind: burrow_common::datakey::Kind,
+        id: &str,
+    ) -> Result<Self, Status> {
+        let Some(grant) = crate::keys::installed().grant_reads(kind, id, &[]).await? else {
+            return Ok(self.clone());
+        };
+        Ok(Self {
+            grants: Some(Arc::new(Grants {
+                kind,
+                id: id.to_string(),
+                owner: grant.owner,
+                urls: Default::default(),
+            })),
+            is_read_only: true,
+            ..self.clone()
+        })
+    }
+
+    /// Readies reads of `keys` through another node's grant in batches, so
+    /// a restore is not one request to the orchestrator per chunk. Nothing
+    /// for this node's own objects.
+    pub async fn prefetch(&self, keys: impl IntoIterator<Item = String>) -> Result<(), Status> {
+        match &self.grants {
+            Some(grants) => grants.prefetch(keys.into_iter().collect()).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses a write through a handle that only reads.
+    fn writable(&self, key: &str) -> Result<(), Status> {
+        match self.is_read_only {
+            true => Err(Status::internal(format!(
+                "{key} is not written through a handle that only reads"
+            ))),
+            false => Ok(()),
+        }
     }
 
     /// This store, sealing chunks and files under `key`: the handle for one
@@ -331,6 +580,7 @@ impl ObjectStore {
     /// Puts a chunk, holding one of the node's upload slots while it is sent
     /// and retried.
     pub async fn put_chunk(&self, key: &str, bytes: Vec<u8>) -> Result<(), Status> {
+        self.writable(key)?;
         let _slot = self
             .uploads
             .acquire()
@@ -350,7 +600,9 @@ impl ObjectStore {
             .bucket_request(http::Method::HEAD, "", Vec::new())
             .await?;
         match head.status().as_u16() {
-            200 => return Ok(()),
+            // A key scoped to this node's prefix may not look at the bucket
+            // itself, which is there for it to have been scoped to.
+            200 | 403 => return Ok(()),
             404 => {}
             status => {
                 return Err(Status::unavailable(format!(
@@ -477,6 +729,7 @@ impl ObjectStore {
     /// Puts a file, sealed whole when this handle seals. A plain file larger
     /// than a part goes up in parts, one at a time.
     pub async fn put_file(&self, key: &str, path: &Path) -> Result<(), Status> {
+        self.writable(key)?;
         if self.seal.is_some() {
             let bytes = tokio::fs::read(path).await.map_err(|err| {
                 Status::internal(format!("reading {} to upload: {err}", path.display()))
@@ -519,6 +772,7 @@ impl ObjectStore {
     }
 
     pub async fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> Result<(), Status> {
+        self.writable(key)?;
         self.bounded(self.op.write(key, bytes))
             .await
             .map(drop)
@@ -538,6 +792,7 @@ impl ObjectStore {
         bytes: Vec<u8>,
         expect: Option<&str>,
     ) -> Result<Option<String>, Status> {
+        self.writable(key)?;
         let put = self.op.write_with(key, bytes);
         let put = match expect {
             Some(etag) => put.if_match(etag),
@@ -581,7 +836,7 @@ impl ObjectStore {
     /// Streams an object into a file, created fresh. `None` when it does not
     /// exist.
     pub async fn get_to_file(&self, key: &str, path: &Path) -> Result<Option<()>, Status> {
-        if self.seal.is_some() {
+        if self.seal.is_some() || self.grants.is_some() {
             let Some(bytes) = self.get_chunk(key).await? else {
                 return Ok(None);
             };
@@ -620,6 +875,9 @@ impl ObjectStore {
         &self,
         key: &str,
     ) -> Result<Option<(Vec<u8>, String)>, Status> {
+        if let Some(grants) = &self.grants {
+            return self.get_granted(grants, key).await;
+        }
         let read = async {
             let reader = self.op.reader(key).await?;
             let bytes = reader.read(..).await?.to_vec();
@@ -638,6 +896,9 @@ impl ObjectStore {
     }
 
     pub async fn exists(&self, key: &str) -> Result<bool, Status> {
+        if let Some(grants) = &self.grants {
+            return Ok(self.get_granted(grants, key).await?.is_some());
+        }
         Ok(self.stat(key).await?.is_some())
     }
 
@@ -652,6 +913,7 @@ impl ObjectStore {
     }
 
     async fn stat(&self, key: &str) -> Result<Option<opendal::Metadata>, Status> {
+        self.listable(key)?;
         match self.bounded(self.op.stat(key)).await {
             Ok(meta) => Ok(Some(meta)),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -660,6 +922,7 @@ impl ObjectStore {
     }
 
     pub async fn delete(&self, key: &str) -> Result<(), Status> {
+        self.writable(key)?;
         self.bounded(self.op.delete(key))
             .await
             .map_err(|err| unavailable("delete", key, err))
@@ -667,6 +930,7 @@ impl ObjectStore {
 
     /// Whether any object is under `prefix`.
     pub async fn has_any(&self, prefix: &str) -> Result<bool, Status> {
+        self.listable(prefix)?;
         let found = async {
             let mut lister = self.op.lister_with(prefix).recursive(true).limit(1).await?;
             while let Some(entry) = lister.try_next().await? {
@@ -697,6 +961,7 @@ impl ObjectStore {
         &self,
         prefix: &str,
     ) -> Result<Vec<(String, Option<std::time::SystemTime>)>, Status> {
+        self.listable(prefix)?;
         let list = |err| unavailable("list", prefix, err);
         let mut lister = self
             .bounded(self.op.lister_with(prefix).recursive(true))
@@ -713,6 +978,79 @@ impl ObjectStore {
             }
         }
         Ok(keys)
+    }
+}
+
+impl ObjectStore {
+    fn listable(&self, prefix: &str) -> Result<(), Status> {
+        match &self.grants {
+            Some(grants) => Err(Status::internal(format!(
+                "{prefix} on node {:?} is not listed through a grant",
+                grants.owner
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// An object of another node's, read through the URL the orchestrator
+    /// signed for it, with its ETag. A URL the store refuses is asked for
+    /// again once, in case it lapsed.
+    async fn get_granted(
+        &self,
+        grants: &Grants,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, String)>, Status> {
+        let fail = |err: &dyn std::fmt::Display| {
+            Status::unavailable(format!(
+                "object store get {key} on node {:?}: {err}",
+                grants.owner
+            ))
+        };
+        let mut backoff = INITIAL_BACKOFF;
+        let mut attempt = 1;
+        let mut is_resigned = false;
+        loop {
+            let url = grants.url(key).await?;
+            let sent = tokio::time::timeout(self.timeouts.operation, async {
+                let response = self.http.get(&url).send().await?;
+                let status = response.status();
+                let etag = response
+                    .headers()
+                    .get(http::header::ETAG)
+                    .and_then(|etag| etag.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let bytes = match status.is_success() {
+                    true => response.bytes().await?.to_vec(),
+                    false => Vec::new(),
+                };
+                Ok::<_, reqwest::Error>((status, etag, bytes))
+            })
+            .await;
+            let err: Box<dyn std::fmt::Display + Send + Sync> = match sent {
+                Ok(Ok((status, etag, bytes))) if status.is_success() => {
+                    return Ok(Some((bytes, etag)));
+                }
+                Ok(Ok((status, _, _))) if status == http::StatusCode::NOT_FOUND => {
+                    return Ok(None);
+                }
+                Ok(Ok((status, _, _))) if status == http::StatusCode::FORBIDDEN && !is_resigned => {
+                    grants.forget(key);
+                    is_resigned = true;
+                    continue;
+                }
+                Ok(Ok((status, _, _))) if !status.is_server_error() => return Err(fail(&status)),
+                Ok(Ok((status, _, _))) => Box::new(status),
+                Ok(Err(err)) => Box::new(err),
+                Err(_) => Box::new("timed out"),
+            };
+            if attempt >= self.attempts {
+                return Err(fail(&err));
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            attempt += 1;
+        }
     }
 }
 
@@ -934,6 +1272,7 @@ pub(crate) mod fake {
             attempts,
             uploads,
             uploads_per_sandbox,
+            credentials_file: None,
         }
     }
 

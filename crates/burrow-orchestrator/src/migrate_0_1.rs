@@ -54,6 +54,89 @@ pub async fn record_holdings(
     }
 }
 
+/// Records the durable snapshots and volumes a node lists from the layout
+/// before node prefixes, each as stored nowhere but there unless its node
+/// has uploaded it since. Asked of every node as it registers, until every
+/// node's key is scoped to its own prefix and the listing comes back empty.
+pub async fn record_legacy_stored(
+    state: &OrchestratorState,
+    node_id: &str,
+    client: &mut crate::api::NodeClient,
+) {
+    use prost::Message as _;
+    let listed = match client
+        .list_legacy_stored(burrow_proto::node::v1::NodeListStoredRequest {})
+        .await
+    {
+        Ok(listed) => listed.into_inner(),
+        Err(err) => {
+            tracing::debug!(node_id, %err, "no listing of state stored before node prefixes");
+            return;
+        }
+    };
+    let store = state.sandboxes.store();
+    let snapshots = listed
+        .snapshots
+        .iter()
+        .map(|snapshot| ("snapshot", snapshot.id.clone(), snapshot.encode_to_vec()));
+    let volumes = listed
+        .volumes
+        .iter()
+        .map(|volume| ("volume", volume.name.clone(), volume.encode_to_vec()));
+    for (kind, id, record) in snapshots.chain(volumes) {
+        if let Err(err) = store.record_stored_if_absent(kind, &id, "", &record).await {
+            tracing::warn!(kind, id, %err, "could not record state stored before node prefixes");
+        }
+    }
+}
+
+/// Publishes to `shared/` every build with a row that the layout before node
+/// prefixes holds and `shared/` lacks, so nodes whose keys reach only their
+/// own prefix and `shared/` still fetch it. Retried until a pass finishes.
+pub async fn publish_legacy_builds(state: std::sync::Arc<OrchestratorState>) {
+    let (Some(fleet), Some(rows)) = (state.object_store.clone(), state.store.clone()) else {
+        return;
+    };
+    loop {
+        let pass = async {
+            let shared: HashSet<String> = fleet
+                .builds_under(crate::objstore::SHARED)
+                .await?
+                .into_iter()
+                .collect();
+            let kept: HashSet<String> = rows
+                .list_builds(None)
+                .await
+                .map_err(|err| tonic::Status::unavailable(err.to_string()))?
+                .into_iter()
+                .filter(|build| build.status != burrow_store::DROPPED)
+                .map(|build| build.digest)
+                .collect();
+            let mut published = 0;
+            for digest in fleet.builds_under("").await? {
+                if shared.contains(&digest) || !kept.contains(&digest) {
+                    continue;
+                }
+                fleet.publish_build("", &digest).await?;
+                published += 1;
+            }
+            Ok::<_, tonic::Status>(published)
+        };
+        match pass.await {
+            Ok(published) => {
+                if published > 0 {
+                    tracing::info!(published, "published builds stored before node prefixes");
+                }
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(%err, "could not publish builds stored before node prefixes");
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        }
+    }
+}
+
 /// Where a key of state stored before node prefixes is.
 pub fn legacy_key(key: &str) -> String {
     key.to_string()

@@ -472,6 +472,9 @@ pub async fn patch(
         .and_then(|file| file.set_len(size).map(|()| file))
         .map_err(|err| Status::internal(format!("opening {}: {err}", path.display())))?;
     let file = Arc::new(file);
+    store
+        .prefetch(differing.values().flatten().map(|digest| chunk_key(digest)))
+        .await?;
     let fetched = std::sync::atomic::AtomicU64::new(0);
     let count = differing.len();
     let mut results = futures::stream::iter(differing)
@@ -586,6 +589,9 @@ pub async fn get_image(store: &ObjectStore, index: &ImageIndex, path: &Path) -> 
         .iter()
         .map(|(&n, digest)| (index.range(n).0, digest.clone()))
         .collect();
+    store
+        .prefetch(chunks.iter().map(|(_, digest)| chunk_key(digest)))
+        .await?;
     let mut results = futures::stream::iter(chunks)
         .map(|(start, digest)| {
             let file = Arc::clone(&file);
@@ -946,6 +952,10 @@ impl Hydrator {
                 wanted.sort_unstable();
                 wanted
             };
+            let keys = wanted.iter().map(|n| chunk_key(&self.index.chunks[n]));
+            if let Err(err) = self.store.prefetch(keys.collect::<Vec<_>>()).await {
+                tracing::warn!(path = %self.path.display(), %err, "could not ready the image's reads");
+            }
             let failed = std::sync::atomic::AtomicUsize::new(0);
             futures::stream::iter(wanted)
                 .for_each_concurrent(PARALLELISM, |n| {

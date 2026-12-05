@@ -88,14 +88,17 @@ spec:
             - $(NODE_NAME).sandbox.example.com
             # The fleet's object store, which every node needs: template
             # builds, and the snapshots, suspended sandboxes and volumes that
-            # outlive a node. Credentials come from the burrow-object-store
-            # secret below.
+            # outlive a node. Each node writes only under nodes/<node id>/
+            # with a key of its own, from the burrow-object-store secret
+            # below: one entry per machine, named after it.
             - --object-store
             - s3://burrow
             - --object-store-endpoint
             - https://s3.eu-west-1.amazonaws.com
             - --object-store-region
             - eu-west-1
+            - --object-store-credentials-file
+            - /etc/burrow/object-store/$(NODE_NAME)
             # Optional: one fleet TLS inspection root, so an inspected sandbox
             # can move between nodes. Without it each node generates its own
             # and keeps its inspected sandboxes. Run `burrowd ca init` once and
@@ -128,16 +131,6 @@ spec:
                 secretKeyRef:
                   name: burrow-tokens
                   key: node-token
-            - name: AWS_ACCESS_KEY_ID
-              valueFrom:
-                secretKeyRef:
-                  name: burrow-object-store
-                  key: access-key-id
-            - name: AWS_SECRET_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: burrow-object-store
-                  key: secret-access-key
             - name: RUST_LOG
               value: info
           # What burrowd itself needs, not what its sandboxes do: a sandbox is
@@ -172,6 +165,9 @@ spec:
             # follows the machine and not the pod.
             - name: data
               mountPath: /var/lib/burrow
+            - name: object-store
+              mountPath: /etc/burrow/object-store
+              readOnly: true
             # - name: inspect
             #   mountPath: /etc/burrow/inspect
             #   readOnly: true
@@ -192,6 +188,10 @@ spec:
           hostPath:
             path: /var/lib/burrow
             type: DirectoryOrCreate
+        - name: object-store
+          secret:
+            secretName: burrow-object-store
+            defaultMode: 0400
         # - name: inspect
         #   secret:
         #     secretName: burrow-inspect

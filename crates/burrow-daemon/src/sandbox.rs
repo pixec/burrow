@@ -4576,8 +4576,8 @@ impl SandboxManager {
             let (hypervisor, _) = environment.machine()?;
             self.require_hypervisor(hypervisor)
         };
-        let fetch =
-            crate::buildstore::fetch(self.object_store()?, &self.config.data_dir, key, accept);
+        let store = self.object_store()?.shared();
+        let fetch = crate::buildstore::fetch(&store, &self.config.data_dir, key, accept);
         let fetched = match tokio::time::timeout(crate::buildstore::FETCH_TIMEOUT, fetch).await {
             Ok(fetched) => fetched,
             Err(_) => Err(Status::unavailable(format!(
@@ -9759,7 +9759,6 @@ impl SandboxManager {
     /// a copy in between.
     async fn volume_sources(
         &self,
-        sandbox_id: &str,
         mounts: &mut [common::VolumeMount],
         is_pinned: bool,
     ) -> Result<Vec<PathBuf>, Status> {
@@ -9771,10 +9770,7 @@ impl SandboxManager {
                 continue;
             }
             let pinned = (is_pinned && mount.generation != 0).then_some(mount.generation);
-            let (copy, generation) = self
-                .volumes
-                .reader_copy(&mount.volume, pinned, sandbox_id)
-                .await?;
+            let (copy, generation) = self.volumes.reader_copy(&mount.volume, pinned).await?;
             mount.generation = generation;
             sources.push(copy);
         }
@@ -9926,7 +9922,7 @@ impl SandboxManager {
         // every failure below answers through [`Provisioning::fail`].
         let mut guard = Provisioning::new(self, &id, &workdir);
         let mut policy = policy;
-        let sources = match self.volume_sources(&id, &mut policy.volumes, false).await {
+        let sources = match self.volume_sources(&mut policy.volumes, false).await {
             Ok(sources) => sources,
             Err(err) => return Err(guard.fail(err).await),
         };
@@ -11605,10 +11601,7 @@ impl SandboxManager {
         };
         self.claim_volumes(&id, &policy.volumes, guest_os).await?;
         let mut guard = Provisioning::new(self, &id, &workdir);
-        let sources = match self
-            .volume_sources(&id, &mut policy.volumes, is_attached)
-            .await
-        {
+        let sources = match self.volume_sources(&mut policy.volumes, is_attached).await {
             Ok(sources) => sources,
             Err(err) => return Err(guard.fail(err).await),
         };
@@ -12623,9 +12616,6 @@ impl SandboxManager {
             }
             None => self.forget_stored(&sandbox).await,
         }
-        for mount in policy.volumes.iter().filter(|mount| mount.generation != 0) {
-            self.volumes.unpin(&mount.volume, id).await;
-        }
         // Closed before the rows go, so the same one function ends every
         // session and the store is never left holding an open one.
         self.close_session(&sandbox, ENDED_DELETED).await;
@@ -13240,7 +13230,13 @@ impl SandboxManager {
                 .get(burrow_common::datakey::Kind::Sandbox, sandbox.id())
                 .await
             {
-                Ok(key) => crate::chunks::Hydrator::resume(store.sealed(key), &path),
+                Ok(key) => match store
+                    .for_object(burrow_common::datakey::Kind::Sandbox, sandbox.id())
+                    .await
+                {
+                    Ok(source) => crate::chunks::Hydrator::resume(source.sealed(key), &path),
+                    Err(err) => Some(Err(std::io::Error::other(err.message().to_string()))),
+                },
                 Err(err) => Some(Err(std::io::Error::other(err.message().to_string()))),
             },
         };
@@ -13622,8 +13618,7 @@ impl SandboxManager {
             .object_store
             .as_ref()
             .ok_or_else(|| Status::failed_precondition("this node has no object store"))?;
-        crate::durable::purge(store, id, None).await?;
-        crate::volstore::unpin_all(store, id).await
+        crate::durable::purge(store, id, None).await
     }
 
     /// Takes over a sandbox from the object store and resumes it here.
@@ -13653,6 +13648,9 @@ impl SandboxManager {
         )
         .await;
         let store = &store.sealed(key);
+        let source = &store
+            .for_object(burrow_common::datakey::Kind::Sandbox, &id)
+            .await?;
         let releasing = self.releasing.lock().unwrap().get(&id).cloned();
         if let Some(gate) = releasing {
             drop(gate.lock().await);
@@ -13673,7 +13671,7 @@ impl SandboxManager {
             self.destroy(&id, Destroy::Unlisted(stale)).await?;
         }
         let started = std::time::Instant::now();
-        let held = crate::durable::read_manifest(store, &id)
+        let held = crate::durable::read_manifest(source, &id)
             .await?
             .ok_or_else(|| {
                 Status::not_found(format!("sandbox {id} has no state in the object store"))
@@ -13749,13 +13747,13 @@ impl SandboxManager {
         let read = started.elapsed();
         if boots {
             let booted = self
-                .adopt_booting(store, &held, record, node_id, generation)
+                .adopt_booting(store, source, &held, record, node_id, generation)
                 .await;
             self.creating.lock().await.remove(&id);
             return booted;
         }
         let adopted = self
-            .adopt_inner(store, &held, record, node_id.clone(), generation)
+            .adopt_inner(store, source, &held, record, node_id.clone(), generation)
             .await;
         let (sandbox, from, _disk) = match adopted {
             Ok(adopted) => adopted,
@@ -13783,7 +13781,8 @@ impl SandboxManager {
             if let Err(err) = self.tear_down(Arc::clone(&sandbox)).await {
                 tracing::warn!(sandbox = id, %err, "could not release a failed adopt");
             }
-            self.hand_back(store, &node_id, manifest, generation).await;
+            self.hand_back(store, source, &node_id, manifest, generation)
+                .await;
             return Err(err);
         }
         let handshaken = started.elapsed();
@@ -13813,6 +13812,7 @@ impl SandboxManager {
     async fn adopt_inner(
         &self,
         store: &crate::objstore::ObjectStore,
+        source: &crate::objstore::ObjectStore,
         held: &crate::durable::Held,
         record: common::Sandbox,
         node_id: String,
@@ -13830,11 +13830,11 @@ impl SandboxManager {
         // follows too, and handed back if it never does. Conditional on the
         // manifest read above, so a node that lost the race to another stops
         // here.
-        crate::durable::replace_manifest(store, Some(held), &claimed).await?;
+        crate::durable::claim(store, source, held, &claimed).await?;
         let provisioned = self
             .provision_restored(
                 RestoreSource::Stored {
-                    store,
+                    store: source,
                     manifest: &claimed,
                 },
                 record.id.clone(),
@@ -13848,7 +13848,8 @@ impl SandboxManager {
         let (sandbox, disk) = match provisioned {
             Ok(provisioned) => provisioned,
             Err(err) => {
-                self.hand_back(store, &node_id, manifest, generation).await;
+                self.hand_back(store, source, &node_id, manifest, generation)
+                    .await;
                 return Err(err);
             }
         };
@@ -13884,6 +13885,7 @@ impl SandboxManager {
     async fn adopt_booting(
         &self,
         store: &crate::objstore::ObjectStore,
+        source: &crate::objstore::ObjectStore,
         held: &crate::durable::Held,
         record: common::Sandbox,
         node_id: String,
@@ -13896,14 +13898,15 @@ impl SandboxManager {
         claimed.state = crate::durable::STATE_RUNNING.to_string();
         claimed.node_id = node_id.clone();
         claimed.placement = generation;
-        crate::durable::replace_manifest(store, Some(held), &claimed).await?;
+        crate::durable::claim(store, source, held, &claimed).await?;
         let sandbox = match self
-            .provision_from_checkpoint(store, &claimed, record, node_id.clone())
+            .provision_from_checkpoint(source, &claimed, record, node_id.clone())
             .await
         {
             Ok(sandbox) => sandbox,
             Err(err) => {
-                self.hand_back(store, &node_id, manifest, generation).await;
+                self.hand_back(store, source, &node_id, manifest, generation)
+                    .await;
                 return Err(err);
             }
         };
@@ -13915,7 +13918,8 @@ impl SandboxManager {
             if let Err(err) = self.tear_down(sandbox).await {
                 tracing::warn!(sandbox = id, %err, "could not release a failed adopt");
             }
-            self.hand_back(store, &node_id, manifest, generation).await;
+            self.hand_back(store, source, &node_id, manifest, generation)
+                .await;
             return Err(err);
         }
         tracing::info!(
@@ -13954,7 +13958,7 @@ impl SandboxManager {
         self.require_volumes(&policy.volumes)?;
         let guest_os = burrow_vmm::GuestOs::from_record(&record.guest_os).unwrap_or_default();
         let mut guard = Provisioning::new(self, &id, &workdir);
-        let sources = match self.volume_sources(&id, &mut policy.volumes, true).await {
+        let sources = match self.volume_sources(&mut policy.volumes, true).await {
             Ok(sources) => sources,
             Err(err) => return Err(guard.fail(err).await),
         };
@@ -14090,12 +14094,14 @@ impl SandboxManager {
     async fn hand_back(
         &self,
         store: &crate::objstore::ObjectStore,
+        source: &crate::objstore::ObjectStore,
         node_id: &str,
         manifest: &crate::durable::Manifest,
         generation: u64,
     ) {
-        let back = crate::durable::handed_back(manifest, generation);
-        if let Err(err) = crate::durable::write_held(store, node_id, &back, false).await {
+        if let Err(err) =
+            crate::durable::release_claim(store, source, node_id, manifest, generation).await
+        {
             tracing::error!(
                 sandbox = manifest.id,
                 %err,
@@ -16150,6 +16156,7 @@ pub(crate) mod tests {
             memory: Default::default(),
             disk_index: Default::default(),
             logs: Default::default(),
+            store_node: "test".into(),
         });
         manager
             .sandboxes

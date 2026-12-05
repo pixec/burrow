@@ -201,6 +201,14 @@ impl FleetStore {
         Ok(keys)
     }
 
+    async fn exists(&self, path: &str) -> Result<bool, Status> {
+        match self.op.stat(path).await {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(unavailable("head", path, err)),
+        }
+    }
+
     async fn modified(&self, path: &str) -> Result<Option<std::time::SystemTime>, Status> {
         match self.op.stat(path).await {
             Ok(meta) => Ok(meta.last_modified().map(std::time::SystemTime::from)),
@@ -234,6 +242,7 @@ impl FleetStore {
             .map_err(|_| Status::data_loss(format!("build {parsed}'s manifest is not UTF-8")))?;
         let manifest =
             burrow_common::build::Manifest::verified(&text, &parsed).map_err(Status::data_loss)?;
+        let label = parsed.to_string();
         let mut copied = 0usize;
         for file in artifacts(&manifest)? {
             let index_key = format!("{IMAGES}{file}.caibx");
@@ -253,10 +262,25 @@ impl FleetStore {
                 .map(|id| burrow_common::caibx::chunk_key(&id))
                 .collect();
             copied += chunks.len();
+            let label = &label;
+            // A chunk the build shares with the build it was made from is
+            // uploaded with that one alone, which is in `shared/` already.
             futures::stream::iter(chunks)
                 .map(|key| async move {
-                    self.copy(&format!("{from}{key}"), &format!("{SHARED}{key}"))
-                        .await
+                    let to = format!("{SHARED}{key}");
+                    match self.op.copy(&format!("{from}{key}"), &to).await {
+                        Ok(_) => Ok(()),
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            match self.exists(&to).await? {
+                                true => Ok(()),
+                                false => Err(Status::failed_precondition(format!(
+                                    "build {label} names chunk {key}, which is neither under \
+                                     {from} nor in {SHARED}"
+                                ))),
+                            }
+                        }
+                        Err(err) => Err(unavailable("copy", &key, err)),
+                    }
                 })
                 .buffer_unordered(COPIES)
                 .try_collect::<Vec<()>>()
@@ -277,6 +301,20 @@ impl FleetStore {
             "build published to the shared prefix"
         );
         Ok(())
+    }
+
+    /// The builds under `root`, as digests.
+    pub async fn builds_under(&self, root: &str) -> Result<Vec<String>, Status> {
+        let prefix = format!("{root}{BUILDS}");
+        Ok(self
+            .list_aged(&prefix)
+            .await?
+            .into_iter()
+            .filter_map(|(key, _)| {
+                let hex = key.strip_prefix(&prefix)?.strip_suffix(".json")?;
+                burrow_common::build::Digest::parse(hex).map(|digest| digest.to_string())
+            })
+            .collect())
     }
 
     /// The builds `shared/` has held for longer than `grace`.

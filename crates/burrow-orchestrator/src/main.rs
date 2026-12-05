@@ -742,6 +742,7 @@ impl NodeRegistry for NodeRegistryService {
             .stored_on(kind.as_str(), &id)
             .await
             .map_err(|err| Status::unavailable(format!("reading where it is stored: {err}")))?;
+        let owner = owner.filter(|owner| !owner.is_empty());
         if owner.as_deref() == Some(node_id.as_str()) {
             return Ok(Response::new(nodepb::GrantReadsResponse {
                 owner_node_id: node_id,
@@ -1104,31 +1105,6 @@ async fn inventory(state: &OrchestratorState, node_id: &str, client: &mut crate:
         },
         Err(err) => tracing::warn!(node_id, %err, "node snapshot inventory unavailable"),
     }
-    // What the object store holds, as this node sees it. Any node with the
-    // store configured answers the same, and one without refuses.
-    match client
-        .list_durable_snapshots(nodepb::NodeListSnapshotsRequest {
-            sandbox_id: String::new(),
-        })
-        .await
-    {
-        Ok(resp) => match named_snapshots(state, resp.into_inner().snapshots).await {
-            Ok(listed) => {
-                let (adopted, forgotten) = state.snapshots.reconcile_remote(listed);
-                if adopted > 0 || !forgotten.is_empty() {
-                    tracing::info!(
-                        node_id,
-                        adopted,
-                        forgotten = forgotten.len(),
-                        "reconciled snapshots with the object store"
-                    );
-                }
-            }
-            Err(err) => tracing::warn!(node_id, %err, "could not read snapshot rows"),
-        },
-        Err(err) if err.code() == tonic::Code::FailedPrecondition => {}
-        Err(err) => tracing::warn!(node_id, %err, "object store snapshot inventory unavailable"),
-    }
 
     match client
         .list_volumes(burrow_proto::api::v1::ListVolumesRequest {
@@ -1145,30 +1121,68 @@ async fn inventory(state: &OrchestratorState, node_id: &str, client: &mut crate:
         },
         Err(err) => tracing::warn!(node_id, %err, "node volume inventory unavailable"),
     }
-    match client
-        .list_durable_volumes(burrow_proto::api::v1::ListVolumesRequest {
-            node_id: String::new(),
+    migrate_0_1::record_legacy_stored(state, &node_id, client).await;
+    reconcile_stored(state).await;
+}
+
+/// Makes the snapshots and volumes no node holds exactly the durable ones
+/// recorded as stored, as each was when it was last uploaded.
+pub async fn reconcile_stored(state: &OrchestratorState) {
+    use prost::Message as _;
+    let store = state.sandboxes.store();
+    let records = |kind: &'static str| async move {
+        store.stored_records(kind).await.map(|rows| {
+            rows.into_iter()
+                .map(|(_, _, record)| record)
+                .collect::<Vec<Vec<u8>>>()
         })
-        .await
-    {
-        Ok(resp) => match named_volumes(state, resp.into_inner().volumes).await {
-            Ok(listed) => {
-                let (adopted, forgotten) = state
-                    .volumes
-                    .reconcile_remote(listed, |node| state.nodes.knows(node));
-                if adopted > 0 || forgotten > 0 {
-                    tracing::info!(
-                        node_id,
-                        adopted,
-                        forgotten,
-                        "reconciled volumes with the object store"
-                    );
+    };
+    match records("snapshot").await {
+        Ok(rows) => {
+            let listed = rows
+                .iter()
+                .filter_map(|record| burrow_proto::common::v1::Snapshot::decode(&record[..]).ok())
+                .filter(|snapshot| snapshot.is_durable)
+                .collect();
+            match named_snapshots(state, listed).await {
+                Ok(listed) => {
+                    let (adopted, forgotten) = state.snapshots.reconcile_remote(listed);
+                    if adopted > 0 || !forgotten.is_empty() {
+                        tracing::info!(
+                            adopted,
+                            forgotten = forgotten.len(),
+                            "reconciled snapshots with what is stored"
+                        );
+                    }
                 }
+                Err(err) => tracing::warn!(%err, "could not read snapshot rows"),
             }
-            Err(err) => tracing::warn!(node_id, %err, "could not read volume rows"),
-        },
-        Err(err) if err.code() == tonic::Code::FailedPrecondition => {}
-        Err(err) => tracing::warn!(node_id, %err, "object store volume inventory unavailable"),
+        }
+        Err(err) => tracing::warn!(%err, "could not read stored snapshots"),
+    }
+    match records("volume").await {
+        Ok(rows) => {
+            let listed = rows
+                .iter()
+                .filter_map(|record| burrow_proto::common::v1::Volume::decode(&record[..]).ok())
+                .collect();
+            match named_volumes(state, listed).await {
+                Ok(listed) => {
+                    let (adopted, forgotten) = state
+                        .volumes
+                        .reconcile_remote(listed, |node| state.nodes.knows(node));
+                    if adopted > 0 || forgotten > 0 {
+                        tracing::info!(
+                            adopted,
+                            forgotten,
+                            "reconciled volumes with what is stored"
+                        );
+                    }
+                }
+                Err(err) => tracing::warn!(%err, "could not read volume rows"),
+            }
+        }
+        Err(err) => tracing::warn!(%err, "could not read stored volumes"),
     }
 }
 
@@ -1618,6 +1632,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     tokio::spawn(builds::retain_forever(Arc::clone(&state)));
     tokio::spawn(collect::run(Arc::clone(&state)));
     tokio::spawn(cpubase::log_at_startup(Arc::clone(&state)));
+    tokio::spawn(migrate_0_1::publish_legacy_builds(Arc::clone(&state)));
     let advertise = match args.advertise.clone() {
         Some(address) => Some(address),
         None => own_address().await,

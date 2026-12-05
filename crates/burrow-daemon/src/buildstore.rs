@@ -1,12 +1,15 @@
 //! Builds in the object store, the one place nodes get them from.
 //!
-//! A node that finishes a build uploads it before it reports it: every file
-//! the manifest names as chunks and an index under `images/`, keyed by the
-//! file's digest as a suspended sandbox's image is, then the manifest itself,
-//! byte for byte, at `builds/<hex>.json`. The orchestrator tags a build only
-//! on that report, so a tag never names a build the store does not hold.
+//! A node that finishes a build uploads it under its own prefix before it
+//! reports it: every file the manifest names as chunks and an index under
+//! `images/`, keyed by the file's digest as a suspended sandbox's image is,
+//! then the manifest itself, byte for byte, at `builds/<hex>.json`. On that
+//! report the orchestrator copies the build into `shared/`, which only it
+//! writes, and only then tags it, so a tag never names a build the store
+//! does not hold.
 //!
-//! A node that needs a build it does not hold fetches it: the manifest,
+//! A node that needs a build it does not hold fetches it from `shared/`: the
+//! manifest,
 //! verified against the digest, then each file assembled from the chunks of
 //! builds it already holds where it can and from the store otherwise, and
 //! checked whole against the manifest. The build is published with one
@@ -29,10 +32,6 @@ use crate::chunks::LocalChunk;
 use crate::objstore::ObjectStore;
 
 const BUILDS: &str = "builds/";
-
-/// How long a build's manifest is in the store before the orchestrator may
-/// collect it: longer than any upload takes to be reported.
-pub const GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The longest a node spends fetching one build. Each request to the store
 /// is bounded on its own; this bounds a fetch that keeps making slow
@@ -300,43 +299,24 @@ async fn local_chunks(data_dir: &Path, blobs: &BlobStore) -> HashMap<String, Loc
     chunks
 }
 
-/// The builds whose manifests the store has held for longer than `grace`,
-/// for the orchestrator to collect those no row keeps.
-pub async fn stored(
+/// Deletes the manifests of builds this node uploaded more than `grace` ago.
+/// A build is uploaded under the node's own prefix only for the orchestrator
+/// to publish it to `shared/` as it is reported, so what is left past that
+/// is published or abandoned, and its files go with the collector once no
+/// manifest names them.
+pub async fn collect_staged(
     store: &ObjectStore,
     grace: std::time::Duration,
-) -> Result<Vec<String>, Status> {
+) -> Result<usize, Status> {
     let cutoff = std::time::SystemTime::now() - grace;
-    Ok(store
-        .list_aged(BUILDS)
-        .await?
-        .into_iter()
-        .filter(|(_, modified)| modified.is_some_and(|at| at <= cutoff))
-        .filter_map(|(key, _)| {
-            let hex = key.strip_prefix(BUILDS)?.strip_suffix(".json")?;
-            Digest::parse(hex).map(|digest| digest.to_string())
-        })
-        .collect())
-}
-
-/// Deletes a build's manifest from the store, unless it was put again
-/// within `grace`: a node uploading the same build again is about to report
-/// it. Its files go with the collector's next pass once no build names them.
-pub async fn purge(
-    store: &ObjectStore,
-    digest: &str,
-    grace: std::time::Duration,
-) -> Result<bool, Status> {
-    let key = crate::template::key_of(digest)?;
-    let object = manifest_key(&key);
-    let cutoff = std::time::SystemTime::now() - grace;
-    match store.modified(&object).await? {
-        Some(at) if at <= cutoff => {
-            store.delete(&object).await?;
-            Ok(true)
+    let mut removed = 0;
+    for (key, modified) in store.list_aged(BUILDS).await? {
+        if modified.is_some_and(|at| at <= cutoff) {
+            store.delete(&key).await?;
+            removed += 1;
         }
-        _ => Ok(false),
     }
+    Ok(removed)
 }
 
 /// The digests of every file the builds in the store name, for the
@@ -552,19 +532,17 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&b);
     }
 
-    /// A build is listed for collection once its manifest is past the
-    /// grace, purged only then, and its files go with the next chunk
-    /// collection once no build names them.
+    /// A build this node uploaded stays under its prefix only until the
+    /// grace has passed: then its manifest goes, and its files with the
+    /// collector's next passes once nothing names them.
     #[tokio::test]
-    async fn a_purged_build_leaves_its_files_to_the_collector() {
+    async fn an_uploaded_build_leaves_the_node_prefix_after_the_grace() {
         let (store, _, objects) = crate::objstore::fake::controlled().await;
-        let a = scratch("purge");
+        let a = scratch("staged");
         let key = build(&a, &disk(&[2]), "").await;
         upload(&store, &a, &key, "").await.unwrap();
-        let digest = crate::template::digest_of(&key);
         let grace = std::time::Duration::from_secs(3600);
-        assert!(stored(&store, grace).await.unwrap().is_empty());
-        assert!(!purge(&store, &digest, grace).await.unwrap());
+        assert_eq!(collect_staged(&store, grace).await.unwrap(), 0);
 
         let collector = crate::snapshot::SnapshotStore::new(
             &a.join("collector"),
@@ -576,15 +554,8 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .age("", std::time::Duration::from_secs(3 * 24 * 3600));
-        crate::durable::collect_garbage(&store, &collector)
-            .await
-            .unwrap();
-        assert!(!objects.lock().unwrap().keys("chunks.castr/").is_empty());
-        assert!(!objects.lock().unwrap().keys("images/").is_empty());
-
-        assert_eq!(stored(&store, grace).await.unwrap(), vec![digest.clone()]);
-        assert!(purge(&store, &digest, grace).await.unwrap());
-        // The first pass takes the indexes, the next the chunks they named.
+        // The first pass takes the manifest and the indexes no build names,
+        // the next the chunks they named.
         for _ in 0..2 {
             crate::durable::collect_garbage(&store, &collector)
                 .await

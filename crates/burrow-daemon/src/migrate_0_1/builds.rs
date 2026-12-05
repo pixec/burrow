@@ -9,9 +9,9 @@
 //! start.
 //!
 //! A build retention had dropped before this node came back is uploaded
-//! too, and is collected again once its manifest is past
-//! [`crate::buildstore::GRACE`]: the collector keeps only builds with a row
-//! that is not dropped, and only a ready row resolves for a create.
+//! too, and is collected again: the orchestrator publishes only builds with
+//! a row, and the node's collector removes what it uploaded once the grace
+//! has passed.
 
 use std::path::Path;
 
@@ -19,14 +19,21 @@ use tonic::Status;
 
 use crate::objstore::ObjectStore;
 
-/// Uploads every build this node holds that the store lacks, and returns
-/// their directory keys. One that fails is logged and left for the next
-/// start.
-pub async fn upload_missing(store: &ObjectStore, data_dir: &Path) -> Result<Vec<String>, Status> {
+/// Uploads every build this node holds that `shared` lacks into `store`, and
+/// returns their directory keys. One that fails is logged and left for the
+/// next start.
+pub async fn upload_missing(
+    store: &ObjectStore,
+    shared: &ObjectStore,
+    data_dir: &Path,
+) -> Result<Vec<String>, Status> {
     let mut uploaded = Vec::new();
     for info in crate::template::list(data_dir).await {
         let key = crate::template::key_of(&info.digest)?;
-        if store.exists(&crate::buildstore::manifest_key(&key)).await? {
+        if shared
+            .exists(&crate::buildstore::manifest_key(&key))
+            .await?
+        {
             continue;
         }
         tracing::info!(
@@ -66,11 +73,16 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::NotFound);
 
         assert_eq!(
-            super::upload_missing(&store, &a).await.unwrap(),
+            super::upload_missing(&store, &store, &a).await.unwrap(),
             vec![missing.clone()]
         );
         assert_eq!(objects.lock().unwrap().keys("builds/").len(), 2);
-        assert!(super::upload_missing(&store, &a).await.unwrap().is_empty());
+        assert!(
+            super::upload_missing(&store, &store, &a)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             crate::buildstore::fetch(&store, &b, &missing, |_| Ok(()))
                 .await
@@ -96,7 +108,7 @@ mod tests {
             .unwrap();
         assert!(!objects.lock().unwrap().keys("chunks.castr/").is_empty());
         assert_eq!(
-            super::upload_missing(&store, &a).await.unwrap(),
+            super::upload_missing(&store, &store, &a).await.unwrap(),
             vec![key.clone()]
         );
         assert_eq!(

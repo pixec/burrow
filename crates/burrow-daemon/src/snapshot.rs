@@ -707,6 +707,14 @@ impl SnapshotStore {
         if let Some(image) = image {
             crate::rootdisk::confirm_image(remote, image).await?;
         }
+        crate::keys::installed()
+            .record_stored(
+                burrow_common::datakey::Kind::Snapshot,
+                id,
+                Some(manifest.to_proto()),
+                None,
+            )
+            .await?;
         write_manifest(dir, manifest).await?;
         tracing::info!(
             snapshot = id,
@@ -735,6 +743,9 @@ impl SnapshotStore {
             id,
         )
         .await;
+        let remote = &remote
+            .for_object(burrow_common::datakey::Kind::Snapshot, id)
+            .await?;
         let Some(bytes) = remote.get_bytes(&remote_key(id, MANIFEST)).await? else {
             return Err(Status::not_found(format!(
                 "no snapshot {id} on this node or in the object store"
@@ -796,6 +807,14 @@ impl SnapshotStore {
         // by path, for the links it hands out. Readers of a snapshot all
         // arrive through `fetching`, which this call still holds.
         let path = live.join(memory_file(layout)?);
+        remote
+            .prefetch(
+                memory
+                    .chunks
+                    .values()
+                    .map(|digest| crate::chunks::chunk_key(digest)),
+            )
+            .await?;
         let hydrator = Hydrator::begin(remote.clone(), memory, &path)
             .map_err(|err| Status::internal(format!("preparing {}: {err}", path.display())))?;
         hydrator.start();
@@ -1081,28 +1100,7 @@ impl SnapshotStore {
                 "this node has no object store configured",
             ));
         };
-        let mut out = Vec::new();
-        for key in remote.list("snapshots/").await? {
-            let Some(rest) = key.strip_prefix("snapshots/") else {
-                continue;
-            };
-            let Some((id, file)) = rest.split_once('/') else {
-                continue;
-            };
-            if file != MANIFEST || validate_id(id).is_err() {
-                continue;
-            }
-            let Some(bytes) = remote.get_bytes(&key).await? else {
-                continue;
-            };
-            if let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
-                && manifest.format == MANIFEST_FORMAT
-                && manifest.is_durable
-            {
-                out.push(manifest.to_proto());
-            }
-        }
-        Ok(out)
+        list_stored(remote).await
     }
 
     /// Ids of the snapshots here whose upload has finished.
@@ -1275,7 +1273,12 @@ impl SnapshotStore {
             &self.remote,
             crate::chunks::marker_path(&dir.join(memory)).exists(),
         ) {
-            (Some(remote), true) => Some(self.sealed(remote, id).await?),
+            (Some(remote), true) => {
+                let remote = remote
+                    .for_object(burrow_common::datakey::Kind::Snapshot, id)
+                    .await?;
+                Some(self.sealed(&remote, id).await?)
+            }
             _ => None,
         };
         // A sandbox on another mount cannot share the inode, so it waits for
@@ -1482,6 +1485,34 @@ impl SnapshotStore {
         manifest.is_evicted = true;
         write_manifest(&self.dir(id), &manifest).await
     }
+}
+
+/// The durable snapshots `remote` holds.
+pub async fn list_stored(
+    remote: &crate::objstore::ObjectStore,
+) -> Result<Vec<common::Snapshot>, Status> {
+    let mut out = Vec::new();
+    for key in remote.list("snapshots/").await? {
+        let Some(rest) = key.strip_prefix("snapshots/") else {
+            continue;
+        };
+        let Some((id, file)) = rest.split_once('/') else {
+            continue;
+        };
+        if file != MANIFEST || validate_id(id).is_err() {
+            continue;
+        }
+        let Some(bytes) = remote.get_bytes(&key).await? else {
+            continue;
+        };
+        if let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
+            && manifest.format == MANIFEST_FORMAT
+            && manifest.is_durable
+        {
+            out.push(manifest.to_proto());
+        }
+    }
+    Ok(out)
 }
 
 /// Puts a file in the store under its digest unless it is already there,

@@ -14,19 +14,24 @@
 //! a node writing as the holder checks the manifest still names it. A node
 //! that finds another holder has lost the volume and stops serving its copy.
 //!
+//! Each node keeps what it uploads under its own prefix. A node adopting a
+//! volume reads the holder's objects through reads the orchestrator signs,
+//! claims it in a manifest of its own, and puts the whole image under its
+//! own prefix at its first upload, after which the orchestrator records it
+//! as the place the volume is stored.
+//!
 //! A sandbox on another node may mount the volume read-only. It gets a copy
 //! of the latest generation, fetched whole and never written, and keeps that
 //! generation for as long as it mounts the volume: it sees the volume as of
-//! its last upload, and newer data only on its next mount. A pin in the store
-//! names each such reader's generation, so neither the next upload nor the
-//! collector deletes it while another node may still need to fetch it.
+//! its last upload, and newer data only on its next mount. A generation an
+//! upload supersedes is kept until the collector's grace has passed, so a
+//! reader placed again within it fetches the same one.
 //!
-//! Layout, under the store's prefix:
+//! Layout, under the node's prefix:
 //!
 //! ```text
 //! volumes/<name>/manifest.json
 //! volumes/<name>/<generation>.caibx
-//! volumes/<name>/pins/<sandbox>          a remote reader's generation
 //! chunks.castr/<first 4 hex>/<sha256>.cacnk
 //! ```
 
@@ -85,55 +90,20 @@ fn index_key(name: &str, generation: u64) -> String {
     format!("volumes/{name}/{generation}.caibx")
 }
 
-fn pin_key(name: &str, sandbox_id: &str) -> String {
-    format!("volumes/{name}/pins/{sandbox_id}")
-}
-
-/// Records that `sandbox_id` reads `generation` of a volume from a copy.
-pub async fn pin(
-    store: &ObjectStore,
-    name: &str,
-    sandbox_id: &str,
-    generation: u64,
-) -> Result<(), Status> {
-    store
-        .put_bytes(
-            &pin_key(name, sandbox_id),
-            generation.to_string().into_bytes(),
-        )
-        .await
-}
-
-pub async fn unpin(store: &ObjectStore, name: &str, sandbox_id: &str) -> Result<(), Status> {
-    store.delete(&pin_key(name, sandbox_id)).await
-}
-
-async fn read_pin(store: &ObjectStore, key: &str) -> Result<Option<u64>, Status> {
-    Ok(store
-        .get_bytes(key)
-        .await?
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| text.trim().parse().ok()))
-}
-
-/// Drops every pin a sandbox holds, for one deleted while no node held it.
-pub async fn unpin_all(store: &ObjectStore, sandbox_id: &str) -> Result<(), Status> {
-    let suffix = format!("/pins/{sandbox_id}");
-    for key in store.list("volumes/").await? {
-        if key.ends_with(&suffix) {
-            store.delete(&key).await?;
+impl Manifest {
+    pub fn to_proto(&self) -> burrow_proto::common::v1::Volume {
+        burrow_proto::common::v1::Volume {
+            name: self.name.clone(),
+            node_id: self.node_id.clone(),
+            size_mib: self.size_mib,
+            attached_to: String::new(),
+            labels: self.labels.clone(),
+            created_at_unix_ms: self.created_at_ms,
+            is_durable: true,
+            uploaded_at_unix_ms: self.uploaded_at_ms,
+            lessee: String::new(),
         }
     }
-    Ok(())
-}
-
-/// The generations of a volume its remote readers pin.
-pub async fn pinned(store: &ObjectStore, name: &str) -> Result<HashSet<u64>, Status> {
-    let mut out = HashSet::new();
-    for key in store.list(&format!("volumes/{name}/pins/")).await? {
-        out.extend(read_pin(store, &key).await?);
-    }
-    Ok(out)
 }
 
 /// Fetches one generation of a volume whole into `image`, as a reader's
@@ -241,6 +211,10 @@ pub struct Local {
     /// The image as it was when the upload's clone was taken.
     pub stamp: Stamp,
     pub is_published: bool,
+    /// The node whose prefix holds what this names. Only state under this
+    /// node's own prefix is reused by its next upload.
+    #[serde(default)]
+    pub store_node: String,
 }
 
 /// What this node last stored of a volume, when it is of this build's
@@ -273,18 +247,19 @@ pub async fn upload(
     previous: Option<&Local>,
 ) -> Result<Local, Status> {
     let started = std::time::Instant::now();
+    let reusable = previous.filter(|p| p.store_node == store.node());
     let base = dir.join(BASE);
-    let base = match previous {
+    let base = match reusable {
         Some(previous) if tokio::fs::try_exists(&base).await.unwrap_or(false) => {
             Some((base.as_path(), &previous.index))
         }
         _ => None,
     };
-    let known: HashSet<String> = previous
+    let known: HashSet<String> = reusable
         .map(|p| p.index.digests().collect())
         .unwrap_or_default();
     let index = crate::chunks::put_disk_since(store, capture, base, &known).await?;
-    if let Some(previous) = previous
+    if let Some(previous) = reusable
         && previous.is_published
         && previous.index.chunks == index.chunks
         && previous.index.size == index.size
@@ -311,6 +286,7 @@ pub async fn upload(
         index,
         stamp,
         is_published: false,
+        store_node: store.node().to_string(),
     };
     save_local(dir, &local).await?;
     let may_create = previous.is_none_or(|previous| !previous.is_published);
@@ -318,19 +294,14 @@ pub async fn upload(
     local.is_published = true;
     save_local(dir, &local).await?;
     let _ = tokio::fs::rename(capture, dir.join(BASE)).await;
-    if let Some(previous) = previous
-        && previous.manifest.generation != generation
-        && !pinned(store, &local.manifest.name)
-            .await
-            .is_ok_and(|pins| pins.contains(&previous.manifest.generation))
-    {
-        let _ = store
-            .delete(&index_key(
-                &local.manifest.name,
-                previous.manifest.generation,
-            ))
-            .await;
-    }
+    crate::keys::installed()
+        .record_stored(
+            burrow_common::datakey::Kind::Volume,
+            &local.manifest.name,
+            None,
+            Some(local.manifest.to_proto()),
+        )
+        .await?;
     tracing::info!(
         volume = local.manifest.name,
         generation,
@@ -341,17 +312,20 @@ pub async fn upload(
     Ok(local)
 }
 
-/// Takes a stored volume onto this node: fetches its image into `image`, then
-/// claims it, conditional on the manifest it fetched. `from` is the holder the
-/// orchestrator wrote off; a volume held by any other node is refused.
+/// Takes a stored volume onto this node: fetches its image into `image` from
+/// `source`, where it is stored, then claims it in this node's own manifest,
+/// conditional on the version read when `source` is this node's own prefix.
+/// `from` is the holder the orchestrator wrote off; a volume held by any
+/// other node is refused.
 pub async fn adopt(
     store: &ObjectStore,
+    source: &ObjectStore,
     name: &str,
     node_id: &str,
     from: &str,
     image: &Path,
 ) -> Result<Local, Status> {
-    let held = read(store, name)
+    let held = read(source, name)
         .await?
         .ok_or_else(|| Status::not_found(format!("volume {name} is not in the object store")))?;
     let manifest = &held.manifest;
@@ -367,7 +341,7 @@ pub async fn adopt(
             manifest.state, manifest.node_id
         )));
     }
-    let index = crate::chunks::read_index(store, &index_key(name, manifest.generation))
+    let index = crate::chunks::read_index(source, &index_key(name, manifest.generation))
         .await?
         .ok_or_else(|| {
             Status::data_loss(format!(
@@ -376,13 +350,22 @@ pub async fn adopt(
             ))
         })?;
     let started = std::time::Instant::now();
-    crate::chunks::get_image(store, &index, image).await?;
+    crate::chunks::get_image(source, &index, image).await?;
     let claimed = Manifest {
         node_id: node_id.to_string(),
         state: STATE_HELD.to_string(),
         ..manifest.clone()
     };
-    if let Err(err) = replace(store, Some(&held), &claimed).await {
+    let is_own = source.owner() == store.node();
+    let own = match is_own {
+        true => None,
+        false => read(store, name).await?,
+    };
+    let current = match is_own {
+        true => Some(&held),
+        false => own.as_ref(),
+    };
+    if let Err(err) = replace(store, current, &claimed).await {
         let _ = tokio::fs::remove_file(image).await;
         return Err(err);
     }
@@ -398,6 +381,7 @@ pub async fn adopt(
         index,
         stamp: Stamp::default(),
         is_published: true,
+        store_node: source.owner().to_string(),
     })
 }
 
@@ -420,7 +404,15 @@ pub async fn release(store: &ObjectStore, holder: &str, local: &Local) -> Result
         state: STATE_RELEASED.to_string(),
         ..local.manifest.clone()
     };
-    write_held(store, holder, &released, false).await.map(drop)
+    write_held(store, holder, &released, false).await?;
+    crate::keys::installed()
+        .record_stored(
+            burrow_common::datakey::Kind::Volume,
+            &released.name,
+            None,
+            Some(released.to_proto()),
+        )
+        .await
 }
 
 /// Removes everything stored for a volume, as `holder` or, with `None`, for
@@ -467,29 +459,14 @@ pub async fn list(store: &ObjectStore) -> Result<Vec<Manifest>, Status> {
 }
 
 /// Adds the chunks every stored volume's current generation names to
-/// `referenced`, and deletes indexes of older generations past `grace`.
+/// `referenced`, with those of older generations still inside `grace`, and
+/// deletes indexes of older generations past it.
 pub async fn collect_refs(
     store: &ObjectStore,
     grace: std::time::Duration,
     referenced: &mut HashSet<String>,
 ) -> Result<usize, Status> {
     let objects = store.list_aged("volumes/").await?;
-    let mut kept: HashSet<(String, u64)> = HashSet::new();
-    for (key, _) in &objects {
-        let Some((name, _)) = key
-            .strip_prefix("volumes/")
-            .and_then(|rest| rest.split_once("/pins/"))
-        else {
-            continue;
-        };
-        let Some(generation) = read_pin(store, key).await? else {
-            continue;
-        };
-        if let Some(index) = crate::chunks::read_index(store, &index_key(name, generation)).await? {
-            referenced.extend(index.digests());
-        }
-        kept.insert((name.to_string(), generation));
-    }
     let mut current: HashMap<String, u64> = HashMap::new();
     for (key, _) in &objects {
         let Some(name) = key
@@ -501,10 +478,6 @@ pub async fn collect_refs(
         let Some(held) = read(store, name).await? else {
             continue;
         };
-        let key = index_key(name, held.manifest.generation);
-        if let Some(index) = crate::chunks::read_index(store, &key).await? {
-            referenced.extend(index.digests());
-        }
         current.insert(name.to_string(), held.manifest.generation);
     }
     let cutoff = std::time::SystemTime::now() - grace;
@@ -521,10 +494,10 @@ pub async fn collect_refs(
         else {
             continue;
         };
-        if current.get(name) == Some(&generation)
-            || kept.contains(&(name.to_string(), generation))
-            || modified.is_none_or(|at| at > cutoff)
-        {
+        if current.get(name) == Some(&generation) || modified.is_none_or(|at| at > cutoff) {
+            if let Some(index) = crate::chunks::read_index(store, key).await? {
+                referenced.extend(index.digests());
+            }
             continue;
         }
         if store.delete(key).await.is_ok() {
@@ -630,7 +603,7 @@ mod tests {
 
         let b = scratch("b");
         let fetched = b.join("volume.ext4");
-        let adopted = adopt(&store, "data", "node-b", "node-a", &fetched)
+        let adopted = adopt(&store, &store, "data", "node-b", "node-a", &fetched)
             .await
             .unwrap();
         assert_eq!(adopted.manifest.node_id, "node-b");
@@ -662,19 +635,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&b);
     }
 
-    /// A remote reader's generation outlives newer uploads and the collector,
-    /// so another node can still fetch it, until the reader lets go.
+    /// A generation a newer upload supersedes is kept, with its chunks, for
+    /// the collector's grace, so a reader placed again within it can still
+    /// fetch it; past the grace it goes.
     #[tokio::test]
-    async fn a_pinned_generation_is_kept_for_its_reader() {
+    async fn a_superseded_generation_is_kept_for_the_grace() {
         let store = crate::objstore::fake::store(true).await;
-        let a = scratch("pin");
+        let a = scratch("superseded");
         let image = a.join("volume.ext4");
         write_image(&image, &[(0, 1)]);
         let (clone, stamp) = capture(&a, &image).await;
         let first = upload(&store, &a, &clone, stamp, draft("shared", "node-a"), None)
-            .await
-            .unwrap();
-        pin(&store, "shared", "sbx_reader", first.manifest.generation)
             .await
             .unwrap();
         write_image(&image, &[(1 << 20, 2)]);
@@ -692,9 +663,8 @@ mod tests {
         assert_ne!(first.manifest.generation, second.manifest.generation);
 
         let mut referenced = HashSet::new();
-        collect_refs(&store, std::time::Duration::ZERO, &mut referenced)
-            .await
-            .unwrap();
+        let grace = std::time::Duration::from_secs(3600);
+        collect_refs(&store, grace, &mut referenced).await.unwrap();
         assert!(first.index.digests().all(|d| referenced.contains(&d)));
         let copy = a.join("reader.img");
         let index = fetch_generation(&store, "shared", first.manifest.generation, &copy)
@@ -705,8 +675,18 @@ mod tests {
         assert_eq!(bytes[..4096], [1u8; 4096]);
         assert!(bytes[1 << 20..(1 << 20) + 4096].iter().all(|&b| b == 0));
 
-        unpin(&store, "shared", "sbx_reader").await.unwrap();
-        assert!(pinned(&store, "shared").await.unwrap().is_empty());
+        let mut referenced = HashSet::new();
+        assert_eq!(
+            collect_refs(&store, std::time::Duration::ZERO, &mut referenced)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            fetch_generation(&store, "shared", first.manifest.generation, &copy)
+                .await
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&a);
     }
 
@@ -724,8 +704,8 @@ mod tests {
         let (b, c) = (scratch("rb"), scratch("rc"));
         let (to_b, to_c) = (b.join("v"), c.join("v"));
         let (got_b, got_c) = tokio::join!(
-            adopt(&store, "race", "node-b", "node-a", &to_b),
-            adopt(&store, "race", "node-c", "node-a", &to_c),
+            adopt(&store, &store, "race", "node-b", "node-a", &to_b),
+            adopt(&store, &store, "race", "node-c", "node-a", &to_c),
         );
         assert!(got_b.is_ok() != got_c.is_ok(), "exactly one adopt lands");
         let holder = read(&store, "race")
@@ -736,7 +716,7 @@ mod tests {
             .node_id;
         assert!(holder == "node-b" || holder == "node-c");
         // Nor can a node that was not the written-off holder take it.
-        let refused = adopt(&store, "race", "node-d", "node-a", &a.join("d"))
+        let refused = adopt(&store, &store, "race", "node-d", "node-a", &a.join("d"))
             .await
             .unwrap_err();
         assert_eq!(refused.code(), tonic::Code::Aborted);
@@ -773,7 +753,7 @@ mod tests {
             .unwrap();
         release(&store, "node-a", &local).await.unwrap();
         let b = scratch("relb");
-        adopt(&store, "moving", "node-b", "", &b.join("v"))
+        adopt(&store, &store, "moving", "node-b", "", &b.join("v"))
             .await
             .unwrap();
         assert_eq!(

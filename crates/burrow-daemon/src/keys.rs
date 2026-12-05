@@ -247,6 +247,139 @@ impl DataKeys {
         Ok(named.into_iter().zip(keys).collect())
     }
 
+    /// The orchestrator client kept across calls, and this node's id.
+    async fn client(&self) -> Result<(Client, String), Status> {
+        let (endpoint, credentials, node_id, kept) = match &self.source {
+            Source::Orchestrator {
+                endpoint,
+                credentials,
+                node_id,
+                client,
+            } => (endpoint, credentials, node_id, client),
+            #[cfg(test)]
+            Source::Local(_) => return Err(Status::internal("this node has no orchestrator")),
+        };
+        let client = {
+            let mut kept = kept.lock().await;
+            match kept.as_ref() {
+                Some(client) => client.clone(),
+                None => {
+                    let client = crate::serve::connect_orchestrator(
+                        endpoint,
+                        std::sync::Arc::clone(credentials),
+                    )
+                    .await
+                    .map_err(|err| {
+                        Status::unavailable(format!("cannot reach the orchestrator: {err}"))
+                    })?;
+                    *kept = Some(client.clone());
+                    client
+                }
+            }
+        };
+        Ok((client, node_id.lock().unwrap().clone()))
+    }
+
+    /// Drops the kept client after a call through it failed.
+    fn drop_client(&self) {
+        if let Source::Orchestrator { client: kept, .. } = &self.source
+            && let Ok(mut kept) = kept.try_lock()
+        {
+            *kept = None;
+        }
+    }
+
+    /// Signed reads of `keys` of `kind` `id`'s stored state from the node
+    /// holding it, or `None` when this node holds it.
+    pub async fn grant_reads(
+        &self,
+        kind: Kind,
+        id: &str,
+        keys: &[String],
+    ) -> Result<Option<crate::objstore::Grant>, Status> {
+        #[cfg(test)]
+        if let Source::Local(_) = &self.source {
+            return Ok(None);
+        }
+        use burrow_proto::node::v1 as nodepb;
+        let (mut client, node_id) = self.client().await?;
+        let response = client
+            .grant_reads(nodepb::GrantReadsRequest {
+                node_id: node_id.clone(),
+                object: Some(nodepb::DataKeyRef {
+                    kind: kind.as_str().to_string(),
+                    id: id.to_string(),
+                }),
+                keys: keys.to_vec(),
+            })
+            .await
+            .map_err(|err| {
+                self.drop_client();
+                Status::new(
+                    match err.code() {
+                        tonic::Code::PermissionDenied => tonic::Code::PermissionDenied,
+                        _ => tonic::Code::Unavailable,
+                    },
+                    format!(
+                        "the orchestrator signed no reads of {} {id}: {}",
+                        kind.as_str(),
+                        err.message()
+                    ),
+                )
+            })?
+            .into_inner();
+        if response.owner_node_id == node_id {
+            return Ok(None);
+        }
+        if response.urls.len() != keys.len() {
+            return Err(Status::internal(
+                "the orchestrator signed other reads than were asked for",
+            ));
+        }
+        Ok(Some(crate::objstore::Grant {
+            owner: response.owner_node_id,
+            urls: response.urls,
+            expires_at_ms: response.expires_at_unix_ms,
+        }))
+    }
+
+    /// Tells the orchestrator this node's prefix holds `kind` `id`'s latest
+    /// stored state, with what a snapshot or volume is as uploaded.
+    pub async fn record_stored(
+        &self,
+        kind: Kind,
+        id: &str,
+        snapshot: Option<burrow_proto::common::v1::Snapshot>,
+        volume: Option<burrow_proto::common::v1::Volume>,
+    ) -> Result<(), Status> {
+        #[cfg(test)]
+        if let Source::Local(_) = &self.source {
+            return Ok(());
+        }
+        use burrow_proto::node::v1 as nodepb;
+        let (mut client, node_id) = self.client().await?;
+        client
+            .record_stored(nodepb::RecordStoredRequest {
+                node_id,
+                object: Some(nodepb::DataKeyRef {
+                    kind: kind.as_str().to_string(),
+                    id: id.to_string(),
+                }),
+                snapshot,
+                volume,
+            })
+            .await
+            .map_err(|err| {
+                self.drop_client();
+                Status::unavailable(format!(
+                    "the orchestrator did not record where {} {id} is stored: {}",
+                    kind.as_str(),
+                    err.message()
+                ))
+            })?;
+        Ok(())
+    }
+
     async fn fetch(&self, refs: &[(Kind, String)]) -> Result<Vec<DataKey>, Status> {
         let remote: Vec<(Kind, String)> = refs
             .iter()
@@ -274,34 +407,9 @@ impl DataKeys {
                 .iter()
                 .map(|(kind, id)| cluster.derive(*kind, id))
                 .collect()),
-            Source::Orchestrator {
-                endpoint,
-                credentials,
-                node_id,
-                client: kept,
-            } => {
+            Source::Orchestrator { .. } => {
                 use burrow_proto::node::v1 as nodepb;
-                let mut client = {
-                    let mut kept = kept.lock().await;
-                    match kept.as_ref() {
-                        Some(client) => client.clone(),
-                        None => {
-                            let client = crate::serve::connect_orchestrator(
-                                endpoint,
-                                std::sync::Arc::clone(credentials),
-                            )
-                            .await
-                            .map_err(|err| {
-                                Status::unavailable(format!(
-                                    "cannot reach the orchestrator for data keys: {err}"
-                                ))
-                            })?;
-                            *kept = Some(client.clone());
-                            client
-                        }
-                    }
-                };
-                let node_id = node_id.lock().unwrap().clone();
+                let (mut client, node_id) = self.client().await?;
                 let response = client
                     .data_keys(nodepb::DataKeysRequest {
                         node_id,
@@ -315,9 +423,7 @@ impl DataKeys {
                     })
                     .await
                     .map_err(|err| {
-                        if let Ok(mut kept) = kept.try_lock() {
-                            *kept = None;
-                        }
+                        self.drop_client();
                         let code = match err.code() {
                             tonic::Code::PermissionDenied => tonic::Code::PermissionDenied,
                             _ => tonic::Code::Unavailable,

@@ -127,10 +127,17 @@ pub struct ServeArgs {
     pub is_cloud_hypervisor_unjailed: bool,
     /// The fleet's bucket, as `s3://bucket[/prefix]`: every template build,
     /// and the snapshots, suspended sandboxes and volumes that outlive this
-    /// node. Required. Credentials come from AWS_ACCESS_KEY_ID and
+    /// node. Required. This node writes only under `nodes/<node id>/` there
+    /// and reads builds from `shared/`. Credentials come from
+    /// --object-store-credentials-file, or else AWS_ACCESS_KEY_ID and
     /// AWS_SECRET_ACCESS_KEY.
     #[arg(long, env = "BURROW_OBJECT_STORE")]
     pub object_store: Option<String>,
+    /// A file holding this node's own object-store key: its access key id on
+    /// the first line and its secret on the second. The key need reach only
+    /// `nodes/<node id>/` and read `shared/`.
+    #[arg(long, env = "BURROWD_OBJECT_STORE_CREDENTIALS_FILE")]
+    pub object_store_credentials_file: Option<PathBuf>,
     /// The store's S3 endpoint, e.g. `https://s3.eu-west-1.amazonaws.com` or
     /// a self-hosted one. Required with --object-store.
     #[arg(long, env = "BURROW_OBJECT_STORE_ENDPOINT")]
@@ -2278,14 +2285,18 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .collect();
     let object_store = match (&args.object_store, &args.object_store_endpoint) {
         (Some(url), Some(endpoint)) => {
-            let store = crate::objstore::ObjectStore::open(&crate::objstore::Options {
-                url: url.clone(),
-                endpoint: endpoint.clone(),
-                region: args.object_store_region.clone(),
-                attempts: args.object_store_attempts,
-                uploads: args.object_store_uploads,
-                uploads_per_sandbox: args.object_store_uploads_per_sandbox,
-            })?;
+            let store = crate::objstore::ObjectStore::open(
+                &crate::objstore::Options {
+                    url: url.clone(),
+                    endpoint: endpoint.clone(),
+                    region: args.object_store_region.clone(),
+                    attempts: args.object_store_attempts,
+                    uploads: args.object_store_uploads,
+                    uploads_per_sandbox: args.object_store_uploads_per_sandbox,
+                    credentials_file: args.object_store_credentials_file.clone(),
+                },
+                &node_info.id,
+            )?;
             store
                 .ensure_bucket()
                 .await

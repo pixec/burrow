@@ -80,6 +80,16 @@ spec:
             - /etc/burrow/data.key
             - --access-key-file
             - /etc/burrow/access.key
+            # The fleet's object store, as the nodes name it. The orchestrator
+            # signs nodes' reads of each other's prefixes and publishes builds
+            # to shared/ with its own key, from the
+            # burrow-orchestrator-object-store secret.
+            - --object-store
+            - s3://burrow
+            - --object-store-endpoint
+            - https://s3.eu-west-1.amazonaws.com
+            - --object-store-region
+            - eu-west-1
           env:
             # Tokens by env rather than argv: a token on the command line is
             # visible in `ps` to every process in the container.
@@ -106,6 +116,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: burrow-orchestrator-object-store
+                  key: access-key-id
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: burrow-orchestrator-object-store
+                  key: secret-access-key
             - name: RUST_LOG
               value: info
           ports:

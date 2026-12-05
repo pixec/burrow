@@ -84,10 +84,12 @@ services:
 
   orchestrator:
     image: debian:bookworm-slim
-    command: /burrow/bin/burrow-orchestrator --data-dir /var/lib/burrow --listen 0.0.0.0:7070 --api-key dev-token --node-token dev-node-token --otlp-endpoint http://otel-collector:4317 --node-expiry-secs 120
+    command: /burrow/bin/burrow-orchestrator --data-dir /var/lib/burrow --listen 0.0.0.0:7070 --api-key dev-token --node-token dev-node-token --otlp-endpoint http://otel-collector:4317 --node-expiry-secs 120 --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000
     depends_on:
       postgres:
         condition: service_healthy
+      objstore:
+        condition: service_started
     ports:
       # Loopback only, like the registry above: the compose network is what
       # the nodes use, and the API key here is the committed `dev-token`.
@@ -102,6 +104,10 @@ services:
       # Plain TCP inside the compose network; a real deployment leaves
       # sslmode at its default so TLS is attempted.
       BURROW_DATABASE_URL: postgres://burrow:dev-postgres@postgres:5432/burrow?sslmode=disable
+      # The committed dev store keys, which read and write the whole bucket.
+      # A real orchestrator's key reads the store and writes only shared/.
+      AWS_ACCESS_KEY_ID: burrow
+      AWS_SECRET_ACCESS_KEY: dev-objstore-secret
 
   # The two nodes carry different labels, which is what makes placement
   # affinity testable here: `burrow create --node-label rack=b7` can only land

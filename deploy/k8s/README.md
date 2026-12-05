@@ -88,14 +88,20 @@ openssl genpkey -algorithm ed25519 -out access.key
 kubectl -n burrow create secret generic burrow-keys \
   --from-file=secrets.key --from-file=access.key
 rm secrets.key access.key
-kubectl -n burrow create secret generic burrow-object-store \
+kubectl -n burrow create secret generic burrow-orchestrator-object-store \
   --from-literal=access-key-id=... \
   --from-literal=secret-access-key=...
+# One key per machine, named after it: the access key id on the first line,
+# the secret on the second.
+kubectl -n burrow create secret generic burrow-object-store \
+  --from-file=<machine>=<machine>.key
 ```
 
-`burrow-object-store` holds the credentials for the bucket every node takes
-its template builds from; set the bucket, endpoint and region in
-`20-node.yaml`.
+Each node writes only under `nodes/<machine>/` in the bucket and reads
+`shared/`, with a key limited to that: `burrow-object-store` holds one per
+machine. `burrow-orchestrator-object-store` holds the orchestrator's key,
+which reads the whole bucket and writes only `shared/`. Set the bucket,
+endpoint and region in `10-orchestrator.yaml` and `20-node.yaml`.
 
 `database-url` is the orchestrator's PostgreSQL; with `05-postgres.yaml`, take
 the URI from the `burrow-postgres-app` secret CloudNativePG creates and set it
