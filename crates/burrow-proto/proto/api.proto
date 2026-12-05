@@ -705,6 +705,13 @@ message BuildTemplateRequest {
   // this lessee for as long as it runs; empty runs it on an unleased node. A
   // macOS build requires one, since every Mac node is leased.
   string lessee = 18;
+  // Labels the node running the build must carry, all of them, matched
+  // exactly, as CreateSandboxRequest.node_labels; no such node is
+  // FAILED_PRECONDITION. A `from_disk` import runs on `node_id`, and is
+  // refused when that node does not carry them. They place the build only:
+  // the template it makes is not bound to them, and every sandbox created
+  // from it is placed by its own labels.
+  map<string, string> node_labels = 19;
 }
 
 message BuildDone {

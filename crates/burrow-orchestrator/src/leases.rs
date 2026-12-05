@@ -637,6 +637,9 @@ mod tests {
                             .unary(Release, req)
                             .await
                     }
+                    Some("BuildTemplate") => {
+                        Status::unavailable(format!("built on {}", node.id)).into_http()
+                    }
                     _ => {
                         tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                             .unary(node, req)
@@ -1006,6 +1009,128 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(full.code(), tonic::Code::ResourceExhausted);
+    }
+
+    fn labelled(pairs: &[(&str, &str)]) -> common::NodeInfo {
+        common::NodeInfo {
+            labels: pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Runs a build of `linux` and says which node took it: the fake node
+    /// refuses every build, naming itself.
+    async fn build_on(
+        api: &ApiService,
+        lessee: &str,
+        labels: &[(&str, &str)],
+    ) -> Result<String, Status> {
+        let err = api
+            .build_template(Request::new(api::BuildTemplateRequest {
+                name: "app".into(),
+                from: "linux".into(),
+                lessee: lessee.into(),
+                node_labels: labels
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .unwrap();
+        match err.message().strip_prefix("built on ") {
+            Some(node) => Ok(node.to_string()),
+            None => Err(err),
+        }
+    }
+
+    /// A labelled build runs only on a node carrying every label, and one
+    /// without labels may run on any node, labelled or not.
+    #[tokio::test]
+    async fn a_build_runs_only_on_a_node_carrying_its_labels() {
+        let api = fleet(&[
+            ("app", &["firecracker"], plain()),
+            ("builder", &["firecracker"], labelled(&[("role", "build")])),
+        ])
+        .await;
+        for _ in 0..4 {
+            assert_eq!(
+                build_on(&api, "", &[("role", "build")]).await.unwrap(),
+                "builder"
+            );
+        }
+        let refused = build_on(&api, "", &[("role", "build"), ("gpu", "yes")])
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refused.message().contains("gpu=yes"),
+            "{}",
+            refused.message()
+        );
+
+        let only_labelled =
+            fleet(&[("builder", &["firecracker"], labelled(&[("role", "build")]))]).await;
+        assert_eq!(build_on(&only_labelled, "", &[]).await.unwrap(), "builder");
+    }
+
+    /// Labels narrow the nodes a build's lease allows rather than widening
+    /// them: a lessee's labelled build runs on its own labelled node only.
+    #[tokio::test]
+    async fn a_builds_labels_combine_with_its_lessee() {
+        let api = fleet(&[
+            ("acme-app", &["firecracker"], plain()),
+            (
+                "acme-builder",
+                &["firecracker"],
+                labelled(&[("role", "build")]),
+            ),
+            ("builder", &["firecracker"], labelled(&[("role", "build")])),
+        ])
+        .await;
+        lease(&api, "acme-app", "acme").await;
+        lease(&api, "acme-builder", "acme").await;
+        assert_eq!(
+            build_on(&api, "acme", &[("role", "build")]).await.unwrap(),
+            "acme-builder"
+        );
+        assert_eq!(
+            build_on(&api, "", &[("role", "build")]).await.unwrap(),
+            "builder"
+        );
+        let refused = build_on(&api, "acme", &[("role", "gpu")])
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// A disk import runs on the node holding the disk, so labels it does
+    /// not carry are refused rather than ignored.
+    #[tokio::test]
+    async fn a_disk_import_is_refused_on_a_node_without_its_labels() {
+        let api = fleet(&[("win", &["cloud-hypervisor"], plain())]).await;
+        let refused = api
+            .build_template(Request::new(api::BuildTemplateRequest {
+                name: "windows".into(),
+                from_disk: "win.raw".into(),
+                node_id: "win".into(),
+                hypervisor: "cloud-hypervisor".into(),
+                node_labels: [("role".to_string(), "build".to_string())].into(),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refused.message().contains("role=build"),
+            "{}",
+            refused.message()
+        );
     }
 
     /// Warm builds a node runs on its own hold slots it reports, which the

@@ -4229,6 +4229,17 @@ impl Burrow for ApiService {
         let node_id = match (req.from_disk.is_empty(), req.node_id.is_empty()) {
             // The disk is on one node, which imports it.
             (false, false) if burrow_common::build::validate_name(&req.from_disk).is_ok() => {
+                let labels = self.0.nodes.labels(&req.node_id);
+                if let Some((key, value)) = req
+                    .node_labels
+                    .iter()
+                    .find(|(key, value)| labels.get(*key) != Some(*value))
+                {
+                    return Err(Status::failed_precondition(format!(
+                        "node {} does not carry the label {key}={value}",
+                        req.node_id
+                    )));
+                }
                 req.node_id.clone()
             }
             (false, false) => {
@@ -4968,6 +4979,7 @@ fn build_placement(req: &api::BuildTemplateRequest) -> crate::registry::Placemen
         kernel: (req.from_ipsw.is_empty() && (!is_on_base || !req.kernel.is_empty()))
             .then(|| req.kernel.clone()),
         lessee: req.lessee.clone(),
+        node_labels: req.node_labels.clone(),
         ..Default::default()
     }
 }
