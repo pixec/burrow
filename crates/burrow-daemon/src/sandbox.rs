@@ -14986,10 +14986,11 @@ pub(crate) mod tests {
             .await
             .insert(sandbox.id().to_string(), Arc::clone(&sandbox));
 
-        // The test has no VMM, so the boot it falls back to fails at launch.
+        // The test has no VMM, so the boot it falls back to fails at launch,
+        // for whichever reason the host gives first.
         let err = manager.resume("sbx_a").await.unwrap_err();
         assert!(
-            err.message().contains("hypervisor binary not found"),
+            err.message().starts_with("boot failed"),
             "{}",
             err.message()
         );
