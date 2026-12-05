@@ -96,12 +96,9 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
     boot(
         &mut spec,
         format!(
-            "{} burrow.dns={} burrow.ip6={}/{} burrow.ip6gw={} {} {}",
-            lease.kernel_ip_arg(&crate::guestconn::hostname(id)),
+            "{} burrow.dns={} {} {}",
+            lease.boot_args(),
             lease.host_ip,
-            lease.guest_ip6(),
-            lease.prefix_len6(),
-            lease.host_ip6(),
             crate::sandbox::guest_mode_arg(sandbox.systemd, hypervisor, false),
             crate::sandbox::guest_boot_args(
                 &config.extra_boot_args,
@@ -142,7 +139,7 @@ pub(crate) fn warm(
         &mut spec,
         format!(
             "{} {} {}",
-            guest.lease.kernel_ip_arg(""),
+            guest.lease.boot_args(),
             crate::sandbox::guest_mode_arg(systemd, guest.hypervisor, true),
             crate::sandbox::guest_boot_args(&config.extra_boot_args, config.is_console_verbose)
         ),

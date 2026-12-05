@@ -395,10 +395,6 @@ impl Lease {
         GUEST6_PREFIX
     }
 
-    pub fn netmask(&self) -> Ipv4Addr {
-        Ipv4Addr::new(255, 255, 255, 252)
-    }
-
     /// Deterministic locally-administered MAC. The low bytes come from the
     /// guest address, so a sandbox keeps its MAC across restarts.
     pub fn guest_mac(&self) -> String {
@@ -406,14 +402,17 @@ impl Lease {
         format!("02:00:{:02x}:{:02x}:{:02x}:{:02x}", o[0], o[1], o[2], o[3])
     }
 
-    /// Kernel command line fragment that configures the guest NIC at boot,
-    /// avoiding any need for DHCP inside the sandbox.
-    pub fn kernel_ip_arg(&self, hostname: &str) -> String {
+    /// Kernel command line fragment the guest agent addresses its interface
+    /// from at boot, before anything asks for the network.
+    pub fn boot_args(&self) -> String {
         format!(
-            "ip={}::{}:{}:{hostname}:eth0:off",
+            "burrow.ip4={}/{} burrow.ip4gw={} burrow.ip6={}/{} burrow.ip6gw={}",
             self.guest_ip,
+            self.prefix_len,
             self.host_ip,
-            self.netmask()
+            self.guest_ip6(),
+            self.prefix_len6(),
+            self.host_ip6()
         )
     }
 }

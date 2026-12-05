@@ -95,10 +95,9 @@ pub fn mount_cgroup2() -> anyhow::Result<()> {
 
 /// Writes `/etc/resolv.conf` from the `burrow.dns=` kernel argument.
 ///
-/// The kernel's `ip=` argument configures the interface but never the
-/// resolver, and the guest has no DHCP client, so without this a sandbox has
-/// working IP connectivity and no working name resolution, which looks like a
-/// network failure to anything running inside it.
+/// The guest has no DHCP client, so without this a sandbox has working IP
+/// connectivity and no working name resolution, which looks like a network
+/// failure to anything running inside it.
 ///
 /// Requires a writable root.
 pub fn write_resolv_conf() {
@@ -147,24 +146,37 @@ pub fn set_resolver(dns: &str) -> std::io::Result<()> {
     file.set_len(resolv.len() as u64)
 }
 
-/// The guest's IPv6 address, as `<address>/<prefix>`, from `burrow.ip6=`.
+/// The guest's addresses and gateways as the kernel command line names them:
+/// `burrow.ip4=<address>/<prefix>` and `burrow.ip4gw=`, and the same for v6.
 ///
-/// The kernel's `ip=` argument is IPv4 by design and has no v6 form, so a
-/// cold boot has nowhere else to learn one. A warm start is told over the
-/// handshake instead, which is why this returns `None` rather than failing
-/// when the argument is absent.
-pub fn boot_ipv6() -> Option<(std::net::Ipv6Addr, u8, Option<std::net::Ipv6Addr>)> {
-    let cmdline = std::fs::read_to_string("/proc/cmdline").ok()?;
+/// A warm start is told over the handshake instead, which is why this
+/// returns `None` rather than failing when they are absent.
+pub fn boot_network() -> Option<crate::linux::netconf::Network> {
+    parse_boot_network(&std::fs::read_to_string("/proc/cmdline").ok()?)
+}
+
+fn parse_boot_network(cmdline: &str) -> Option<crate::linux::netconf::Network> {
     let arg = |key: &str| {
         cmdline
             .split_whitespace()
             .find_map(|arg| arg.strip_prefix(key))
-            .map(str::to_owned)
     };
-    let value = arg("burrow.ip6=")?;
+    let (ip, prefix_len) = cidr(arg("burrow.ip4=")?)?;
+    Some(crate::linux::netconf::Network {
+        ip,
+        prefix_len,
+        gateway: arg("burrow.ip4gw=").and_then(|gateway| gateway.parse().ok()),
+        ip6: arg("burrow.ip6=").and_then(cidr),
+        gateway6: arg("burrow.ip6gw=").and_then(|gateway| gateway.parse().ok()),
+        public: Vec::new(),
+        pool: None,
+        pool6: None,
+    })
+}
+
+fn cidr<T: std::str::FromStr>(value: &str) -> Option<(T, u8)> {
     let (address, prefix) = value.split_once('/')?;
-    let gateway = arg("burrow.ip6gw=").and_then(|g| g.parse().ok());
-    Some((address.parse().ok()?, prefix.parse().ok()?, gateway))
+    Some((address.parse().ok()?, prefix.parse().ok()?))
 }
 
 fn mount_one(source: &str, target: &str, fstype: &str, flags: MsFlags, options: Option<&str>) {
@@ -344,4 +356,24 @@ fn wait_for_device(device: &str) -> anyhow::Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     anyhow::bail!("volume device {device} did not appear within {WAIT:?} of a bus rescan")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_boot_network_is_read_from_the_command_line() {
+        let network = parse_boot_network(
+            "console=ttyS0 burrow.ip4=10.99.1.2/30 burrow.ip4gw=10.99.1.1 \
+             burrow.ip6=fd99::2/64 burrow.ip6gw=fd99::1 burrow.dns=10.99.1.1",
+        )
+        .unwrap();
+        assert_eq!(network.ip, std::net::Ipv4Addr::new(10, 99, 1, 2));
+        assert_eq!(network.prefix_len, 30);
+        assert_eq!(network.gateway, Some(std::net::Ipv4Addr::new(10, 99, 1, 1)));
+        assert_eq!(network.ip6, Some(("fd99::2".parse().unwrap(), 64)));
+        assert_eq!(network.gateway6, Some("fd99::1".parse().unwrap()));
+        assert!(parse_boot_network("console=ttyS0 burrow.ip6=fd99::2/64").is_none());
+    }
 }

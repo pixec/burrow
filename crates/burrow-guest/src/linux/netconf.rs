@@ -1,4 +1,5 @@
-//! Reconfiguring the guest's interface after a snapshot restore.
+//! Configuring the guest's interface at boot, and again after a snapshot
+//! restore.
 //!
 //! Done over netlink rather than by shelling out to `ip`. Five process spawns
 //! were the dominant cost of a warm create: each one pays a fork, an exec, a
@@ -18,6 +19,8 @@ use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteMessage};
 use rtnetlink::{Handle, LinkMessageBuilder, LinkUnspec, RouteMessageBuilder};
 
 const INTERFACE: &str = "eth0";
+/// The loopback's index, which the kernel gives it before any other device.
+const LOOPBACK_INDEX: u32 = 1;
 
 /// A netlink connection and the interface index, resolved once at boot.
 ///
@@ -72,31 +75,38 @@ pub async fn prepare() {
     }
 }
 
-/// Adds an IPv6 address to the guest's interface, leaving everything else
-/// alone.
+/// Brings the loopback and the interface up and gives the interface
+/// `network`, as the boot that started this agent describes it.
 ///
-/// Separate from [`apply`] because a cold boot has already been addressed by
-/// the kernel over IPv4 and only wants the v6 half; flushing and reapplying
-/// would tear down a working interface to add to it.
-pub async fn add_ipv6(
-    address: Ipv6Addr,
-    prefix_len: u8,
-    gateway: Option<Ipv6Addr>,
-) -> anyhow::Result<()> {
-    match NETLINK.get() {
-        Some(netlink) => {
-            add_one_ipv6(&netlink.handle, netlink.index, address, prefix_len, gateway).await
-        }
-        None => {
-            let (connection, handle, _) = rtnetlink::new_connection()?;
-            let connection = tokio::spawn(connection);
-            let index = link_index(&handle).await?;
-            let result = add_one_ipv6(&handle, index, address, prefix_len, gateway).await;
-            drop(handle);
-            connection.abort();
-            result
-        }
+/// A fresh boot's interface is known to be down and bare, so nothing is read
+/// back. An agent that replaced an older one reads it, and leaves alone an
+/// interface that already holds an IPv4 address: the older agent's boot gave
+/// it one, or a restore did and its handshake reconciles it.
+pub async fn boot(network: Option<&Network>, is_fresh: bool) -> anyhow::Result<()> {
+    let netlink = NETLINK
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("no netlink connection"))?;
+    let handle = &netlink.handle;
+    send(vec![raise(handle, LOOPBACK_INDEX, "lo")]).await?;
+    let Some(network) = network else {
+        return Ok(());
+    };
+    let _applying = APPLYING.lock().await;
+    let (current, routes, addresses) = match is_fresh {
+        true => Default::default(),
+        false => current(handle, netlink.index).await?,
+    };
+    if current.addresses.iter().any(|held| held.address.is_ipv4()) {
+        return Ok(());
     }
+    execute(
+        handle,
+        netlink.index,
+        network,
+        true,
+        (&current, &routes, &addresses),
+    )
+    .await
 }
 
 /// Skips duplicate detection: the host routes every one of a sandbox's
@@ -108,40 +118,6 @@ fn without_dad(add: &mut rtnetlink::AddressAddRequest) {
     message
         .attributes
         .push(AddressAttribute::Flags(AddressFlags::Nodad));
-}
-
-async fn add_one_ipv6(
-    handle: &Handle,
-    index: u32,
-    address: Ipv6Addr,
-    prefix_len: u8,
-    gateway: Option<Ipv6Addr>,
-) -> anyhow::Result<()> {
-    // Replaced rather than added, as in `configure`.
-    let mut add = handle
-        .address()
-        .add(index, std::net::IpAddr::V6(address), prefix_len)
-        .replace();
-    without_dad(&mut add);
-    add.execute().await?;
-    // Without a default route the address is decorative: every destination
-    // outside the sandbox's own /64 is unreachable before a rule sees it.
-    if let Some(gateway) = gateway {
-        // A clone wakes holding the warm snapshot's v6 default route, whose
-        // gateway sits in a /64 this sandbox does not have an address in. The
-        // kernel keeps the first default route it has and the add below is a
-        // no-op, so the guest keeps routing at an address that is not its
-        // gateway and every v6 destination is unreachable.
-        remove_default_routes6(handle).await;
-        let route = RouteMessageBuilder::<Ipv6Addr>::new()
-            .gateway(gateway)
-            .output_interface(index)
-            .build();
-        if let Err(err) = handle.route().add(route).replace().execute().await {
-            tracing::warn!(%gateway, %err, "could not add the guest's IPv6 default route");
-        }
-    }
-    Ok(())
 }
 
 /// Strips the interface down to its link-local address and the routes the
@@ -520,7 +496,26 @@ async fn reconcile(
         ),
         false => current(handle, index).await?,
     };
-    let plan = plan(&current, network, index, is_private);
+    execute(
+        handle,
+        index,
+        network,
+        is_private,
+        (&current, &routes, &addresses),
+    )
+    .await
+}
+
+/// Makes the interface `current` describes hold `network`, `routes` and
+/// `addresses` being the messages `current` was read from.
+async fn execute(
+    handle: &Handle,
+    index: u32,
+    network: &Network,
+    is_private: bool,
+    (current, routes, addresses): (&Current, &[RouteMessage], &[AddressMessage]),
+) -> anyhow::Result<()> {
+    let plan = plan(current, network, index, is_private);
     if plan.is_empty() {
         return Ok(());
     }
@@ -570,20 +565,7 @@ async fn reconcile(
         });
     }
     if plan.is_raised {
-        first.push(Request {
-            what: format!("bring {INTERFACE} up"),
-            is_fatal: true,
-            sent: handle
-                .link()
-                .set(
-                    LinkMessageBuilder::<LinkUnspec>::new()
-                        .index(index)
-                        .up()
-                        .build(),
-                )
-                .execute()
-                .boxed(),
-        });
+        first.push(raise(handle, index, INTERFACE));
     }
     send(first).await?;
 
@@ -632,6 +614,23 @@ async fn reconcile(
     send(second).await
 }
 
+fn raise(handle: &Handle, index: u32, name: &str) -> Request {
+    Request {
+        what: format!("bring {name} up"),
+        is_fatal: true,
+        sent: handle
+            .link()
+            .set(
+                LinkMessageBuilder::<LinkUnspec>::new()
+                    .index(index)
+                    .up()
+                    .build(),
+            )
+            .execute()
+            .boxed(),
+    }
+}
+
 async fn link_index(handle: &Handle) -> anyhow::Result<u32> {
     let mut links = handle
         .link()
@@ -643,32 +642,6 @@ async fn link_index(handle: &Handle) -> anyhow::Result<u32> {
         .await?
         .ok_or_else(|| anyhow::anyhow!("no {INTERFACE} interface in the guest"))?;
     Ok(link.header.index)
-}
-
-async fn remove_default_routes6(handle: &Handle) {
-    let query = RouteMessageBuilder::<Ipv6Addr>::new().build();
-    let routes: Vec<_> = match handle.route().get(query).execute().try_collect().await {
-        Ok(routes) => routes,
-        Err(err) => {
-            tracing::warn!(%err, "could not list IPv6 routes");
-            return;
-        }
-    };
-
-    for route in routes {
-        let is_default = route.header.destination_prefix_length == 0
-            && !route
-                .attributes
-                .iter()
-                .any(|attr| matches!(attr, RouteAttribute::Destination(RouteAddress::Inet6(_))))
-            && route
-                .attributes
-                .iter()
-                .any(|attr| matches!(attr, RouteAttribute::Gateway(RouteAddress::Inet6(_))));
-        if is_default && let Err(err) = handle.route().del(route).execute().await {
-            tracing::warn!(%err, "could not remove the stale IPv6 default route");
-        }
-    }
 }
 
 #[cfg(test)]
@@ -727,6 +700,24 @@ mod tests {
             routes: plan.added_routes,
             is_up: true,
         }
+    }
+
+    #[test]
+    fn a_fresh_boot_raises_the_interface_with_both_families() {
+        let mut network = network(1, vec![]);
+        network.pool = None;
+        network.pool6 = None;
+        let plan = plan(&Current::default(), &network, INDEX, true);
+        assert!(plan.is_raised);
+        assert_eq!(
+            plan.added_addresses,
+            [
+                held(v4(10, 99, 1, 2), 30),
+                held(IpAddr::V6(network.ip6.unwrap().0), 64)
+            ]
+        );
+        assert_eq!(plan.added_routes.len(), 2);
+        assert!(plan.dropped_addresses.is_empty() && plan.dropped_routes.is_empty());
     }
 
     #[test]

@@ -469,16 +469,15 @@ pub async fn main() {
             tracing::warn!(%err, "no cgroup2 hierarchy; running without one");
         }
         init::write_resolv_conf();
-        // The kernel brought the interface up over IPv4; v6 has no equivalent
-        // boot argument the kernel understands, so burrow passes its own and
-        // the address is added here.
-        if let Some((address, prefix, gateway)) = init::boot_ipv6() {
-            if let Err(err) = netconf::add_ipv6(address, prefix, gateway).await {
-                tracing::warn!(%address, %err, "could not add the guest's IPv6 address");
-            } else {
-                tracing::debug!(%address, prefix, "IPv6 configured");
-            }
-        }
+    }
+    // Established before any snapshot is taken, so a restored clone does not
+    // pay for it on the critical path of a warm create.
+    netconf::prepare().await;
+    // The network comes up here rather than from the kernel's `ip=`, whose
+    // autoconfiguration sleeps on every boot. An agent that replaced an older
+    // one does it too: that one's boot may have left the interface down.
+    if is_init && let Err(err) = netconf::boot(init::boot_network().as_ref(), !is_reexec).await {
+        tracing::warn!(%err, "could not bring the network up");
     }
     oom::protect();
     let is_systemd = is_init && systemd::is_requested();
@@ -489,9 +488,6 @@ pub async fn main() {
     // agent is not PID 1 (development outside a microVM).
     reaper::spawn();
 
-    // Established before any snapshot is taken, so a restored clone does not
-    // pay for it on the critical path of a warm create.
-    netconf::prepare().await;
     if is_reexec {
         commands::restore(COMMANDS_STATE, exec::process_group);
         fs::restore(FS_STATE);
