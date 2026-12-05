@@ -1943,6 +1943,42 @@ mod tests {
         });
     }
 
+    /// A plan is filled while no fault is waiting, and a fault meanwhile is
+    /// answered all the same.
+    #[test]
+    fn a_plan_is_filled_around_the_guests_faults() {
+        let guest = Guest::new("plan");
+        let layers = vec![guest.layer(vec![(0, PAGES * memfile::PAGE)], None)];
+        let served = Mutex::new(memfile::PageMap::new(PAGES));
+        let plan = (100..400).rev().map(|page| page * memfile::PAGE).collect();
+        let stop = Stop::new().unwrap();
+        std::thread::scope(|scope| {
+            let (guest_ref, served_ref, stop_ref) = (&guest, &served, &stop);
+            let handler = scope.spawn(move || {
+                handle_faults(
+                    &guest_ref.uffd,
+                    &guest_ref.regions,
+                    &layers,
+                    served_ref,
+                    stop_ref,
+                    None,
+                    &mut Prefetch::new(plan),
+                    &mut Recorder::default(),
+                )
+            });
+            assert_eq!(guest.read(1000), 1001);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !(100..400).all(|page| served.lock().unwrap().contains(page)) {
+                assert!(Instant::now() < deadline, "the plan was never filled");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(guest.read(250), 251);
+            stop.signal();
+            handler.join().unwrap().unwrap();
+        });
+        assert_eq!(served.lock().unwrap().count(), 301);
+    }
+
     #[test]
     fn a_fault_fills_one_page_with_huge_pages_off() {
         let after_one = serve_a_guest("pages", None);
