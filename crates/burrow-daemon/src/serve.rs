@@ -2417,11 +2417,14 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
                 region: args.tailcat_region,
                 derp_map_url: args.tailcat_derp_map_url.clone(),
             },
-            data_keys: Arc::new(crate::keys::DataKeys::from_orchestrator(
-                &args.orchestrator,
-                Arc::clone(&credentials),
-                &node_info.id,
-            )),
+            data_keys: Arc::new(anyhow::Context::context(
+                crate::keys::DataKeys::from_orchestrator(
+                    &args.orchestrator,
+                    Arc::clone(&credentials),
+                    &node_info.id,
+                ),
+                "making the key build sandboxes seal memory under",
+            )?),
             object_store,
             store_vault,
             firecracker_version,

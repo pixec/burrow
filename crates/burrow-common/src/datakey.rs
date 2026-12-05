@@ -106,6 +106,14 @@ impl ClusterKey {
         })
     }
 
+    /// A fresh key that is never written down, gone with the process.
+    pub fn ephemeral() -> Result<Self, Error> {
+        let raw: [u8; KEY_BYTES] = ring::rand::generate(&SystemRandom::new())
+            .map_err(|_| Error::Entropy)?
+            .expose();
+        Ok(Self::from_bytes(&raw).expect("a 32-byte key"))
+    }
+
     pub fn derive(&self, kind: Kind, id: &str) -> DataKey {
         self.expand(kind.as_str(), id)
     }

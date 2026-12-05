@@ -7,6 +7,10 @@
 //! only once the orchestrator hands the key back. Every other key, a
 //! snapshot's, a volume's or a fork source's, is dropped a few minutes after
 //! its last use.
+//!
+//! A build sandbox has no placement for the orchestrator to hand its key
+//! for, and its memory is of use to nobody once the build ends, so its key
+//! is derived from one this process makes at start and never stores.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -63,6 +67,11 @@ struct Cached {
 pub struct DataKeys {
     source: Source,
     cache: Mutex<HashMap<(Kind, String), Cached>>,
+    builds: burrow_common::datakey::ClusterKey,
+}
+
+fn is_build(kind: Kind, id: &str) -> bool {
+    kind == Kind::Sandbox && id.starts_with(crate::template::BUILD_SANDBOX_PREFIX)
 }
 
 impl DataKeys {
@@ -70,8 +79,8 @@ impl DataKeys {
         endpoint: &str,
         credentials: std::sync::Arc<crate::credential::Credentials>,
         node_id: &str,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, burrow_common::datakey::Error> {
+        Ok(Self {
             source: Source::Orchestrator {
                 endpoint: endpoint.to_string(),
                 credentials,
@@ -79,7 +88,8 @@ impl DataKeys {
                 client: tokio::sync::Mutex::new(None),
             },
             cache: Mutex::default(),
-        }
+            builds: burrow_common::datakey::ClusterKey::ephemeral()?,
+        })
     }
 
     #[cfg(test)]
@@ -89,6 +99,7 @@ impl DataKeys {
                 burrow_common::datakey::ClusterKey::from_bytes(&[42; 32]).expect("a 32-byte key"),
             ),
             cache: Mutex::default(),
+            builds: burrow_common::datakey::ClusterKey::ephemeral().expect("entropy"),
         })
     }
 
@@ -237,6 +248,26 @@ impl DataKeys {
     }
 
     async fn fetch(&self, refs: &[(Kind, String)]) -> Result<Vec<DataKey>, Status> {
+        let remote: Vec<(Kind, String)> = refs
+            .iter()
+            .filter(|(kind, id)| !is_build(*kind, id))
+            .cloned()
+            .collect();
+        let mut fetched = match remote.is_empty() {
+            true => Vec::new(),
+            false => self.fetch_remote(&remote).await?,
+        }
+        .into_iter();
+        Ok(refs
+            .iter()
+            .map(|(kind, id)| match is_build(*kind, id) {
+                true => self.builds.derive(*kind, id),
+                false => fetched.next().expect("one key per ref"),
+            })
+            .collect())
+    }
+
+    async fn fetch_remote(&self, refs: &[(Kind, String)]) -> Result<Vec<DataKey>, Status> {
         match &self.source {
             #[cfg(test)]
             Source::Local(cluster) => Ok(refs
@@ -340,6 +371,25 @@ mod tests {
         assert!(keys.cache.lock().unwrap()[&(Kind::Sandbox, "sbx_1".into())].is_held);
         keys.forget(Kind::Sandbox, "sbx_1");
         assert!(keys.cache.lock().unwrap().is_empty());
+    }
+
+    /// A build sandbox's key never comes from the orchestrator, and stays
+    /// the same for as long as the process runs.
+    #[tokio::test]
+    async fn a_build_sandbox_key_is_made_here() {
+        let keys = DataKeys::for_tests();
+        let other = DataKeys::for_tests();
+        let id = format!("{}sbx_1", crate::template::BUILD_SANDBOX_PREFIX);
+        let held = keys.hold(Kind::Sandbox, &id).await.unwrap();
+        keys.forget(Kind::Sandbox, &id);
+        let mixed = keys
+            .get_many(&[(Kind::Sandbox, "sbx_1".into()), (Kind::Sandbox, id.clone())])
+            .await
+            .unwrap();
+        assert!(mixed[1] == held);
+        assert!(mixed[0] == other.get(Kind::Sandbox, "sbx_1").await.unwrap());
+        assert!(other.get(Kind::Sandbox, &id).await.unwrap() != held);
+        assert!(mixed[0] != held);
     }
 
     #[tokio::test]
