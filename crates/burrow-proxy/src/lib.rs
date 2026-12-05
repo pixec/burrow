@@ -812,8 +812,12 @@ impl Proxy {
             _ => return Err("the server offers no protocol the sandbox can be relayed".into()),
         };
 
+        let scope = inspect::Scope {
+            sandbox_id: sandbox_id.to_string(),
+            names: policy.inspected_names(policy::now_unix_ms()),
+        };
         let server_config = authority
-            .server_config(sni, protocol)
+            .server_config(&scope, sni, protocol)
             .map_err(|err| err.to_string())?;
         let mut inner = tokio::time::timeout_at(
             deadline,

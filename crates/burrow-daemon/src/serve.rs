@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +28,20 @@ pub struct ServeArgs {
     /// Address the orchestrator should dial us at; defaults to --listen.
     #[arg(long, env = "BURROWD_ADVERTISE")]
     pub advertise: Option<String>,
+    /// TLS certificate for the node gRPC API, PEM, with --tls-key. It is
+    /// also the client certificate this node presents to the orchestrator.
+    /// Without it the API is plaintext.
+    #[arg(long, env = "BURROWD_TLS_CERT", requires = "tls_key")]
+    pub tls_cert: Option<PathBuf>,
+    #[arg(long, env = "BURROWD_TLS_KEY", requires = "tls_cert")]
+    pub tls_key: Option<PathBuf>,
+    /// CA, PEM, that a caller's client certificate must chain to before the
+    /// node gRPC API answers it: the orchestrator's --tls-cert.
+    #[arg(long, env = "BURROWD_TLS_CLIENT_CA", requires = "tls_cert")]
+    pub tls_client_ca: Option<PathBuf>,
+    /// CA, PEM, that an https:// --orchestrator's certificate must chain to.
+    #[arg(long, env = "BURROWD_ORCHESTRATOR_CA")]
+    pub orchestrator_ca: Option<PathBuf>,
     /// Stable node id; keep this fixed per machine so re-registration
     /// preserves identity. Empty = orchestrator assigns one.
     #[arg(long, default_value = "", env = "BURROWD_NODE_ID")]
@@ -1924,6 +1938,61 @@ fn cluster_token(args: &ServeArgs) -> Option<String> {
     tokens.first().cloned()
 }
 
+/// How this node reaches an https:// orchestrator, set once at startup.
+static ORCHESTRATOR_TLS: std::sync::OnceLock<tonic::transport::ClientTlsConfig> =
+    std::sync::OnceLock::new();
+
+fn read_pem(path: &Path) -> anyhow::Result<Vec<u8>> {
+    std::fs::read(path).map_err(|err| anyhow::anyhow!("reading {}: {err}", path.display()))
+}
+
+fn tls_identity(args: &ServeArgs) -> anyhow::Result<Option<tonic::transport::Identity>> {
+    Ok(match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => Some(tonic::transport::Identity::from_pem(
+            read_pem(cert)?,
+            read_pem(key)?,
+        )),
+        _ => None,
+    })
+}
+
+/// TLS for the node gRPC API, and for its calls to the orchestrator.
+fn configure_tls(args: &ServeArgs) -> anyhow::Result<Option<tonic::transport::ServerTlsConfig>> {
+    let identity = tls_identity(args)?;
+    let is_https = args.orchestrator.starts_with("https://");
+    match (&args.orchestrator_ca, is_https) {
+        (Some(ca), true) => {
+            let mut tls = tonic::transport::ClientTlsConfig::new()
+                .ca_certificate(tonic::transport::Certificate::from_pem(read_pem(ca)?));
+            if let Some(identity) = identity.clone() {
+                tls = tls.identity(identity);
+            }
+            let _ = ORCHESTRATOR_TLS.set(tls);
+        }
+        (None, true) => anyhow::bail!(
+            "--orchestrator is https://, so --orchestrator-ca must name the CA its certificate \
+             chains to"
+        ),
+        (Some(_), false) => {
+            anyhow::bail!("--orchestrator-ca is set, so --orchestrator must be https://")
+        }
+        (None, false) => {}
+    }
+    let Some(identity) = identity else {
+        tracing::warn!(
+            "the node gRPC API is PLAINTEXT: anyone on the path between it and the \
+             orchestrator can read sandbox traffic it carries. Set --tls-cert and --tls-key \
+             outside a trusted network."
+        );
+        return Ok(None);
+    };
+    let mut tls = tonic::transport::ServerTlsConfig::new().identity(identity);
+    if let Some(ca) = &args.tls_client_ca {
+        tls = tls.client_ca_root(tonic::transport::Certificate::from_pem(read_pem(ca)?));
+    }
+    Ok(Some(tls))
+}
+
 /// Dials the orchestrator's node registry, presenting this node's credential,
 /// or the join token until it has one.
 pub(crate) async fn connect_orchestrator(
@@ -1938,9 +2007,11 @@ pub(crate) async fn connect_orchestrator(
     >,
     tonic::transport::Error,
 > {
-    let channel = tonic::transport::Endpoint::try_from(endpoint.to_string())?
-        .connect()
-        .await?;
+    let mut endpoint = tonic::transport::Endpoint::try_from(endpoint.to_string())?;
+    if let Some(tls) = ORCHESTRATOR_TLS.get() {
+        endpoint = endpoint.tls_config(tls.clone())?;
+    }
+    let channel = endpoint.connect().await?;
     Ok(NodeRegistryClient::with_interceptor(
         channel,
         OrchestratorAuth(credentials),
@@ -2041,6 +2112,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     crate::sandbox::set_memory_hotplug_max(args.memory_hotplug_max_mib);
     // Before anything is opened: a malformed label is a startup error, not a
     // node that comes up unplaceable.
+    let node_tls = configure_tls(&args)?;
     let mut node_info = local_node_info(&args)?;
     let credentials =
         crate::credential::Credentials::load(&args.data_dir, cluster_token(&args), &args.node_id);
@@ -2451,8 +2523,16 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     tracing::info!(
         root = authority.root_fingerprint(),
         is_fleet_root = args.inspect_root_cert.is_some(),
+        is_scoped = authority.is_scoped(),
         "TLS inspection authority loaded"
     );
+    if !authority.is_scoped() {
+        tracing::warn!(
+            "the inspection CA's path length leaves no room for an authority per sandbox, so \
+             it signs every inspected leaf itself, for any name; issue the fleet root and this \
+             node's CA again with `burrowd ca init` and `burrowd ca issue`"
+        );
+    }
     let ca_expires_at_ms = authority
         .expires_at()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2685,7 +2765,13 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let access_server = serve_access(&args, args.access_listen, access)?;
     node_info.access_endpoint = args.access_advertisement();
 
-    let server = Server::builder()
+    let mut server = Server::builder();
+    if let Some(tls) = node_tls {
+        server = server
+            .tls_config(tls)
+            .map_err(|err| anyhow::anyhow!("--tls-cert/--tls-key: {err}"))?;
+    }
+    let server = server
         .add_service(tonic::service::interceptor::InterceptedService::new(
             NodeServiceServer::from_arc(api)
                 .max_decoding_message_size(burrow_proto::MAX_MESSAGE_BYTES)

@@ -292,7 +292,14 @@ mod tests {
     /// A TLS endpoint presenting a leaf `authority` signed.
     async fn tls_endpoint(authority: &Authority) -> Endpoint {
         let config = authority
-            .server_config("127.0.0.1", Protocol::Http11)
+            .server_config(
+                &crate::inspect::Scope {
+                    sandbox_id: "sbx_test".into(),
+                    names: None,
+                },
+                "127.0.0.1",
+                Protocol::Http11,
+            )
             .unwrap();
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await

@@ -110,8 +110,24 @@ const NODE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// thirty seconds would be a bug rather than a safeguard.
 const NODE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How this orchestrator reaches nodes over TLS, set once at startup from
+/// --node-tls-ca. Unset, nodes are dialled in plaintext.
+pub static NODE_TLS: std::sync::OnceLock<tonic::transport::ClientTlsConfig> =
+    std::sync::OnceLock::new();
+
 fn node_endpoint(endpoint: String) -> Result<tonic::transport::Endpoint, tonic::transport::Error> {
-    Ok(tonic::transport::Endpoint::try_from(endpoint)?.connect_timeout(NODE_CONNECT_TIMEOUT))
+    let Some(tls) = NODE_TLS.get() else {
+        return Ok(
+            tonic::transport::Endpoint::try_from(endpoint)?.connect_timeout(NODE_CONNECT_TIMEOUT)
+        );
+    };
+    let endpoint = match endpoint.strip_prefix("http://") {
+        Some(address) => format!("https://{address}"),
+        None => endpoint,
+    };
+    Ok(tonic::transport::Endpoint::try_from(endpoint)?
+        .tls_config(tls.clone())?
+        .connect_timeout(NODE_CONNECT_TIMEOUT))
 }
 
 fn node_client(

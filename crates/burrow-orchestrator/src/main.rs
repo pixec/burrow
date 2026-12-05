@@ -69,6 +69,21 @@ struct Args {
     /// File of accepted node tokens, one per line; `#` comments allowed.
     #[arg(long, env = "BURROW_NODE_TOKEN_FILE")]
     node_token_file: Option<std::path::PathBuf>,
+    /// TLS certificate for the API and the node registry, PEM, with
+    /// --tls-key. It is also the client certificate this orchestrator
+    /// presents to nodes. Without it the listener is plaintext.
+    #[arg(long, env = "BURROW_TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<std::path::PathBuf>,
+    #[arg(long, env = "BURROW_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<std::path::PathBuf>,
+    /// CA, PEM, that every caller's client certificate must chain to, API
+    /// clients and nodes alike, before the listener answers it.
+    #[arg(long, env = "BURROW_TLS_CLIENT_CA", requires = "tls_cert")]
+    tls_client_ca: Option<std::path::PathBuf>,
+    /// CA, PEM, that nodes' --tls-cert certificates chain to. With it, this
+    /// orchestrator dials every node over TLS and checks it against this CA.
+    #[arg(long, env = "BURROW_NODE_TLS_CA")]
+    node_tls_ca: Option<std::path::PathBuf>,
     /// Refuse registrations that present the join token, so only nodes
     /// holding their own credential register. A revoked node then stays out.
     /// Every replica needs the same setting.
@@ -1091,6 +1106,39 @@ async fn reap_dead_nodes(state: Arc<OrchestratorState>, expiry: Option<std::time
 /// past the furthest back one reads.
 const PLACEMENT_DELETES_KEPT_MS: i64 = 600_000;
 
+fn read_pem(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+}
+
+/// TLS for the listener, and for calls out to nodes.
+fn configure_tls(args: &Args) -> anyhow::Result<Option<tonic::transport::ServerTlsConfig>> {
+    use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
+    let identity = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => Some(Identity::from_pem(read_pem(cert)?, read_pem(key)?)),
+        _ => None,
+    };
+    if let Some(ca) = &args.node_tls_ca {
+        let mut tls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(read_pem(ca)?));
+        if let Some(identity) = identity.clone() {
+            tls = tls.identity(identity);
+        }
+        let _ = api::NODE_TLS.set(tls);
+    }
+    let Some(identity) = identity else {
+        tracing::warn!(
+            "the API and node registry are PLAINTEXT: anyone on the path can read the api key, \
+             node credentials and the traffic they carry. Set --tls-cert and --tls-key outside \
+             a trusted network."
+        );
+        return Ok(None);
+    };
+    let mut tls = ServerTlsConfig::new().identity(identity);
+    if let Some(ca) = &args.tls_client_ca {
+        tls = tls.client_ca_root(Certificate::from_pem(read_pem(ca)?));
+    }
+    Ok(Some(tls))
+}
+
 /// Rereads every node's call key, so a key another replica issued, rotated
 /// or revoked reaches this one.
 async fn refresh_node_keys(state: Arc<OrchestratorState>) {
@@ -1169,6 +1217,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
+    let listener_tls = configure_tls(&args)?;
     let operator_tokens = burrow_common::auth::load_tokens(None, args.operator_key_file.as_deref());
     let mut tokens =
         burrow_common::auth::load_tokens(args.api_key.as_deref(), args.api_key_file.as_deref());
@@ -1393,7 +1442,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         cluster::spawn(Arc::clone(&state), Arc::clone(store));
     }
 
-    Server::builder()
+    let mut server = Server::builder();
+    if let Some(tls) = listener_tls {
+        server = server.tls_config(tls).context("--tls-cert/--tls-key")?;
+    }
+    server
         .add_service(tonic::service::interceptor::InterceptedService::new(
             BurrowServer::new(api::ApiService(state.clone()))
                 .max_decoding_message_size(burrow_proto::MAX_MESSAGE_BYTES)

@@ -18,6 +18,13 @@
 //! sandbox that moves keeps trusting the node it lands on. A node given no
 //! root generates its own authority and is its own root, and a sandbox
 //! inspected there cannot move to a node with another.
+//!
+//! The node's authority signs no leaf itself. It issues each sandbox a
+//! short-lived authority of its own, constrained to the DNS names that
+//! sandbox may be inspected for and to no IP address, and that signs the
+//! sandbox's leaves. A guest trusts the root, and the constraint travels in
+//! the chain, so a leaf for any other name fails in the guest whatever signed
+//! it under that sandbox's authority.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -108,7 +115,7 @@ impl Protocol {
 struct Leaf {
     http11: Arc<rustls::ServerConfig>,
     h2: Arc<rustls::ServerConfig>,
-    minted: std::time::Instant,
+    fresh_until: std::time::Instant,
 }
 
 impl Leaf {
@@ -120,8 +127,15 @@ impl Leaf {
     }
 
     fn is_fresh(&self) -> bool {
-        self.minted.elapsed() < LEAF_LIFETIME / 2
+        std::time::Instant::now() < self.fresh_until
     }
+}
+
+/// Half way from now to `not_after`, when a certificate valid until then is
+/// replaced.
+fn half_life(not_after: time::OffsetDateTime) -> std::time::Instant {
+    let left = (not_after - time::OffsetDateTime::now_utc()).max(time::Duration::ZERO);
+    std::time::Instant::now() + std::time::Duration::try_from(left / 2).unwrap_or_default()
 }
 
 /// How long a leaf is valid for.
@@ -130,6 +144,15 @@ impl Leaf {
 /// days whatever root it chains to, and a short life is also what bounds a
 /// leaf outliving the authority that signed it.
 const LEAF_LIFETIME: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+/// How long the authority a node issues one sandbox is valid for. It lives
+/// in memory only, and is replaced half way through its life or as soon as
+/// the names the sandbox may be inspected for change.
+const SANDBOX_CA_LIFETIME: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// How many sandbox authorities are kept, for the same reason as
+/// [`MAX_LEAVES`].
+const MAX_SANDBOX_CAS: usize = 1024;
 
 /// How long a node intermediate issued by `burrowd ca issue` lasts unless
 /// told otherwise.
@@ -143,6 +166,35 @@ pub const ROOT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(10
 /// the leaf minted for the check is no use to anything else.
 const CHAIN_CHECK_HOST: &str = "chain-check.burrow.invalid";
 
+/// Whose inspected sessions a leaf is for: one sandbox, and the DNS names
+/// those sessions may be for, each covering its subdomains. `None` names
+/// every host, for a policy whose allowance does.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Scope {
+    pub sandbox_id: String,
+    pub names: Option<Vec<String>>,
+}
+
+impl Scope {
+    fn covers(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.names.as_ref().is_none_or(|names| {
+            names
+                .iter()
+                .any(|name| host == *name || host.ends_with(&format!(".{name}")))
+        })
+    }
+}
+
+/// The authority a node issues one sandbox, constrained to its scope's
+/// names, which signs that sandbox's leaves.
+struct SandboxCa {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    der: CertificateDer<'static>,
+    not_after: time::OffsetDateTime,
+    fresh_until: std::time::Instant,
+}
+
 /// A certificate authority for inspected connections.
 pub struct Authority {
     /// The node CA's name, key identifier and key, as rcgen signs with them.
@@ -155,9 +207,14 @@ pub struct Authority {
     root_fingerprint: String,
     /// When the node CA stops being valid, and with it every leaf it signs.
     expires_at: std::time::SystemTime,
-    /// Leaves already minted, by hostname. Signing is not free and a sandbox
-    /// talks to the same handful of hosts over and over.
-    leaves: RwLock<HashMap<String, Leaf>>,
+    /// Whether the chain's path lengths leave room for an authority per
+    /// sandbox under the node CA. A chain issued before they did has the
+    /// node CA sign leaves itself.
+    is_scoped: bool,
+    sandbox_cas: RwLock<HashMap<Scope, Arc<SandboxCa>>>,
+    /// Leaves already minted, by scope and hostname. Signing is not free and
+    /// a sandbox talks to the same handful of hosts over and over.
+    leaves: RwLock<HashMap<(Scope, String), Leaf>>,
 }
 
 /// The hex SHA-256 of a certificate's DER, which is how nodes and sandboxes
@@ -203,19 +260,31 @@ fn pem_of(der: &[u8]) -> String {
 
 /// When a CA certificate stops being valid, refusing one that is not a CA.
 fn ca_not_after(der: &CertificateDer<'_>, what: &str) -> Result<time::OffsetDateTime, String> {
+    Ok(ca_constraints(der, what)?.0)
+}
+
+/// When a CA certificate stops being valid and how many authorities it may
+/// have under it, `None` for any number, refusing one that is not a CA.
+fn ca_constraints(
+    der: &CertificateDer<'_>,
+    what: &str,
+) -> Result<(time::OffsetDateTime, Option<u32>), String> {
     let (_, cert) = x509_parser::parse_x509_certificate(der)
         .map_err(|err| format!("parsing the {what}: {err}"))?;
-    let is_ca = cert
+    let constraints = cert
         .basic_constraints()
         .map_err(|err| format!("parsing the {what}: {err}"))?
-        .is_some_and(|constraints| constraints.value.ca);
-    if !is_ca {
-        return Err(format!(
-            "the {what} is not a CA certificate (its basic constraints do not say CA:TRUE); \
-             issue one with `burrowd ca issue`"
-        ));
-    }
-    Ok(cert.validity().not_after.to_datetime())
+        .filter(|constraints| constraints.value.ca)
+        .ok_or_else(|| {
+            format!(
+                "the {what} is not a CA certificate (its basic constraints do not say CA:TRUE); \
+                 issue one with `burrowd ca issue`"
+            )
+        })?;
+    Ok((
+        cert.validity().not_after.to_datetime(),
+        constraints.value.path_len_constraint,
+    ))
 }
 
 /// Parameters for a CA certificate valid from now for `lifetime`.
@@ -244,32 +313,54 @@ fn new_ca_params(
     Ok(params)
 }
 
-/// Makes a fleet root: its certificate and private key, in PEM.
+/// Name constraints permitting `names`, each with its subdomains, and no IP
+/// address. `None` for no names, which constrains nothing.
+fn permitting(names: &[String]) -> Option<rcgen::NameConstraints> {
+    (!names.is_empty()).then(|| rcgen::NameConstraints {
+        permitted_subtrees: names
+            .iter()
+            .map(|name| rcgen::GeneralSubtree::DnsName(name.clone()))
+            .collect(),
+        excluded_subtrees: vec![
+            rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::V4([0; 4], [0; 4])),
+            rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::V6([0; 16], [0; 16])),
+        ],
+    })
+}
+
+/// Makes a fleet root: its certificate and private key, in PEM. With
+/// `permitted` names, every certificate under it is valid only for those
+/// names and their subdomains, and for no IP address.
 pub fn create_root(
     common_name: &str,
     lifetime: std::time::Duration,
+    permitted: &[String],
 ) -> Result<(String, String), String> {
     let key = rcgen::KeyPair::generate().map_err(|err| format!("root key: {err}"))?;
-    let root = new_ca_params(
+    let mut params = new_ca_params(
         common_name,
         lifetime,
-        rcgen::BasicConstraints::Constrained(1),
-    )?
-    .self_signed(&key)
-    .map_err(|err| format!("root certificate: {err}"))?;
+        rcgen::BasicConstraints::Constrained(2),
+    )?;
+    params.name_constraints = permitting(permitted);
+    let root = params
+        .self_signed(&key)
+        .map_err(|err| format!("root certificate: {err}"))?;
     Ok((root.pem(), key.serialize_pem()))
 }
 
-/// Issues the intermediate a node signs leaves with, under a fleet root: its
-/// certificate and private key, in PEM.
+/// Issues the intermediate a node signs with, under a fleet root: its
+/// certificate and private key, in PEM. With `permitted` names it is valid
+/// only for those, as a root made with them already enforces.
 ///
-/// Constrained to signing leaves, so a node's key can mint certificates for
-/// hosts and never another authority.
+/// Constrained to one authority beneath it, the one it issues each sandbox,
+/// which signs leaves only.
 pub fn issue_node_ca(
     root_pem: &str,
     root_key_pem: &str,
     node_id: &str,
     lifetime: std::time::Duration,
+    permitted: &[String],
 ) -> Result<(String, String), String> {
     let root_key =
         rcgen::KeyPair::from_pem(root_key_pem).map_err(|err| format!("root key: {err}"))?;
@@ -284,9 +375,10 @@ pub fn issue_node_ca(
     let mut params = new_ca_params(
         &format!("burrow inspection {node_id}"),
         lifetime,
-        rcgen::BasicConstraints::Constrained(0),
+        rcgen::BasicConstraints::Constrained(1),
     )?;
     params.use_authority_key_identifier_extension = true;
+    params.name_constraints = permitting(permitted);
     let node = params
         .signed_by(&key, &root)
         .map_err(|err| format!("signing the node certificate: {err}"))?;
@@ -398,13 +490,21 @@ impl Authority {
         root: &CertificateDer<'static>,
     ) -> Result<Self, String> {
         let key = rcgen::KeyPair::from_pem(key_pem).map_err(|err| format!("ca key: {err}"))?;
-        let not_after = ca_not_after(der, "node CA certificate")?;
+        let (not_after, node_depth) = ca_constraints(der, "node CA certificate")?;
         let expires_at = std::time::SystemTime::from(not_after);
         if expires_at <= std::time::SystemTime::now() {
             return Err(format!(
                 "the node CA certificate expired at {not_after}; issue a new one with `burrowd ca issue`"
             ));
         }
+        // A sandbox authority sits under the node CA, and under the root when
+        // the node CA is not its own root.
+        let root_depth = match der == root {
+            true => None,
+            false => ca_constraints(root, "root certificate")?.1,
+        };
+        let is_scoped =
+            node_depth.is_none_or(|depth| depth >= 1) && root_depth.is_none_or(|depth| depth >= 2);
         let ca = rcgen::Issuer::from_ca_cert_der(der, key)
             .map_err(|err| format!("ca certificate: {err}"))?;
         Ok(Self {
@@ -413,13 +513,16 @@ impl Authority {
             root_pem: pem_of(root),
             root_fingerprint: fingerprint(root),
             expires_at,
+            is_scoped,
+            sandbox_cas: RwLock::new(HashMap::new()),
             leaves: RwLock::new(HashMap::new()),
         })
     }
 
     /// Mints a leaf and verifies it the way a client trusting only `root`
     /// would, which settles at once that the node CA is a CA, is current,
-    /// matches its key and chains to the root.
+    /// matches its key and chains to the root, through a sandbox authority
+    /// when it issues them.
     fn check_chain(&self, root: &CertificateDer<'static>) -> Result<(), String> {
         let mut anchors = rustls::RootCertStore::empty();
         anchors
@@ -432,14 +535,18 @@ impl Authority {
         )
         .build()
         .map_err(|err| format!("building a verifier: {err}"))?;
-        let (leaf, _) = self.mint(CHAIN_CHECK_HOST)?;
+        let scope = Scope {
+            sandbox_id: "chain-check".into(),
+            names: Some(vec![CHAIN_CHECK_HOST.into()]),
+        };
+        let (chain, _) = self.mint(&scope, CHAIN_CHECK_HOST)?;
         let host = rustls::pki_types::ServerName::try_from(CHAIN_CHECK_HOST)
             .expect("a valid name")
             .to_owned();
         verifier
             .verify_server_cert(
-                &leaf,
-                std::slice::from_ref(&self.ca_der),
+                &chain[0],
+                &chain[1..],
                 &host,
                 &[],
                 rustls::pki_types::UnixTime::now(),
@@ -469,8 +576,72 @@ impl Authority {
         self.expires_at
     }
 
-    /// Signs a leaf for `host`, returning it and its key.
-    fn mint(&self, host: &str) -> Result<(CertificateDer<'static>, rcgen::KeyPair), String> {
+    /// Whether each sandbox's leaves are signed by an authority of its own,
+    /// constrained to the names it may be inspected for.
+    pub fn is_scoped(&self) -> bool {
+        self.is_scoped
+    }
+
+    /// The authority `scope`'s sandbox signs leaves with, issued under the
+    /// node CA and constrained to its names.
+    fn sandbox_ca(&self, scope: &Scope) -> Result<Arc<SandboxCa>, String> {
+        if let Some(ca) = self.sandbox_cas.read().unwrap().get(scope)
+            && std::time::Instant::now() < ca.fresh_until
+        {
+            return Ok(Arc::clone(ca));
+        }
+        let key = rcgen::KeyPair::generate().map_err(|err| format!("sandbox ca key: {err}"))?;
+        let mut params = new_ca_params(
+            &format!("burrow inspection {}", scope.sandbox_id),
+            SANDBOX_CA_LIFETIME,
+            rcgen::BasicConstraints::Constrained(0),
+        )?;
+        params.not_after = params
+            .not_after
+            .min(time::OffsetDateTime::from(self.expires_at));
+        params.use_authority_key_identifier_extension = true;
+        params.name_constraints = scope.names.as_deref().and_then(permitting);
+        let not_after = params.not_after;
+        let issued = params
+            .signed_by(&key, &self.ca)
+            .map_err(|err| format!("signing sandbox {}'s authority: {err}", scope.sandbox_id))?;
+        let der = CertificateDer::from(issued.der().to_vec());
+        let ca = Arc::new(SandboxCa {
+            issuer: rcgen::Issuer::from_ca_cert_der(&der, key)
+                .map_err(|err| format!("sandbox ca: {err}"))?,
+            der,
+            not_after,
+            fresh_until: half_life(not_after),
+        });
+        let mut cas = self.sandbox_cas.write().unwrap();
+        if cas.len() >= MAX_SANDBOX_CAS {
+            cas.clear();
+        }
+        cas.insert(scope.clone(), Arc::clone(&ca));
+        Ok(ca)
+    }
+
+    /// Signs a leaf for `host` in `scope`, returning the chain a server
+    /// presents, leaf first, and the leaf's key.
+    fn mint(
+        &self,
+        scope: &Scope,
+        host: &str,
+    ) -> Result<(Vec<CertificateDer<'static>>, rcgen::KeyPair), String> {
+        if !scope.covers(host) {
+            return Err(format!(
+                "{host} is not among the names sandbox {} may be inspected for",
+                scope.sandbox_id
+            ));
+        }
+        let sandbox_ca = match self.is_scoped {
+            true => Some(self.sandbox_ca(scope)?),
+            false => None,
+        };
+        let (issuer, not_after) = match &sandbox_ca {
+            Some(ca) => (&ca.issuer, ca.not_after),
+            None => (&self.ca, time::OffsetDateTime::from(self.expires_at)),
+        };
         let key = rcgen::KeyPair::generate().map_err(|err| format!("leaf key: {err}"))?;
         let mut params = rcgen::CertificateParams::new(vec![host.to_string()])
             .map_err(|err| format!("leaf params: {err}"))?;
@@ -482,32 +653,40 @@ impl Authority {
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let now = time::OffsetDateTime::now_utc();
         params.not_before = now - std::time::Duration::from_secs(3600);
-        params.not_after = (now + LEAF_LIFETIME).min(time::OffsetDateTime::from(self.expires_at));
+        params.not_after = (now + LEAF_LIFETIME).min(not_after);
         let leaf = params
-            .signed_by(&key, &self.ca)
+            .signed_by(&key, issuer)
             .map_err(|err| format!("signing a leaf for {host}: {err}"))?;
-        Ok((CertificateDer::from(leaf.der().to_vec()), key))
+        let mut chain = vec![CertificateDer::from(leaf.der().to_vec())];
+        chain.extend(sandbox_ca.map(|ca| ca.der.clone()));
+        chain.push(self.ca_der.clone());
+        Ok((chain, key))
     }
 
-    /// A TLS server configuration presenting a certificate for `host` and
-    /// offering exactly `protocol`.
+    /// A TLS server configuration presenting a certificate for `host` to
+    /// `scope`'s sandbox and offering exactly `protocol`. Refused for a host
+    /// outside the scope's names.
     ///
     /// One protocol, never a list: the caller has already learned which one the
     /// origin agreed to, and offering the sandbox anything else would leave the
     /// two halves of the session speaking different versions of HTTP.
     pub fn server_config(
         &self,
+        scope: &Scope,
         host: &str,
         protocol: Protocol,
     ) -> Result<Arc<rustls::ServerConfig>, String> {
-        if let Some(leaf) = self.leaves.read().unwrap().get(host)
+        let cached = (scope.clone(), host.to_ascii_lowercase());
+        if let Some(leaf) = self.leaves.read().unwrap().get(&cached)
             && leaf.is_fresh()
         {
             return Ok(leaf.select(protocol));
         }
 
-        let (leaf, key) = self.mint(host)?;
-        let chain = vec![leaf, self.ca_der.clone()];
+        let (chain, key) = self.mint(scope, host)?;
+        let (_, parsed) = x509_parser::parse_x509_certificate(&chain[0])
+            .map_err(|err| format!("parsing the leaf for {host}: {err}"))?;
+        let fresh_until = half_life(parsed.validity().not_after.to_datetime());
         let private = PrivateKeyDer::try_from(key.serialize_der())
             .map_err(|err| format!("leaf key: {err}"))?;
 
@@ -522,14 +701,14 @@ impl Authority {
         let leaf = Leaf {
             http11: configure(Protocol::Http11)?,
             h2: configure(Protocol::H2)?,
-            minted: std::time::Instant::now(),
+            fresh_until,
         };
 
         let mut leaves = self.leaves.write().unwrap();
         // Two connections for the same new host race here; whichever arrives
         // second uses the leaf the first cached rather than adding its own, so
         // one host never occupies two entries.
-        if let Some(existing) = leaves.get(host)
+        if let Some(existing) = leaves.get(&cached)
             && existing.is_fresh()
         {
             return Ok(existing.select(protocol));
@@ -542,7 +721,7 @@ impl Authority {
             leaves.clear();
         }
         let selected = leaf.select(protocol);
-        leaves.insert(host.to_string(), leaf);
+        leaves.insert(cached, leaf);
         Ok(selected)
     }
 }
@@ -601,6 +780,144 @@ mod tests {
     use super::*;
 
     use std::path::PathBuf;
+
+    fn any() -> Scope {
+        Scope {
+            sandbox_id: "sbx_any".into(),
+            names: None,
+        }
+    }
+
+    fn naming(names: &[&str]) -> Scope {
+        Scope {
+            sandbox_id: "sbx_named".into(),
+            names: Some(names.iter().map(|name| name.to_string()).collect()),
+        }
+    }
+
+    /// Each sandbox's leaves come from an authority of its own under the
+    /// node CA, constrained to the names it may be inspected for: no leaf is
+    /// minted for another name, and one signed for another name anyway is
+    /// refused by a client trusting only the root.
+    #[tokio::test]
+    async fn a_sandbox_authority_is_constrained_to_its_names() {
+        let dir = scratch("scoped");
+        let (cert, key, root) = fleet(&dir, "node-a");
+        let ca = Authority::load(&cert, &key, &root).unwrap();
+        assert!(ca.is_scoped());
+        let root_pem = std::fs::read_to_string(&root).unwrap();
+        let scope = naming(&["example.com"]);
+
+        let (chain, _) = ca.mint(&scope, "api.example.com").unwrap();
+        assert_eq!(chain.len(), 3);
+        let (_, sandbox_ca) = x509_parser::parse_x509_certificate(&chain[1]).unwrap();
+        assert!(sandbox_ca.name_constraints().unwrap().is_some());
+        let validity = sandbox_ca.validity();
+        assert!(
+            validity.not_after.to_datetime() - validity.not_before.to_datetime()
+                <= time::Duration::days(2)
+        );
+        let err = ca.mint(&scope, "evil.example").err().unwrap();
+        assert!(err.contains("not among the names"), "{err}");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(
+                CertificateDer::pem_slice_iter(root_pem.as_bytes())
+                    .next()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .build()
+        .unwrap();
+        let verify = |chain: &[CertificateDer<'static>], host: &str| {
+            use rustls::client::danger::ServerCertVerifier as _;
+            verifier
+                .verify_server_cert(
+                    &chain[0],
+                    &chain[1..],
+                    &rustls::pki_types::ServerName::try_from(host.to_string()).unwrap(),
+                    &[],
+                    rustls::pki_types::UnixTime::now(),
+                )
+                .map(drop)
+        };
+        verify(&chain, "api.example.com").unwrap();
+        let sandbox_ca = ca.sandbox_ca(&scope).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let forged = rcgen::CertificateParams::new(vec!["evil.example".into()])
+            .unwrap()
+            .signed_by(&key, &sandbox_ca.issuer)
+            .unwrap();
+        let forged = [
+            CertificateDer::from(forged.der().to_vec()),
+            chain[1].clone(),
+            chain[2].clone(),
+        ];
+        assert!(verify(&forged, "evil.example").is_err());
+
+        handshake_in(&ca, &scope, &root_pem, "example.com")
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chain whose path lengths leave no room for a sandbox authority has
+    /// the node CA sign leaves itself, as it did before sandboxes had one.
+    #[tokio::test]
+    async fn a_chain_without_room_signs_leaves_with_the_node_ca() {
+        let dir = scratch("unscoped");
+        let root_key = rcgen::KeyPair::generate().unwrap();
+        let root = new_ca_params(
+            "old root",
+            ROOT_LIFETIME,
+            rcgen::BasicConstraints::Constrained(1),
+        )
+        .unwrap()
+        .self_signed(&root_key)
+        .unwrap();
+        let issuer = rcgen::Issuer::from_ca_cert_der(root.der(), root_key).unwrap();
+        let node_key = rcgen::KeyPair::generate().unwrap();
+        let mut params = new_ca_params(
+            "old node",
+            NODE_CA_LIFETIME,
+            rcgen::BasicConstraints::Constrained(0),
+        )
+        .unwrap();
+        params.use_authority_key_identifier_extension = true;
+        let node = params.signed_by(&node_key, &issuer).unwrap();
+        std::fs::write(dir.join("root.pem"), root.pem()).unwrap();
+        std::fs::write(dir.join("node.pem"), node.pem()).unwrap();
+        std::fs::write(dir.join("node.key"), node_key.serialize_pem()).unwrap();
+        let ca = Authority::load(
+            &dir.join("node.pem"),
+            &dir.join("node.key"),
+            &dir.join("root.pem"),
+        )
+        .unwrap();
+        assert!(!ca.is_scoped());
+        assert_eq!(ca.mint(&any(), "example.com").unwrap().0.len(), 2);
+        handshake(&ca, &root.pem(), "example.com").await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_root_made_with_names_constrains_every_node_under_it() {
+        let (cert, _) = create_root("named", ROOT_LIFETIME, &["example.com".into()]).unwrap();
+        let der = CertificateDer::pem_slice_iter(cert.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        let (_, parsed) = x509_parser::parse_x509_certificate(&der).unwrap();
+        let constraints = parsed.name_constraints().unwrap().unwrap().value;
+        assert_eq!(constraints.permitted_subtrees.as_ref().unwrap().len(), 1);
+        assert_eq!(constraints.excluded_subtrees.as_ref().unwrap().len(), 2);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("burrow-ca-{}-{name}", std::process::id()));
@@ -665,7 +982,7 @@ mod tests {
         let root_cert = dir.join("root.pem");
         let root_key = dir.join("root.key");
         if !root_cert.exists() {
-            let (cert, key) = create_root("test fleet", ROOT_LIFETIME).unwrap();
+            let (cert, key) = create_root("test fleet", ROOT_LIFETIME, &[]).unwrap();
             std::fs::write(&root_cert, cert).unwrap();
             std::fs::write(&root_key, key).unwrap();
         }
@@ -674,6 +991,7 @@ mod tests {
             &std::fs::read_to_string(&root_key).unwrap(),
             node,
             NODE_CA_LIFETIME,
+            &[],
         )
         .unwrap();
         let (node_cert, node_key) = (
@@ -688,6 +1006,15 @@ mod tests {
     /// Completes a handshake against `authority`'s leaf for `host` as a client
     /// that trusts only `root_pem`.
     async fn handshake(authority: &Authority, root_pem: &str, host: &str) -> Result<(), String> {
+        handshake_in(authority, &any(), root_pem, host).await
+    }
+
+    async fn handshake_in(
+        authority: &Authority,
+        scope: &Scope,
+        root_pem: &str,
+        host: &str,
+    ) -> Result<(), String> {
         let mut roots = rustls::RootCertStore::empty();
         for der in CertificateDer::pem_slice_iter(root_pem.as_bytes()) {
             roots.add(der.unwrap()).unwrap();
@@ -695,7 +1022,9 @@ mod tests {
         let client = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let server = authority.server_config(host, Protocol::Http11).unwrap();
+        let server = authority
+            .server_config(scope, host, Protocol::Http11)
+            .unwrap();
         let (a, b) = tokio::io::duplex(64 * 1024);
         let accept =
             tokio::spawn(async move { tokio_rustls::TlsAcceptor::from(server).accept(b).await });
@@ -804,6 +1133,7 @@ mod tests {
             &std::fs::read_to_string(dir.join("root.key")).unwrap(),
             "node-a",
             std::time::Duration::ZERO,
+            &[],
         )
         .err()
         .unwrap();
@@ -818,8 +1148,8 @@ mod tests {
         let dir = scratch("leaf-shape");
         let (cert, key, root) = fleet(&dir, "node-a");
         let ca = Authority::load(&cert, &key, &root).unwrap();
-        let (leaf, _) = ca.mint("example.com").unwrap();
-        let (_, leaf) = x509_parser::parse_x509_certificate(&leaf).unwrap();
+        let (chain, _) = ca.mint(&any(), "example.com").unwrap();
+        let (_, leaf) = x509_parser::parse_x509_certificate(&chain[0]).unwrap();
         let usages = leaf.extended_key_usage().unwrap().unwrap().value;
         assert!(usages.server_auth && !usages.any && !usages.client_auth);
         assert!(usages.other.is_empty());
@@ -837,11 +1167,17 @@ mod tests {
     fn a_leaf_is_minted_per_host_and_cached() {
         let dir = scratch("leaves");
         let ca = Authority::load_or_create(&dir).unwrap();
-        let a = ca.server_config("example.com", Protocol::Http11).unwrap();
-        let b = ca.server_config("example.com", Protocol::Http11).unwrap();
+        let a = ca
+            .server_config(&any(), "example.com", Protocol::Http11)
+            .unwrap();
+        let b = ca
+            .server_config(&any(), "example.com", Protocol::Http11)
+            .unwrap();
         assert!(Arc::ptr_eq(&a, &b), "the same host should reuse its leaf");
 
-        let c = ca.server_config("other.example", Protocol::Http11).unwrap();
+        let c = ca
+            .server_config(&any(), "other.example", Protocol::Http11)
+            .unwrap();
         assert!(!Arc::ptr_eq(&a, &c));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -853,8 +1189,12 @@ mod tests {
     fn a_leaf_offers_only_the_protocol_it_was_asked_for() {
         let dir = scratch("alpn");
         let ca = Authority::load_or_create(&dir).unwrap();
-        let h1 = ca.server_config("example.com", Protocol::Http11).unwrap();
-        let h2 = ca.server_config("example.com", Protocol::H2).unwrap();
+        let h1 = ca
+            .server_config(&any(), "example.com", Protocol::Http11)
+            .unwrap();
+        let h2 = ca
+            .server_config(&any(), "example.com", Protocol::H2)
+            .unwrap();
 
         assert_eq!(h1.alpn_protocols, vec![b"http/1.1".to_vec()]);
         assert_eq!(h2.alpn_protocols, vec![b"h2".to_vec()]);

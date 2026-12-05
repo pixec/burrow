@@ -4,7 +4,10 @@
 //! The root's key signs node intermediates and nothing else; it belongs on
 //! the operator's machine, not on a node. Each node gets its own intermediate
 //! and key, and the root's certificate, which is all its guests are told to
-//! trust.
+//! trust. A node issues each inspected sandbox a short-lived authority of its
+//! own under its intermediate, constrained to the names that sandbox may be
+//! inspected for. `--permit-domain` constrains the root or an intermediate
+//! too, so that no key on a node signs for any other name.
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +26,11 @@ pub enum CaCommand {
         name: String,
         #[arg(long, default_value_t = 3650)]
         days: u64,
+        /// A DNS name, with its subdomains, that certificates under the root
+        /// may be for. Repeat for more; with any given, no other name and no
+        /// IP address is valid under it.
+        #[arg(long = "permit-domain")]
+        permitted: Vec<String>,
     },
     /// Issue a node's inspection CA under the root: `<node>.pem` and
     /// `<node>.key`, for `burrowd serve --inspect-ca-cert/--inspect-ca-key`.
@@ -38,6 +46,10 @@ pub enum CaCommand {
         out_dir: PathBuf,
         #[arg(long, default_value_t = inspect::NODE_CA_LIFETIME.as_secs() / 86400)]
         days: u64,
+        /// A DNS name, with its subdomains, that certificates under this node
+        /// CA may be for, as for `init`.
+        #[arg(long = "permit-domain")]
+        permitted: Vec<String>,
     },
 }
 
@@ -47,9 +59,10 @@ pub fn run(command: CaCommand) -> anyhow::Result<()> {
             out_dir,
             name,
             days,
+            permitted,
         } => {
-            let (cert, key) =
-                inspect::create_root(&name, days_of(days)).map_err(anyhow::Error::msg)?;
+            let (cert, key) = inspect::create_root(&name, days_of(days), &permitted)
+                .map_err(anyhow::Error::msg)?;
             let cert_path = write_pair(&out_dir, "root", &cert, &key)?;
             println!(
                 "fleet root {} in {}\nkeep root.key off the nodes; give each node root.pem and \
@@ -64,6 +77,7 @@ pub fn run(command: CaCommand) -> anyhow::Result<()> {
             root_key,
             out_dir,
             days,
+            permitted,
         } => {
             anyhow::ensure!(
                 !node.is_empty() && !node.contains(['/', '\\']) && node != "." && node != "..",
@@ -71,7 +85,7 @@ pub fn run(command: CaCommand) -> anyhow::Result<()> {
             );
             let root = read(&root_cert)?;
             let (cert, key) =
-                inspect::issue_node_ca(&root, &read(&root_key)?, &node, days_of(days))
+                inspect::issue_node_ca(&root, &read(&root_key)?, &node, days_of(days), &permitted)
                     .map_err(anyhow::Error::msg)?;
             let cert_path = write_pair(&out_dir, &node, &cert, &key)?;
             println!(

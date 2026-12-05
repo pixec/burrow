@@ -1277,7 +1277,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn root() -> String {
-        burrow_proxy::inspect::create_root("test", burrow_proxy::inspect::ROOT_LIFETIME)
+        burrow_proxy::inspect::create_root("test", burrow_proxy::inspect::ROOT_LIFETIME, &[])
             .unwrap()
             .0
     }

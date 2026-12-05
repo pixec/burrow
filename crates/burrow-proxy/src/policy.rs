@@ -641,6 +641,39 @@ impl SandboxPolicy {
                 .any(|rule| rule.is_live_at(now_ms) && rule.domain.eq_ignore_ascii_case(host))
     }
 
+    /// The DNS names this sandbox's inspected sessions may be for, each
+    /// covering its subdomains, as the authority signing its leaves is
+    /// constrained to. `None` when an allowance names every host.
+    pub fn inspected_names(&self, now_ms: u64) -> Option<Vec<String>> {
+        let rules = self.current_rules();
+        let mut globs: Vec<&str> = rules
+            .iter()
+            .filter(|rule| rule.is_live_at(now_ms))
+            .map(|rule| rule.domain.as_str())
+            .collect();
+        if self.mode == NetworkMode::Allowlist {
+            globs.extend(self.allow_domains.iter().map(String::as_str));
+            globs.extend(
+                self.http_rules
+                    .iter()
+                    .filter(|rule| !rule.is_denying)
+                    .flat_map(|rule| rule.hosts.iter().map(String::as_str)),
+            );
+        }
+        let mut names = Vec::with_capacity(globs.len());
+        for glob in globs {
+            let name = glob.trim_end_matches('.');
+            let name = name.strip_prefix("*.").unwrap_or(name);
+            if name.is_empty() || name.contains('*') {
+                return None;
+            }
+            names.push(name.to_ascii_lowercase());
+        }
+        names.sort();
+        names.dedup();
+        Some(names)
+    }
+
     /// The hosts open mode's selective inspection covers at `now_ms`, which is
     /// what the node redirects to the proxy. Empty in any other mode.
     pub fn selectively_inspected_hosts(&self, now_ms: u64) -> Vec<String> {
@@ -934,6 +967,22 @@ mod tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()
+    }
+
+    /// An allowlist names what its inspected sessions may be for, a
+    /// wildcard by the domain under it; one allowing every host names none.
+    #[test]
+    fn inspected_names_follow_the_allowances() {
+        let mut policy = SandboxPolicy::allowing(&["PyPI.org", "*.pythonhosted.org", "pypi.org"]);
+        policy.mode = NetworkMode::Allowlist;
+        assert_eq!(
+            policy.inspected_names(0),
+            Some(strings(&["pypi.org", "pythonhosted.org"]))
+        );
+        policy.allow_domains.push("*".into());
+        assert_eq!(policy.inspected_names(0), None);
+        policy.mode = NetworkMode::Open;
+        assert_eq!(policy.inspected_names(0), Some(Vec::new()));
     }
 
     /// A table holding `policy` for one sandbox, and that sandbox's address.
