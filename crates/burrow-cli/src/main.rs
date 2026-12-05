@@ -2178,6 +2178,11 @@ enum TemplatesCommand {
         /// leased to this lessee while it runs. Required for a macOS build.
         #[arg(long)]
         lessee: Option<String>,
+        /// Only run the build on a node carrying this key=value label.
+        /// Repeatable; every one must match. The template it makes is not
+        /// bound to them.
+        #[arg(long = "node-label")]
+        node_labels: Vec<String>,
     },
     /// Import an installed Windows disk as a template: a raw disk made by
     /// scripts/windows, placed in the node's imports directory
@@ -3805,10 +3810,12 @@ async fn main() -> anyhow::Result<()> {
             allow_domains,
             display,
             lessee,
+            node_labels,
         }) => {
             let request = api::BuildTemplateRequest {
                 name,
                 lessee: lessee.unwrap_or_default(),
+                node_labels: parse_pairs("--node-label", &node_labels)?,
                 from: from.unwrap_or_default(),
                 from_ipsw: from_ipsw.unwrap_or_default(),
                 steps: steps
