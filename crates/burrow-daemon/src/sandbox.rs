@@ -1150,8 +1150,9 @@ pub(crate) struct Admitted {
     _cpu: CpuAdmitted,
 }
 
-/// CPU charged to a sandbox being created until it is dropped.
-struct CpuAdmitted {
+/// CPU charged to a sandbox being created, or to a standby, until it is
+/// dropped.
+pub(crate) struct CpuAdmitted {
     admitted: Arc<std::sync::Mutex<u64>>,
     millis: u64,
 }
@@ -3967,6 +3968,9 @@ pub struct SandboxManager {
     denied: Arc<burrow_proxy::DeniedAddresses>,
     /// Reported in heartbeats; the orchestrator stops placing here when set.
     draining: Arc<std::sync::atomic::AtomicBool>,
+    /// Set once a lessee's sandbox is placed here; see
+    /// [`Self::forgo_standbys`].
+    has_lessee: Arc<std::sync::atomic::AtomicBool>,
     /// Guest addresses on other nodes that share a private network with a
     /// sandbox here. Refreshed from the orchestrator on every heartbeat.
     remote_members: Arc<Mutex<HashMap<String, Vec<burrow_proto::node::v1::NetworkMember>>>>,
@@ -4341,6 +4345,7 @@ impl SandboxManager {
             directory,
             store,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            has_lessee: Default::default(),
             remote_members: Arc::new(Mutex::new(HashMap::new())),
             announce: Arc::new(tokio::sync::Notify::new()),
             edge_addresses: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -8043,7 +8048,10 @@ impl SandboxManager {
         id: &str,
         class: &str,
     ) -> Result<crate::slots::Slot, Status> {
-        self.reserve_slot(id, class, false).await
+        match self.reserve_slot(id, class, false).await {
+            Err(_) if self.make_room().await => self.reserve_slot(id, class, false).await,
+            held => held,
+        }
     }
 
     async fn reserve_slot(
@@ -9384,7 +9392,41 @@ impl SandboxManager {
         &self,
         resources: &common::ResourcePolicy,
     ) -> Result<CpuAdmitted, Status> {
-        self.hold_cpu(charge_of(resources)).await
+        if available_memory_mib() < crate::standby::MEMORY_FLOOR_MIB {
+            self.make_room().await;
+        }
+        match self.hold_cpu(charge_of(resources)).await {
+            Err(_) if self.make_room().await => self.hold_cpu(charge_of(resources)).await,
+            held => held,
+        }
+    }
+
+    /// Tears down every standby, for a create, fork or restore that has no
+    /// room beside them. Returns whether there were any.
+    async fn make_room(&self) -> bool {
+        let standbys = self.standbys.drain();
+        let had = !standbys.is_empty();
+        for standby in standbys {
+            self.discard_standby(standby).await;
+        }
+        had
+    }
+
+    /// Whether this node keeps standbys: not one that takes a lessee's
+    /// sandboxes, where a standby would hold memory, CPU and a slot of the
+    /// lessee's for nobody, nor one draining.
+    fn is_standby_allowed(&self) -> bool {
+        !self.config.is_lease_required
+            && !self.has_lessee.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.is_draining()
+    }
+
+    /// Notes that a lessee's sandbox is placed here, which ends standbys on
+    /// the node for as long as it runs.
+    pub async fn forgo_standbys(&self) {
+        self.has_lessee
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.make_room().await;
     }
 
     /// Admits `charge` more CPU to the node, held until the returned charge
@@ -10013,6 +10055,7 @@ impl SandboxManager {
         let from_warm = warm.is_some();
         phases.mark("warm_find");
         let is_standby_fit = hypervisor == Hypervisor::Firecracker
+            && lessee.is_empty()
             && !crate::macnode::is_macos(guest_os)
             && !environment.tpm
             && crate::volume::block_mounts(&policy.volumes)
@@ -10845,6 +10888,13 @@ impl SandboxManager {
                     None
                 }
             };
+            let made = match made {
+                Some(standby) if !manager.is_standby_allowed() => {
+                    manager.discard_standby(standby).await;
+                    None
+                }
+                made => made,
+            };
             let id = made.as_ref().map(|standby| standby.id.clone());
             manager.standbys.made(&snapshot.dir, made);
             if let Some(id) = id {
@@ -10872,6 +10922,27 @@ impl SandboxManager {
             crate::standby::PREFIX,
             &uuid::Uuid::new_v4().simple().to_string()[..16]
         );
+        if !self.is_standby_allowed() {
+            return Err(Status::failed_precondition("this node keeps no standbys"));
+        }
+        let available = available_memory_mib();
+        let wanted = 2 * u64::from(snapshot.shape.mem_mib) + crate::standby::MEMORY_FLOOR_MIB;
+        if available < wanted {
+            return Err(Status::resource_exhausted(format!(
+                "{available} MiB of memory available, under the {wanted} MiB a standby leaves room                  for"
+            )));
+        }
+        // Counted against the node's caps and CPU like a sandbox, but given
+        // up to a create that needs the room: see [`Self::make_room`].
+        let slot = self
+            .reserve_slot(&id, &hypervisor.to_string(), false)
+            .await?;
+        let cpu = self
+            .hold_cpu(charge_of(&common::ResourcePolicy {
+                vcpus: snapshot.shape.vcpus,
+                ..Default::default()
+            }))
+            .await?;
         let lease = self.allocate_lease(&id).await?;
         let workdir = self.config.sandbox_dir(&id, hypervisor);
         let tap_name = tap::tap_name(&lease);
@@ -10976,6 +11047,8 @@ impl SandboxManager {
                     vm,
                     memory,
                     is_learning,
+                    _slot: slot,
+                    _cpu: cpu,
                 })
             }
             Err(err) => {
@@ -14929,6 +15002,14 @@ impl SandboxManager {
         );
         Ok(())
     }
+}
+
+/// The memory the host has available, in MiB.
+fn available_memory_mib() -> u64 {
+    sysinfo::System::new().map_or(u64::MAX, |mut sys| {
+        sys.refresh_memory();
+        sys.available_memory() / burrow_common::disk::MIB
+    })
 }
 
 /// Folds what a warm-created guest faults on in its first moments into its

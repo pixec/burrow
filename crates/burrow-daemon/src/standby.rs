@@ -31,6 +31,10 @@ pub const SETTLE: Duration = Duration::from_secs(1);
 /// The most standbys a node keeps, one per warm snapshot at most.
 pub const MAX: usize = 4;
 
+/// Memory a node keeps available beside its standbys, in MiB. A node with
+/// less tears its standbys down, and one that would have less makes none.
+pub const MEMORY_FLOOR_MIB: u64 = 1024;
+
 /// The prefix of a standby's id, which no sandbox's has.
 pub const PREFIX: &str = "standby-";
 
@@ -46,6 +50,9 @@ pub struct Standby {
     pub memory: u64,
     /// Whether it records its first moments for the snapshot's plan.
     pub is_learning: bool,
+    /// Its slot under the node's caps and its CPU charge, given back with it.
+    pub _slot: crate::slots::Slot,
+    pub _cpu: crate::sandbox::CpuAdmitted,
 }
 
 /// The standbys a node keeps, by the warm snapshot directory each restored.

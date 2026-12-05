@@ -585,6 +585,9 @@ impl NodeService for NodeApi {
         self.sandboxes.require_checkpointable(&policy)?;
         self.sandboxes.require_lessee(&req.lessee)?;
         burrow_common::tags::validate(&req.tags)?;
+        if !req.lessee.is_empty() {
+            self.sandboxes.forgo_standbys().await;
+        }
         let build = match req.snapshot.is_empty() {
             true => self.held_build(&req.build_digest).await?,
             false => String::new(),
