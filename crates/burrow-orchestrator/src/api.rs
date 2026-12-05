@@ -5519,6 +5519,7 @@ pub(crate) mod tests {
             tagged: Default::default(),
             relocating: Default::default(),
             cpu_baselines: crate::cpubase::CpuBaselines::new(Default::default(), None),
+            object_store: None,
         }
     }
 

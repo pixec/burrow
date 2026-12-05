@@ -250,6 +250,20 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn grant_reads(
+            &self,
+            _: tonic::Request<nodepb::GrantReadsRequest>,
+        ) -> Result<tonic::Response<nodepb::GrantReadsResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn record_stored(
+            &self,
+            _: tonic::Request<nodepb::RecordStoredRequest>,
+        ) -> Result<tonic::Response<nodepb::RecordStoredResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn push_events(
             &self,
             req: tonic::Request<nodepb::PushEventsRequest>,

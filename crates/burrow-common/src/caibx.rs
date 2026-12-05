@@ -20,6 +20,28 @@ use sha2::{Digest as _, Sha256};
 /// the fault waiting on one is not stalled for long.
 pub const CHUNK_SIZE: u64 = 1 << 20;
 
+/// Where chunks are kept in a store, as casync lays one out.
+pub const CHUNK_STORE: &str = "chunks.castr/";
+
+/// The object key of the chunk with id `digest`.
+pub fn chunk_key(digest: &str) -> String {
+    format!("{CHUNK_STORE}{}/{digest}.cacnk", &digest[..4])
+}
+
+/// What ends a sealed index, after the MAC over it.
+pub const INDEX_MAC: &[u8; 8] = b"BRWIMAC1";
+
+/// A stored index's body, and the MAC after it when it carries one.
+pub fn split_mac(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match bytes.strip_suffix(INDEX_MAC) {
+        Some(rest) if rest.len() >= 32 => {
+            let (body, mac) = rest.split_at(rest.len() - 32);
+            (body, Some(mac))
+        }
+        _ => (bytes, None),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImageIndex {
     pub size: u64,

@@ -1407,6 +1407,95 @@ impl Store {
         Ok(())
     }
 
+    /// Records `node_id` as the node whose prefix holds the latest stored
+    /// state of `kind` `id`, with `record` as what was stored.
+    pub async fn record_stored(
+        &self,
+        kind: &str,
+        id: &str,
+        node_id: &str,
+        record: &[u8],
+    ) -> Result<()> {
+        on_pool!(self, pool => sqlx::query(
+            "INSERT INTO stored_on (kind, id, node_id, record) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (kind, id) DO UPDATE SET node_id=excluded.node_id, record=excluded.record",
+        )
+        .bind(kind)
+        .bind(id)
+        .bind(node_id)
+        .bind(record)
+        .execute(pool)
+        .await
+        .map(drop))?;
+        Ok(())
+    }
+
+    /// [`record_stored`](Self::record_stored) for state no row records yet.
+    pub async fn record_stored_if_absent(
+        &self,
+        kind: &str,
+        id: &str,
+        node_id: &str,
+        record: &[u8],
+    ) -> Result<()> {
+        on_pool!(self, pool => sqlx::query(
+            "INSERT INTO stored_on (kind, id, node_id, record) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (kind, id) DO NOTHING",
+        )
+        .bind(kind)
+        .bind(id)
+        .bind(node_id)
+        .bind(record)
+        .execute(pool)
+        .await
+        .map(drop))?;
+        Ok(())
+    }
+
+    /// The node whose prefix holds `kind` `id`'s latest stored state.
+    pub async fn stored_on(&self, kind: &str, id: &str) -> Result<Option<String>> {
+        let row: Option<(String,)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT node_id FROM stored_on WHERE kind=$1 AND id=$2",
+        )
+        .bind(kind)
+        .bind(id)
+        .fetch_optional(pool)
+        .await)?;
+        Ok(row.map(|(node,)| node))
+    }
+
+    /// Every `kind` stored, as `(id, node, record)`.
+    pub async fn stored_records(&self, kind: &str) -> Result<Vec<(String, String, Vec<u8>)>> {
+        let rows: Vec<(String, String, Vec<u8>)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT id, node_id, record FROM stored_on WHERE kind=$1 ORDER BY id",
+        )
+        .bind(kind)
+        .fetch_all(pool)
+        .await)?;
+        Ok(rows)
+    }
+
+    /// Drops what [`record_stored`](Self::record_stored) wrote for
+    /// sandboxes, snapshots and volumes that no longer have rows.
+    pub async fn prune_stored(&self) -> Result<u64> {
+        let mut pruned = 0;
+        for (kind, table, key) in [
+            ("sandbox", "placements", "id"),
+            ("snapshot", "snapshots", "id"),
+            ("volume", "volumes", "name"),
+        ] {
+            let sql = format!(
+                "DELETE FROM stored_on WHERE kind=$1 AND id NOT IN (SELECT {key} FROM {table})"
+            );
+            pruned += on_pool!(self, pool => sqlx::query(AssertSqlSafe(&*sql))
+                .bind(kind)
+                .execute(pool)
+                .await
+                .map(|done| done.rows_affected()))?;
+        }
+        Ok(pruned)
+    }
+
     async fn named_node(&self, table: &str, key: &str, value: &str) -> Result<Option<String>> {
         let sql = format!("SELECT node_id FROM {table} WHERE {key}=$1");
         let row: Option<(String,)> = on_pool!(self, pool => sqlx::query_as(AssertSqlSafe(&*sql))

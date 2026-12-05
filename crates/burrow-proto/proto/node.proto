@@ -18,7 +18,45 @@ service NodeRegistry {
   // replica answers the same. A node asks as it needs one and keeps it in
   // memory only.
   rpc DataKeys(DataKeysRequest) returns (DataKeysResponse);
+  // Presigned reads of the objects a sandbox, snapshot or volume the node
+  // holds or is taking up keeps under another node's prefix in the object
+  // store. A node's own key reaches only its own prefix, so this is how it
+  // restores, adopts or attaches what another node stored.
+  rpc GrantReads(GrantReadsRequest) returns (GrantReadsResponse);
+  // Records that the node's own prefix now holds the latest stored state of
+  // a sandbox, snapshot or volume it holds, after the upload that put it
+  // there.
+  rpc RecordStored(RecordStoredRequest) returns (RecordStoredResponse);
 }
+
+message GrantReadsRequest {
+  string node_id = 1;
+  // What the reads are for.
+  DataKeyRef object = 2;
+  // Object keys relative to the owner's prefix: under the object's own
+  // directory, or chunks, blobs and images named by their content.
+  repeated string keys = 3;
+}
+
+message GrantReadsResponse {
+  // The node whose prefix holds the object's stored state. The caller's own
+  // id when that is the caller, and `urls` is then empty.
+  string owner_node_id = 1;
+  // One presigned GET per key, in the order asked.
+  repeated string urls = 2;
+  int64 expires_at_unix_ms = 3;
+}
+
+message RecordStoredRequest {
+  string node_id = 1;
+  DataKeyRef object = 2;
+  // What a snapshot or volume is as uploaded, kept so a durable one stays
+  // known with its node gone.
+  burrow.common.v1.Snapshot snapshot = 3;
+  burrow.common.v1.Volume volume = 4;
+}
+
+message RecordStoredResponse {}
 
 message PushEventsRequest {
   string node_id = 1;

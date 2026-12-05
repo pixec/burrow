@@ -8,6 +8,12 @@
 //!
 //! A node credential issued before call keys were kept has none, and counts
 //! as no credential until it gets one: the first time its node presents it.
+//!
+//! Stored state written before node prefixes is at the root of the store's
+//! prefix, where no node's key reaches. A sandbox, snapshot or volume with
+//! no record of the node holding its state is read there, through reads the
+//! orchestrator signs ([`legacy_key`]), until its next upload puts it under
+//! its node's prefix.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -46,6 +52,11 @@ pub async fn record_holdings(
             .remove(node_id);
         tracing::warn!(node_id, %err, "could not record the holder of 0.1.0 snapshots and volumes");
     }
+}
+
+/// Where a key of state stored before node prefixes is.
+pub fn legacy_key(key: &str) -> String {
+    key.to_string()
 }
 
 /// Gives `node_id`'s credential a call key, if `secret` is its credential's

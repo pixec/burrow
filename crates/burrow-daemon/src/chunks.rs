@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
 
-pub use burrow_common::caibx::{CHUNK_SIZE, ImageIndex};
+pub use burrow_common::caibx::{CHUNK_SIZE, CHUNK_STORE, ImageIndex, chunk_key};
 
 use crate::objstore::ObjectStore;
 
@@ -50,12 +50,6 @@ const PAGE: usize = 4096;
 /// rather than trusting it.
 const MARKER_SUFFIX: &str = "hydrating";
 
-const CHUNK_STORE: &str = "chunks.castr/";
-
-pub fn chunk_key(digest: &str) -> String {
-    format!("{CHUNK_STORE}{}/{digest}.cacnk", &digest[..4])
-}
-
 pub fn compress(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     zstd::bulk::compress(bytes, LEVEL)
 }
@@ -64,9 +58,6 @@ pub fn decompress(digest: &str, packed: &[u8]) -> Result<Vec<u8>, Status> {
     zstd::bulk::decompress(packed, CHUNK_SIZE as usize)
         .map_err(|err| Status::data_loss(format!("chunk {digest} does not decompress: {err}")))
 }
-
-/// What ends a sealed handle's index, after the MAC over it.
-const INDEX_MAC: &[u8; 8] = b"BRWIMAC1";
 
 /// Puts an image's index, as casync's `.caibx`. A sealed handle's is left in
 /// the clear, for the collector to read the chunks it names, with a MAC
@@ -77,7 +68,7 @@ pub async fn put_index(store: &ObjectStore, key: &str, index: &ImageIndex) -> Re
     if let Some(seal) = store.seal_key() {
         let mac = seal.mac(key.as_bytes(), &bytes);
         bytes.extend_from_slice(&mac);
-        bytes.extend_from_slice(INDEX_MAC);
+        bytes.extend_from_slice(crate::caibx::INDEX_MAC);
     }
     store.put_bytes(key, bytes).await
 }
@@ -88,13 +79,7 @@ pub async fn read_index(store: &ObjectStore, key: &str) -> Result<Option<ImageIn
     let Some(bytes) = store.get_bytes(key).await? else {
         return Ok(None);
     };
-    let (body, mac) = match bytes.strip_suffix(INDEX_MAC) {
-        Some(rest) if rest.len() >= 32 => {
-            let (body, mac) = rest.split_at(rest.len() - 32);
-            (body, Some(mac))
-        }
-        _ => (bytes.as_slice(), None),
-    };
+    let (body, mac) = crate::caibx::split_mac(&bytes);
     if let Some(seal) = store.seal_key()
         && !mac.is_some_and(|mac| seal.verify_mac(key.as_bytes(), body, mac))
     {

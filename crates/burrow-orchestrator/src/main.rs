@@ -9,6 +9,7 @@ mod leader;
 mod ledger;
 mod migrate_0_1;
 mod nodeauth;
+mod objstore;
 mod registry;
 mod sandboxes;
 mod secrets;
@@ -22,6 +23,7 @@ use anyhow::Context as _;
 use clap::Parser;
 use tonic::{Request, Response, Status, transport::Server};
 
+use burrow_common::datakey::Kind;
 use burrow_proto::api::v1::burrow_server::BurrowServer;
 use burrow_proto::node::v1 as nodepb;
 use burrow_proto::node::v1::node_registry_server::{NodeRegistry, NodeRegistryServer};
@@ -100,6 +102,27 @@ struct Args {
     /// once, losing the sandbox-to-node mapping.
     #[arg(long, default_value = "/var/lib/burrow")]
     data_dir: std::path::PathBuf,
+    /// The fleet's object store, as `s3://bucket[/prefix]`: the same bucket
+    /// and prefix every node's --object-store names. The orchestrator signs
+    /// nodes' reads of each other's objects with its key, from
+    /// AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, which reads the whole
+    /// prefix and writes only `shared/`.
+    #[arg(long, env = "BURROW_OBJECT_STORE")]
+    object_store: Option<String>,
+    /// The store's S3 endpoint, as the nodes reach it: the reads it signs
+    /// are for that address. Required with --object-store.
+    #[arg(long, env = "BURROW_OBJECT_STORE_ENDPOINT")]
+    object_store_endpoint: Option<String>,
+    #[arg(long, default_value = "us-east-1", env = "BURROW_OBJECT_STORE_REGION")]
+    object_store_region: String,
+    /// Seconds a read the orchestrator signs for a node stays good. A node
+    /// asks again for what it still needs once one lapses.
+    #[arg(
+        long,
+        default_value_t = 900,
+        env = "BURROW_OBJECT_STORE_GRANT_TTL_SECS"
+    )]
+    object_store_grant_ttl_secs: u64,
     /// PostgreSQL to keep placements and secrets in, as a libpq
     /// URL. Unset keeps them in SQLite under --data-dir, which is fine for one
     /// host but ties the control plane to its disk. `sslmode` in the URL
@@ -291,6 +314,9 @@ pub struct OrchestratorState {
     pub relocating: api::Relocating,
     /// Each pool's CPU baseline.
     pub cpu_baselines: cpubase::CpuBaselines,
+    /// The fleet's object store, for the reads it signs for nodes and the
+    /// builds it publishes.
+    pub object_store: Option<objstore::FleetStore>,
 }
 
 /// Makes `pool` the fleet's sandbox address pool, refusing when the store
@@ -674,6 +700,119 @@ impl NodeRegistry for NodeRegistryService {
         Ok(Response::new(nodepb::PushEventsResponse { committed_seq }))
     }
 
+    async fn grant_reads(
+        &self,
+        req: Request<nodepb::GrantReadsRequest>,
+    ) -> Result<Response<nodepb::GrantReadsResponse>, Status> {
+        let caller =
+            nodeauth::authenticate(self.0.sandboxes.store(), &self.0.node_keys, req.metadata())
+                .await?;
+        let req = req.into_inner();
+        caller.require(&req.node_id)?;
+        let node_id = caller.node_id;
+        let (kind, id) = object_ref(req.object.as_ref())?;
+        if req.keys.len() > objstore::MAX_GRANT {
+            return Err(Status::invalid_argument(format!(
+                "a grant names at most {} keys",
+                objstore::MAX_GRANT
+            )));
+        }
+        let fleet = self.0.object_store.as_ref().ok_or_else(|| {
+            Status::failed_precondition("the orchestrator has no object store configured")
+        })?;
+        let allowed = nodeauth::may_have(&self.0, &node_id, kind, &id)
+            .await
+            .map_err(|err| Status::unavailable(format!("reading what the node holds: {err}")))?;
+        if !allowed {
+            tracing::warn!(
+                node_id,
+                kind = kind.as_str(),
+                id,
+                "refused reads for what the node neither holds nor is taking up"
+            );
+            return Err(Status::permission_denied(format!(
+                "node {node_id} holds nothing that needs the stored state of {} {id}",
+                kind.as_str()
+            )));
+        }
+        let owner = self
+            .0
+            .sandboxes
+            .store()
+            .stored_on(kind.as_str(), &id)
+            .await
+            .map_err(|err| Status::unavailable(format!("reading where it is stored: {err}")))?;
+        if owner.as_deref() == Some(node_id.as_str()) {
+            return Ok(Response::new(nodepb::GrantReadsResponse {
+                owner_node_id: node_id,
+                ..Default::default()
+            }));
+        }
+        let mut urls = Vec::with_capacity(req.keys.len());
+        for key in &req.keys {
+            if !objstore::grantable(kind, &id, key) {
+                return Err(Status::permission_denied(format!(
+                    "{key:?} is not part of {} {id}'s stored state",
+                    kind.as_str()
+                )));
+            }
+            let path = match &owner {
+                Some(owner) => format!("{}{key}", objstore::node_root(owner)),
+                None => migrate_0_1::legacy_key(key),
+            };
+            urls.push(fleet.presign(&path).await?);
+        }
+        tracing::debug!(
+            node_id,
+            kind = kind.as_str(),
+            id,
+            owner = owner.as_deref().unwrap_or_default(),
+            keys = urls.len(),
+            "granted reads"
+        );
+        Ok(Response::new(nodepb::GrantReadsResponse {
+            owner_node_id: owner.unwrap_or_default(),
+            urls,
+            expires_at_unix_ms: burrow_common::unix_now_ms() + fleet.ttl().as_millis() as i64,
+        }))
+    }
+
+    async fn record_stored(
+        &self,
+        req: Request<nodepb::RecordStoredRequest>,
+    ) -> Result<Response<nodepb::RecordStoredResponse>, Status> {
+        use prost::Message as _;
+        let caller =
+            nodeauth::authenticate(self.0.sandboxes.store(), &self.0.node_keys, req.metadata())
+                .await?;
+        let req = req.into_inner();
+        caller.require(&req.node_id)?;
+        let node_id = caller.node_id;
+        let (kind, id) = object_ref(req.object.as_ref())?;
+        let allowed = nodeauth::may_have(&self.0, &node_id, kind, &id)
+            .await
+            .map_err(|err| Status::unavailable(format!("reading what the node holds: {err}")))?;
+        if !allowed {
+            return Err(Status::permission_denied(format!(
+                "node {node_id} does not hold {} {id}",
+                kind.as_str()
+            )));
+        }
+        let record = match kind {
+            Kind::Sandbox => Vec::new(),
+            Kind::Snapshot => req.snapshot.unwrap_or_default().encode_to_vec(),
+            Kind::Volume => req.volume.unwrap_or_default().encode_to_vec(),
+        };
+        self.0
+            .sandboxes
+            .store()
+            .record_stored(kind.as_str(), &id, &node_id, &record)
+            .await
+            .map_err(|err| Status::unavailable(format!("recording where it is stored: {err}")))?;
+        tracing::debug!(node_id, kind = kind.as_str(), id, "recorded stored state");
+        Ok(Response::new(nodepb::RecordStoredResponse {}))
+    }
+
     async fn data_keys(
         &self,
         req: Request<nodepb::DataKeysRequest>,
@@ -722,6 +861,22 @@ impl NodeRegistry for NodeRegistryService {
         tracing::debug!(node_id, keys = keys.len(), "handed out data keys");
         Ok(Response::new(nodepb::DataKeysResponse { keys }))
     }
+}
+
+/// The sandbox, snapshot or volume a node call names.
+#[allow(clippy::result_large_err)]
+fn object_ref(object: Option<&nodepb::DataKeyRef>) -> Result<(Kind, String), Status> {
+    let object = object.ok_or_else(|| Status::invalid_argument("no object named"))?;
+    let kind = Kind::parse(&object.kind).ok_or_else(|| {
+        Status::invalid_argument(format!("{:?} is not a kind of stored state", object.kind))
+    })?;
+    if object.id.is_empty() || object.id.contains('/') {
+        return Err(Status::invalid_argument(format!(
+            "{:?} is not an id",
+            object.id
+        )));
+    }
+    Ok((kind, object.id.clone()))
 }
 
 impl NodeRegistryService {
@@ -1353,6 +1508,24 @@ async fn run(args: Args) -> anyhow::Result<()> {
         }
     };
 
+    let object_store = match (&args.object_store, &args.object_store_endpoint) {
+        (Some(url), Some(endpoint)) => {
+            let store = objstore::FleetStore::open(&objstore::Options {
+                url: url.clone(),
+                endpoint: endpoint.clone(),
+                region: args.object_store_region.clone(),
+                grant_ttl: std::time::Duration::from_secs(args.object_store_grant_ttl_secs.max(60)),
+            })?;
+            tracing::info!(store = store.describe(), "using the object store");
+            Some(store)
+        }
+        (Some(_), None) => anyhow::bail!("--object-store needs --object-store-endpoint"),
+        (None, _) => anyhow::bail!(
+            "the orchestrator needs the fleet's object store: nodes read each other's stored \
+             state only through reads it signs. Pass --object-store and --object-store-endpoint"
+        ),
+    };
+
     let sandbox_lease_secs = match args.node_expiry_secs {
         0 => 0,
         // Short of the expiry by a few beats, so a node has stopped resuming
@@ -1404,6 +1577,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             args.cpu_baseline,
             args.cpu_baseline_pool.clone(),
         ),
+        object_store,
         byol_node_labels: args
             .byol_node_labels
             .iter()
