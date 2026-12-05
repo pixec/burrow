@@ -714,6 +714,9 @@ const REASON_VMM_EXITED: &str = "its VMM exited while it was running, so its mem
                                  its disk is kept, and `burrow boot` starts it again";
 const REASON_GUEST_EXITED: &str = "its guest shut down or reset itself, so its memory is lost; \
                                    its disk is kept, and `burrow boot` starts it again";
+const REASON_MEMORY_UNRESTORABLE: &str = "its memory was saved by a VMM build this node cannot \
+                                          restore, so it was discarded and it booted on its disk; \
+                                          what it had not written to its disk is lost";
 const REASON_MEMORY_DISCARDED: &str = "stopped while suspended, and the guest could not be resumed \
                                        to shut down cleanly, so its memory was discarded and what \
                                        it had not written to its disk is lost";
@@ -11853,10 +11856,51 @@ impl SandboxManager {
         Ok((sandbox, disk))
     }
 
-    /// Restores a suspended sandbox from its snapshot.
+    /// Restores a suspended sandbox from its snapshot, or boots it on its
+    /// disk when its memory was saved by a VMM build this node cannot
+    /// restore.
     pub async fn resume(&self, id: &str) -> Result<common::Sandbox, Status> {
         self.require_settled(id)?;
+        let sandbox = self.get(id).await?;
+        if sandbox.is_suspended() && !sandbox.durable.is_fenced() {
+            let written = sandbox
+                .base_record
+                .lock()
+                .unwrap()
+                .hypervisor_version
+                .clone();
+            if let Err(err) = self.require_restorable(
+                &format!("sandbox {id}'s memory"),
+                sandbox.hypervisor,
+                &written,
+            ) {
+                return self.boot_unrestorable(&sandbox, err).await;
+            }
+        }
         self.resume_now(id).await
+    }
+
+    /// Discards a suspended sandbox's memory that `why` says cannot be
+    /// restored here and boots it on the disk it was suspended with.
+    async fn boot_unrestorable(
+        &self,
+        sandbox: &Arc<RunningSandbox>,
+        why: Status,
+    ) -> Result<common::Sandbox, Status> {
+        let id = sandbox.id();
+        tracing::warn!(
+            sandbox = id,
+            reason = why.message(),
+            "booting a suspended sandbox on its disk; its memory cannot be restored here"
+        );
+        sandbox.discard_memory().await;
+        sandbox.base_record.lock().unwrap().state_reason =
+            format!("{REASON_MEMORY_UNRESTORABLE}: {}", why.message());
+        self.resync_public(sandbox).await;
+        self.forget_stored(sandbox).await;
+        self.volumes.release_all(id);
+        self.persist(sandbox).await;
+        self.start_now(id, BootKernel::Default).await
     }
 
     async fn resume_now(&self, id: &str) -> Result<common::Sandbox, Status> {
@@ -13584,12 +13628,19 @@ impl SandboxManager {
                 std::env::consts::ARCH,
             )));
         }
-        if !boots {
-            self.require_restorable(
+        if !boots
+            && let Err(err) = self.require_restorable(
                 &format!("sandbox {id}'s stored memory"),
                 hypervisor,
                 &manifest.hypervisor_version,
-            )?;
+            )
+        {
+            tracing::warn!(
+                sandbox = id,
+                reason = err.message(),
+                "stored memory cannot be restored here; booting on its disk instead"
+            );
+            boots = true;
         }
         if !self
             .inspection_ca_for(&record.policy.clone().unwrap_or_default())
@@ -14874,18 +14925,21 @@ pub(crate) mod tests {
     }
 
     /// Memory another VMM build saved is refused by name, and memory 0.1.0
-    /// suspended without a version restores as stock Firecracker wrote it.
+    /// suspended without a version restores as stock Firecracker wrote it,
+    /// only under a build of the same release.
     #[tokio::test]
     async fn memory_restores_only_under_the_build_that_wrote_it() {
         let mut manager = manager().await;
         manager.config.firecracker_version = "v1.16.1-burrow.2+4567cdef".into();
         let fc = Hypervisor::Firecracker;
+        assert!(manager.require_restorable("it", fc, "").is_ok());
+        manager.config.firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
         assert!(
             manager
-                .require_restorable("it", fc, "v1.16.1-burrow.2+4567cdef")
+                .require_restorable("it", fc, "v1.16.2-burrow.1+4567cdef")
                 .is_ok()
         );
-        assert!(manager.require_restorable("it", fc, "").is_ok());
+        assert!(manager.require_restorable("it", fc, "").is_err());
         let err = manager
             .require_restorable("sandbox sbx_1's memory", fc, "v1.16.1-burrow.1+0123abcd")
             .unwrap_err();
@@ -14895,10 +14949,49 @@ pub(crate) mod tests {
                 .contains("firecracker v1.16.1-burrow.1+0123abcd")
                 && err
                     .message()
-                    .contains("firecracker v1.16.1-burrow.2+4567cdef"),
+                    .contains("firecracker v1.16.2-burrow.1+4567cdef"),
             "{}",
             err.message()
         );
+    }
+
+    /// Memory saved by a VMM build the node no longer runs, as a Firecracker
+    /// upgrade that changes the snapshot format leaves every suspended
+    /// sandbox's, is discarded on resume and the sandbox boots on its disk.
+    #[tokio::test]
+    async fn a_suspended_sandbox_with_unrestorable_memory_boots_on_its_disk() {
+        let mut manager = manager().await;
+        manager.config.firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
+        let workdir = std::env::temp_dir().join(format!(
+            "burrow-resume-unrestorable-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&workdir).unwrap();
+        for file in ["snapshot.vmstate", "snapshot.mem"] {
+            std::fs::write(workdir.join(file), b"x").unwrap();
+        }
+        let sandbox = Arc::new(sandbox_in(workdir.clone()));
+        sandbox.base_record.lock().unwrap().hypervisor_version = "v1.16.1-burrow.1+0123abcd".into();
+        sandbox.enter_suspended();
+        *sandbox.memory_chain.lock().await = vec!["snapshot.mem".into()];
+        manager
+            .sandboxes
+            .lock()
+            .await
+            .insert(sandbox.id().to_string(), Arc::clone(&sandbox));
+
+        // The test has no VMM, so the boot it falls back to fails at launch.
+        let err = manager.resume("sbx_a").await.unwrap_err();
+        assert!(
+            err.message().contains("hypervisor binary not found"),
+            "{}",
+            err.message()
+        );
+        assert!(!workdir.join("snapshot.mem").exists());
+        assert!(!workdir.join("snapshot.vmstate").exists());
+        assert!(sandbox.memory_chain.lock().await.is_empty());
+        assert_eq!(sandbox.record().state, common::SandboxState::Stopped as i32);
+        let _ = std::fs::remove_dir_all(&workdir);
     }
 
     /// Creates still in flight hold their CPU, so a node refuses the one

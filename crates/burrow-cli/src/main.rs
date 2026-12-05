@@ -8144,13 +8144,13 @@ mod tests {
         let mut node = node("node-a", NodeStatus::default());
         node.info.as_mut().unwrap().hypervisor_versions = [(
             "firecracker".to_string(),
-            "v1.16.1-burrow.1+3f9a1c2e".to_string(),
+            "v1.16.2-burrow.1+8d6e0c16".to_string(),
         )]
         .into();
         let json: serde_json::Value = serde_json::from_str(&super::nodes_json(&[node])).unwrap();
         assert_eq!(
             json[0]["hypervisor_versions"]["firecracker"],
-            "v1.16.1-burrow.1+3f9a1c2e"
+            "v1.16.2-burrow.1+8d6e0c16"
         );
     }
 

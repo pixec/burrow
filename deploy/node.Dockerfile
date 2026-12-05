@@ -44,8 +44,8 @@ RUN set -eu; \
 # FIRECRACKER_VERSION and FC_SRC_SHA256 together, and rebase the patches. Its
 # version names the series the same way.
 FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS firecracker
-ARG FIRECRACKER_VERSION=v1.16.1
-ARG FC_SRC_SHA256=4056d1440f9db53e49aa9fe848954cc8d80cbf202a2454a1a1d93830ff0fb304
+ARG FIRECRACKER_VERSION=v1.16.2
+ARG FC_SRC_SHA256=a888e93142907a5570cb58814061d34f1b674fad578b91a7b1751f271d1b670e
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates clang curl git libclang-dev libseccomp-dev make musl-tools patch && \
     rm -rf /var/lib/apt/lists/* && \

@@ -2525,8 +2525,15 @@ impl ApiService {
             .map(|m| m.network.clone())
             .filter(|name| !name.is_empty())
             .collect();
-        let is_booted = sandbox.checkpoint_at_unix_ms > 0
-            && sandbox.checkpoint_kind == common::CheckpointKind::Disk as i32;
+        // Memory no node can restore any more, written by a VMM build since
+        // replaced, is booted on its disk by whichever node takes it.
+        let is_booted = (sandbox.checkpoint_at_unix_ms > 0
+            && sandbox.checkpoint_kind == common::CheckpointKind::Disk as i32)
+            || !self.0.nodes.is_restorable(
+                &sandbox.arch,
+                &sandbox.hypervisor,
+                &sandbox.hypervisor_version,
+            );
         crate::registry::Placement {
             template: sandbox.build_digest.clone(),
             prefer_node: self.0.sandboxes.node_hosting_networks(&networks),

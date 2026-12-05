@@ -1225,6 +1225,16 @@ impl NodeRegistry {
             .collect()
     }
 
+    /// Whether any node not yet absent can restore state written by
+    /// `hypervisor` at `version` on `arch`.
+    pub fn is_restorable(&self, arch: &str, hypervisor: &str, version: &str) -> bool {
+        self.nodes
+            .lock()
+            .unwrap()
+            .values()
+            .any(|e| e.is_present() && can_restore(&e.info, arch, hypervisor, version))
+    }
+
     /// Nodes whose last heartbeat is older than `expiry`.
     ///
     /// Well past unhealthy: this is the point at which a node is presumed gone
@@ -2207,6 +2217,9 @@ mod tests {
             ..want
         });
         assert!(matches!(none, Err(PlacementError::NoCompatibleNode { .. })));
+        assert!(registry.is_restorable("aarch64", "firecracker", "v1.16.1-burrow.1+0123abcd"));
+        assert!(!registry.is_restorable("aarch64", "firecracker", "v1.16.0-burrow.1+0123abcd"));
+        assert!(!registry.is_restorable("x86_64", "firecracker", "v1.15.0"));
     }
 
     fn cpu(features: &[&str], address_bits: u32) -> common::CpuFingerprint {

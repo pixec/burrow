@@ -31,7 +31,7 @@ Subject: [PATCH] vmm: add Burrow's virtio-gpu and virtio-input display devices
  create mode 100644 src/vmm/src/vmm_config/display.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index ddbb3c9..1d11cf6 100644
+index 8c1fa15..de8a9ab 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -208,6 +208,14 @@ version = "3.20.2"
@@ -58,7 +58,7 @@ index ddbb3c9..1d11cf6 100644
   "crc64",
   "criterion",
 diff --git a/resources/seccomp/aarch64-unknown-linux-musl.json b/resources/seccomp/aarch64-unknown-linux-musl.json
-index 1e00472..636ac4c 100644
+index 84cce74..aa5bd47 100644
 --- a/resources/seccomp/aarch64-unknown-linux-musl.json
 +++ b/resources/seccomp/aarch64-unknown-linux-musl.json
 @@ -3,6 +3,43 @@
@@ -106,7 +106,7 @@ index 1e00472..636ac4c 100644
                  "syscall": "newfstatat",
                  "comment": "Used when creating snapshots in vmm:persist::snapshot_memory_to_file through std::fs::File::metadata"
 diff --git a/resources/seccomp/x86_64-unknown-linux-musl.json b/resources/seccomp/x86_64-unknown-linux-musl.json
-index ea4d49e..a9705d0 100644
+index 8b0f403..935a632 100644
 --- a/resources/seccomp/x86_64-unknown-linux-musl.json
 +++ b/resources/seccomp/x86_64-unknown-linux-musl.json
 @@ -3,6 +3,43 @@
@@ -173,7 +173,7 @@ index 2946b19..09e535e 100644
              (Method::Put, "drives", Some(body)) => parse_put_drive(body, path_tokens.next()),
              (Method::Put, "pmem", Some(body)) => parse_put_pmem(body, path_tokens.next()),
              (Method::Put, "logger", Some(body)) => parse_put_logger(body),
-diff --git a/src/firecracker/src/api_server/request/display.rs b/src/firecracker/src/api_server/request/display.rs
+diff --git b/src/firecracker/src/api_server/request/display.rs b/src/firecracker/src/api_server/request/display.rs
 new file mode 100644
 index 0000000..bb9ce40
 --- /dev/null
@@ -205,7 +205,7 @@ index 9be4617..1643b07 100644
  pub mod entropy;
  pub mod hotplug;
 diff --git a/src/firecracker/src/main.rs b/src/firecracker/src/main.rs
-index 39c989c..a5b471b 100644
+index 39c989c..c8d5e84 100644
 --- a/src/firecracker/src/main.rs
 +++ b/src/firecracker/src/main.rs
 @@ -52,7 +52,9 @@ const DEFAULT_API_SOCK_PATH: &str = "/run/firecracker.socket";
@@ -232,7 +232,7 @@ index 9486e00..eb9c7b5 100644
  crc64 = "2.0.0"
  derive_more = { version = "2.1.1", default-features = false, features = [
 diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
-index 45dd386..a86487e 100644
+index 0e5b161..c4852b5 100644
 --- a/src/vmm/src/builder.rs
 +++ b/src/vmm/src/builder.rs
 @@ -32,6 +32,7 @@ use crate::device_manager::{
@@ -246,7 +246,7 @@ index 45dd386..a86487e 100644
 @@ -48,6 +49,7 @@ use crate::resources::VmResources;
  use crate::seccomp::BpfThreadMap;
  use crate::snapshot::Persist;
- use crate::utils::mib_to_bytes;
+ use crate::utils::{u32_mib_to_bytes, u64_to_usize};
 +use crate::vmm_config::display::DisplayConfig;
  use crate::vmm_config::instance_info::{InstanceInfo, VmState};
  use crate::vmm_config::machine_config::MachineConfigError;
@@ -260,7 +260,7 @@ index 45dd386..a86487e 100644
      /// Failed to allocate guest resource: {0}
      AllocateResources(#[from] vm_allocator::Error),
      /// Error starting GDB debug session: {0}
-@@ -285,6 +289,16 @@ pub fn build_microvm_for_boot(
+@@ -288,6 +292,16 @@ pub fn build_microvm_for_boot(
          )?;
      }
  
@@ -277,7 +277,7 @@ index 45dd386..a86487e 100644
      #[cfg(target_arch = "aarch64")]
      device_manager.attach_legacy_devices_aarch64(
          &kvm_vm,
-@@ -358,6 +372,7 @@ pub fn build_microvm_for_boot(
+@@ -361,6 +375,7 @@ pub fn build_microvm_for_boot(
      // Execution panics if filters cannot be loaded, use --no-seccomp if skipping filters
      // altogether is the desired behaviour.
      // Keep this as the last step before resuming vcpus.
@@ -285,7 +285,7 @@ index 45dd386..a86487e 100644
      crate::seccomp::apply_filter(
          seccomp_filters
              .get("vmm")
-@@ -542,6 +557,8 @@ pub fn build_microvm_from_snapshot(
+@@ -545,6 +560,8 @@ pub fn build_microvm_from_snapshot(
      let vmm = Arc::new(Mutex::new(vmm));
      vmm.lock().unwrap().instance_info.state = VmState::Paused;
      event_manager.add_subscriber(vmm.clone());
@@ -294,7 +294,7 @@ index 45dd386..a86487e 100644
  
      // Load seccomp filters for the VMM thread.
      // Keep this as the last step of the building process.
-@@ -623,6 +640,56 @@ fn attach_entropy_device(
+@@ -626,6 +643,56 @@ fn attach_entropy_device(
      )
  }
  
@@ -350,7 +350,7 @@ index 45dd386..a86487e 100644
 +
  fn allocate_virtio_mem_address(
      vm: &KvmVm,
-     total_size_mib: usize,
+     total_size_mib: u32,
 diff --git a/src/vmm/src/device_manager/mod.rs b/src/vmm/src/device_manager/mod.rs
 index 202c457..ff4fc6f 100644
 --- a/src/vmm/src/device_manager/mod.rs
@@ -560,7 +560,7 @@ index 1cb591d..49bbeb1 100644
  }
  
  /// Unique identifier for a virtio device: its type and string ID.
-diff --git a/src/vmm/src/devices/virtio/display.rs b/src/vmm/src/devices/virtio/display.rs
+diff --git b/src/vmm/src/devices/virtio/display.rs b/src/vmm/src/devices/virtio/display.rs
 new file mode 100644
 index 0000000..20304db
 --- /dev/null
@@ -1391,7 +1391,7 @@ index 9c51960..ac671c1 100644
                          warn!("unknown virtio mmio register write: {:#x}", offset);
                      }
 diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
-index 98884fd..f714476 100644
+index 0ce23fc..f01438e 100644
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
 @@ -137,6 +137,7 @@ use crate::devices::virtio::balloon::{
@@ -1432,7 +1432,7 @@ index 98884fd..f714476 100644
      }
  
 diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
-index feb53c0..6122df7 100644
+index 9112eef..638961f 100644
 --- a/src/vmm/src/persist.rs
 +++ b/src/vmm/src/persist.rs
 @@ -26,6 +26,7 @@ use crate::cpu_config::x86_64::cpuid::CpuidTrait;
@@ -1661,7 +1661,7 @@ index 7693b30..8957640 100644
              | StartMicroVm
              | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
          }
-diff --git a/src/vmm/src/vmm_config/display.rs b/src/vmm/src/vmm_config/display.rs
+diff --git b/src/vmm/src/vmm_config/display.rs b/src/vmm/src/vmm_config/display.rs
 new file mode 100644
 index 0000000..db5f8b4
 --- /dev/null

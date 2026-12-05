@@ -64,7 +64,7 @@ impl Hypervisor {
     /// 9 MiB of kernel memory and 33 MiB of page cache for its binary and the
     /// guest kernel. A warm restore touches all guest memory at once, so a
     /// tighter ceiling is hit before the guest runs. Its default is that with
-    /// room for more vCPUs and queues. Firecracker v1.16.1 holds less of its
+    /// room for more vCPUs and queues. Firecracker v1.16.2 holds less of its
     /// own, but its disks go through host page cache.
     pub fn default_vmm_overhead_mib(self) -> u32 {
         match self {

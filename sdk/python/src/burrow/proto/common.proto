@@ -941,7 +941,7 @@ message NodeInfo {
   // A sandbox is only placed on a node offering the one it asks for.
   repeated string hypervisors = 13;
   // Each offered hypervisor's version, e.g. {"firecracker":
-  // "v1.16.1-burrow.1+3f9a1c2e", "cloud-hypervisor":
+  // "v1.16.2-burrow.1+8d6e0c16", "cloud-hypervisor":
   // "v54.1.0-burrow.6+8d04b7e1"}: the upstream release, the number of patches
   // in Burrow's series and a digest of them. Saved state restores only under
   // the version that wrote it, so placement compares against the one the

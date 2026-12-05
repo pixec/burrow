@@ -9,18 +9,22 @@ use crate::error::{Error, Result};
 use crate::jail::JailLayout;
 use crate::process::{Output, VmmProcess};
 
-/// Removes the device nodes the jailer creates.
+/// Removes the device nodes and host CPU files the jailer creates.
 ///
 /// The jailer `mknod`s `/dev/kvm` and `/dev/net/tun` inside the chroot
-/// unconditionally and fails with `EEXIST` if they are already there. A chroot
-/// is reused every time a sandbox resumes, so without this the first resume
+/// unconditionally, and on aarch64 writes the host's CPU cache and MIDR files
+/// under `/sys`, and fails with `EEXIST` if any is already there. A chroot is
+/// reused every time a sandbox resumes, so without this the first resume
 /// after a suspend fails outright.
 async fn clear_jail_devices(workdir: &Path) -> Result<()> {
-    match tokio::fs::remove_dir_all(workdir.join("dev")).await {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
+    for dir in ["dev", "sys"] {
+        match tokio::fs::remove_dir_all(workdir.join(dir)).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
     }
+    Ok(())
 }
 
 /// How firecracker is confined, if at all.
@@ -134,4 +138,26 @@ pub(crate) async fn spawn(
     process.wait_for_socket(&sock_path).await?;
     phases.mark("api_ready");
     Ok((process, console_in))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a jailer left in a chroot it is about to reuse is cleared, and
+    /// the VM's own files are not.
+    #[tokio::test]
+    async fn a_reused_chroot_loses_what_the_jailer_made() {
+        let root = std::env::temp_dir().join(format!("burrow-jail-{}", std::process::id()));
+        let cache = root.join("sys/devices/system/cpu/cpu0/cache/index0");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("level"), "1\n").unwrap();
+        std::fs::create_dir_all(root.join("dev/net")).unwrap();
+        std::fs::write(root.join("rootfs.ext4"), "disk").unwrap();
+        clear_jail_devices(&root).await.unwrap();
+        clear_jail_devices(&root).await.unwrap();
+        assert!(!root.join("sys").exists() && !root.join("dev").exists());
+        assert!(root.join("rootfs.ext4").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

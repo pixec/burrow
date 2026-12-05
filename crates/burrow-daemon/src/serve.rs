@@ -756,7 +756,7 @@ impl ServeArgs {
 }
 
 /// The last word of what `<vmm> --version` prints on its first line, e.g.
-/// `v1.16.1-burrow.1+3f9a1c2e` from Burrow's Firecracker and
+/// `v1.16.2-burrow.1+8d6e0c16` from Burrow's Firecracker and
 /// `v54.1.0-burrow.6+8d04b7e1` from its Cloud Hypervisor: the upstream release,
 /// the number of patches in Burrow's series and a digest of them.
 ///
