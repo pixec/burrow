@@ -8,7 +8,7 @@ mod blobs;
 mod boot;
 mod buildstore;
 mod ca;
-mod caibx;
+use burrow_common::caibx;
 mod chunks;
 mod cmdlogs;
 mod coldboot;

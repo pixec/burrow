@@ -5,7 +5,7 @@
 //! An index is a header naming the feature flags and the chunk sizes, then a
 //! table of the end offset and id of every chunk, then a tail pointing back at
 //! the header. Burrow cuts at fixed boundaries, so the minimum, average and
-//! maximum chunk sizes are all [`crate::chunks::CHUNK_SIZE`], and ids are
+//! maximum chunk sizes are all [`CHUNK_SIZE`], and ids are
 //! SHA-256, which casync and desync read from the absence of the
 //! SHA-512/256 flag. A zero chunk is listed like any other, under the id of
 //! that many zero bytes, and read back as a hole.
@@ -13,9 +13,61 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::chunks::{CHUNK_SIZE, ImageIndex};
+/// Large enough that a restore is not thousands of requests, small enough that
+/// the fault waiting on one is not stalled for long.
+pub const CHUNK_SIZE: u64 = 1 << 20;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImageIndex {
+    pub size: u64,
+    pub chunk_size: u64,
+    /// Chunk number to digest, for every chunk that holds data. A chunk absent
+    /// here is zeroes, stored as the zero chunk but never fetched.
+    pub chunks: BTreeMap<u64, String>,
+}
+
+impl ImageIndex {
+    pub fn range(&self, chunk: u64) -> (u64, u64) {
+        let start = chunk * self.chunk_size;
+        (start, (start + self.chunk_size).min(self.size))
+    }
+
+    /// Every chunk id the stored index lists: the chunks holding data, and
+    /// the zero chunk of each length its holes come in.
+    pub fn digests(&self) -> impl Iterator<Item = String> + '_ {
+        self.chunks
+            .values()
+            .cloned()
+            .chain(self.hole_lengths().map(zero_id))
+    }
+
+    /// The lengths of zero chunk the index has: whole ones, and a short last.
+    pub fn hole_lengths(&self) -> impl Iterator<Item = u64> {
+        let (whole, tail) = match self.chunk_size {
+            0 => (0, 0),
+            chunk => (self.size / chunk, self.size % chunk),
+        };
+        [
+            (self.chunks.range(..whole).count() < whole as usize).then_some(self.chunk_size),
+            (tail > 0 && !self.chunks.contains_key(&whole)).then_some(tail),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub fn stored_bytes(&self) -> u64 {
+        self.chunks
+            .keys()
+            .map(|&n| {
+                let (start, end) = self.range(n);
+                end - start
+            })
+            .sum()
+    }
+}
 
 const CA_FORMAT_INDEX: u64 = 0x96824d9c7b129ff9;
 const CA_FORMAT_TABLE: u64 = 0xe75b9e112f17417d;

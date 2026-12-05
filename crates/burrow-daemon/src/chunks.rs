@@ -31,11 +31,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
 
-use crate::objstore::ObjectStore;
+pub use burrow_common::caibx::{CHUNK_SIZE, ImageIndex};
 
-/// Large enough that a restore is not thousands of requests, small enough that
-/// the fault waiting on one is not stalled for long.
-pub const CHUNK_SIZE: u64 = 1 << 20;
+use crate::objstore::ObjectStore;
 
 /// Requests in flight per image, for uploads and background fills alike.
 const PARALLELISM: usize = 8;
@@ -51,55 +49,6 @@ const PAGE: usize = 4096;
 /// the file is incomplete, so a restart that finds one fills the file again
 /// rather than trusting it.
 const MARKER_SUFFIX: &str = "hydrating";
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ImageIndex {
-    pub size: u64,
-    pub chunk_size: u64,
-    /// Chunk number to digest, for every chunk that holds data. A chunk absent
-    /// here is zeroes, stored as the zero chunk but never fetched.
-    pub chunks: BTreeMap<u64, String>,
-}
-
-impl ImageIndex {
-    pub fn range(&self, chunk: u64) -> (u64, u64) {
-        let start = chunk * self.chunk_size;
-        (start, (start + self.chunk_size).min(self.size))
-    }
-
-    /// Every chunk id the stored index lists: the chunks holding data, and
-    /// the zero chunk of each length its holes come in.
-    pub fn digests(&self) -> impl Iterator<Item = String> + '_ {
-        self.chunks
-            .values()
-            .cloned()
-            .chain(self.hole_lengths().map(crate::caibx::zero_id))
-    }
-
-    /// The lengths of zero chunk the index has: whole ones, and a short last.
-    fn hole_lengths(&self) -> impl Iterator<Item = u64> {
-        let (whole, tail) = match self.chunk_size {
-            0 => (0, 0),
-            chunk => (self.size / chunk, self.size % chunk),
-        };
-        [
-            (self.chunks.range(..whole).count() < whole as usize).then_some(self.chunk_size),
-            (tail > 0 && !self.chunks.contains_key(&whole)).then_some(tail),
-        ]
-        .into_iter()
-        .flatten()
-    }
-
-    pub fn stored_bytes(&self) -> u64 {
-        self.chunks
-            .keys()
-            .map(|&n| {
-                let (start, end) = self.range(n);
-                end - start
-            })
-            .sum()
-    }
-}
 
 const CHUNK_STORE: &str = "chunks.castr/";
 

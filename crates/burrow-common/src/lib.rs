@@ -3,6 +3,7 @@ pub mod auth;
 pub mod bandwidth;
 pub mod banner;
 pub mod build;
+pub mod caibx;
 pub mod cmdlog;
 pub mod cpu;
 pub mod datakey;
