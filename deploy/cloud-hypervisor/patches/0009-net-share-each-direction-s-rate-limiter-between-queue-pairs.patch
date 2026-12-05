@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pixec <noreply@pixec.net>
+Subject: [PATCH 9/9] net: share each direction's rate limiter between queue pairs
+
+---
+diff --git a/net_util/src/queue_pair.rs b/net_util/src/queue_pair.rs
+--- a/net_util/src/queue_pair.rs
++++ b/net_util/src/queue_pair.rs
+@@ -9,7 +9,8 @@
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use log::{debug, error, info};
+-use rate_limiter::{RateLimiter, TokenType};
++use rate_limiter::TokenType;
++use rate_limiter::group::RateLimiterGroupHandle;
+ use smallvec::SmallVec;
+ use thiserror::Error;
+ use virtio_bindings::virtio_net::{
+@@ -95,7 +96,7 @@
+         mem: &vm_memory::GuestMemoryMmap<B>,
+         tap: &Tap,
+         queue: &mut Queue,
+-        rate_limiter: &mut Option<Arc<RateLimiter>>,
++        rate_limiter: &mut Option<RateLimiterGroupHandle>,
+         access_platform: Option<&dyn AccessPlatform>,
+     ) -> Result<bool, NetQueuePairError> {
+         let mut retry_write = false;
+@@ -235,9 +236,12 @@
+             // For the sake of simplicity (similar to the RX rate limiting), we always
+             // let the 'last' descriptor chain go-through even if it was over the rate
+             // limit, and simply stop processing oncoming `avail_desc` if any.
++            // Charged, not consumed: another queue pair sharing the limiter
++            // may have blocked it, and a frame already through still counts.
+             if let Some(rate_limiter) = rate_limiter {
+-                rate_limit_reached = !rate_limiter.consume(1, TokenType::Ops)
+-                    || !rate_limiter.charge(bytes_sent, TokenType::Bytes);
++                let ops = rate_limiter.charge(1, TokenType::Ops);
++                let bytes = rate_limiter.charge(bytes_sent, TokenType::Bytes);
++                rate_limit_reached = !ops || !bytes;
+             }
+ 
+             // TX descriptors are device-readable only; the device wrote
+@@ -284,7 +288,7 @@
+         mem: &vm_memory::GuestMemoryMmap<B>,
+         tap: &Tap,
+         queue: &mut Queue,
+-        rate_limiter: &mut Option<Arc<RateLimiter>>,
++        rate_limiter: &mut Option<RateLimiterGroupHandle>,
+         access_platform: Option<&dyn AccessPlatform>,
+     ) -> Result<bool, NetQueuePairError> {
+         let mut exhausted_descs = true;
+@@ -447,9 +451,12 @@
+             // RX_TAP_EVENT totally asynchronous), we always let the 'last' descriptor
+             // chain go-through even if it was over the rate limit, and simply stop
+             // processing oncoming `avail_desc` if any.
++            // Charged, not consumed: another queue pair sharing the limiter
++            // may have blocked it, and a frame already through still counts.
+             if let Some(rate_limiter) = rate_limiter {
+-                rate_limit_reached = !rate_limiter.consume(1, TokenType::Ops)
+-                    || !rate_limiter.charge(len as u64, TokenType::Bytes);
++                let ops = rate_limiter.charge(1, TokenType::Ops);
++                let bytes = rate_limiter.charge(len as u64, TokenType::Bytes);
++                rate_limit_reached = !ops || !bytes;
+             }
+ 
+             queue
+@@ -520,8 +527,8 @@
+     pub tap_rx_event_id: u16,
+     pub tap_tx_event_id: u16,
+     pub rx_desc_avail: bool,
+-    pub rx_rate_limiter: Option<Arc<RateLimiter>>,
+-    pub tx_rate_limiter: Option<Arc<RateLimiter>>,
++    pub rx_rate_limiter: Option<RateLimiterGroupHandle>,
++    pub tx_rate_limiter: Option<RateLimiterGroupHandle>,
+     pub access_platform: Option<Arc<dyn AccessPlatform>>,
+ }
+ 
+diff --git a/rate_limiter/src/group.rs b/rate_limiter/src/group.rs
+--- a/rate_limiter/src/group.rs
++++ b/rate_limiter/src/group.rs
+@@ -68,6 +68,11 @@
+         self.inner.rate_limiter.consume(tokens, token_type)
+     }
+ 
++    /// Charges tokens already spent, as [`RateLimiter::charge`] does.
++    pub fn charge(&self, tokens: u64, token_type: TokenType) -> bool {
++        self.inner.rate_limiter.charge(tokens, token_type)
++    }
++
+     /// Adds tokens of `token_type` to their respective bucket.
+     ///
+     /// Can be used to *manually* add tokens to a bucket. Useful for reverting a
+diff --git a/rate_limiter/src/lib.rs b/rate_limiter/src/lib.rs
+--- a/rate_limiter/src/lib.rs
++++ b/rate_limiter/src/lib.rs
+@@ -217,7 +217,8 @@
+ 
+     /// Takes `tokens` already spent. What the bucket lacks is owed: it is
+     /// left empty and refills only once the debt is paid, which is how long
+-    /// this returns.
++    /// this returns. A charge made while a debt is outstanding, by another
++    /// consumer of a shared limiter, adds to it.
+     fn charge(&mut self, tokens: u64) -> Option<Duration> {
+         match self.reduce(tokens) {
+             BucketReduction::Success => None,
+@@ -228,8 +229,9 @@
+                     (owed * u128::from(self.processed_refill_time)
+                         / u128::from(self.processed_capacity)) as u64,
+                 );
+-                self.last_update = Instant::now() + wait;
+-                Some(wait)
++                let now = Instant::now();
++                self.last_update = cmp::max(self.last_update, now) + wait;
++                Some(self.last_update - now)
+             }
+             BucketReduction::OverConsumption(ratio) => Some(Duration::from_millis(
+                 (ratio * self.refill_time_ms() as f64).ceil() as u64,
+@@ -993,6 +995,16 @@
+         l.event_handler().unwrap();
+         assert!(!l.is_blocked());
+         assert!(l.consume(1_000_000, TokenType::Bytes));
++    }
++
++    #[test]
++    fn test_token_bucket_charges_add_to_a_debt() {
++        let mut b = TokenBucket::new(1000, 0, 1000).unwrap();
++        assert_eq!(b.charge(1000), None);
++        let first = b.charge(500).unwrap();
++        let second = b.charge(500).unwrap();
++        assert!(first <= Duration::from_millis(500));
++        assert!(second > Duration::from_millis(900));
+     }
+ 
+     #[test]
+diff --git a/virtio-devices/src/net.rs b/virtio-devices/src/net.rs
+--- a/virtio-devices/src/net.rs
++++ b/virtio-devices/src/net.rs
+@@ -25,7 +25,7 @@
+     CtrlQueue, MAC_ADDR_LEN, MacAddr, NetCounters, NetQueuePair, OpenTapError, RxVirtio, Tap,
+     TapError, TxVirtio, VirtioNetConfig, associate_taps, open_tap, vnet_hdr_len,
+ };
+-use rate_limiter::RateLimiter;
++use rate_limiter::group::RateLimiterGroup;
+ use seccompiler::SeccompAction;
+ use serde::{Deserialize, Serialize};
+ use thiserror::Error;
+@@ -510,8 +510,8 @@
+     seccomp_action: SeccompAction,
+     rate_limiter_config: Option<RateLimiterConfig>,
+     tx_rate_limiter_config: Option<RateLimiterConfig>,
+-    rx_rate_limiters: Vec<Arc<RateLimiter>>,
+-    tx_rate_limiters: Vec<Arc<RateLimiter>>,
++    rx_rate_limit_group: Option<RateLimiterGroup>,
++    tx_rate_limit_group: Option<RateLimiterGroup>,
+     exit_evt: EventFd,
+     device_status: Arc<AtomicU8>,
+     announce: AnnouncementState,
+@@ -525,6 +525,30 @@
+     pub queue_size: Vec<u16>,
+     #[serde(default)]
+     pub curr_queue_pairs: Option<u16>,
++}
++
++/// A limiter for one direction of a NIC, shared by its queue pairs.
++fn rate_limit_group(
++    id: &str,
++    config: RateLimiterConfig,
++    exit_evt: &EventFd,
++) -> result::Result<RateLimiterGroup, ActivateError> {
++    let bw = config.bandwidth.unwrap_or_default();
++    let ops = config.ops.unwrap_or_default();
++    let mut group = RateLimiterGroup::new(
++        id,
++        bw.size,
++        bw.one_time_burst.unwrap_or(0),
++        bw.refill_time,
++        ops.size,
++        ops.one_time_burst.unwrap_or(0),
++        ops.refill_time,
++    )
++    .map_err(|e| ActivateError::CreateRateLimiter(io::Error::other(e)))?;
++    group
++        .start_thread(exit_evt.try_clone().map_err(ActivateError::CloneEventFd)?)
++        .map_err(|e| ActivateError::CreateRateLimiter(io::Error::other(e)))?;
++    Ok(group)
+ }
+ 
+ impl Net {
+@@ -647,8 +671,8 @@
+             seccomp_action,
+             rate_limiter_config,
+             tx_rate_limiter_config: rate_limiter_config,
+-            rx_rate_limiters: Vec::new(),
+-            tx_rate_limiters: Vec::new(),
++            rx_rate_limit_group: None,
++            tx_rate_limit_group: None,
+             exit_evt,
+             device_status: Arc::new(AtomicU8::new(0)),
+             announce: AnnouncementState::new(announce_pending).map_err(Error::CreateEventFd)?,
+@@ -768,9 +792,8 @@
+         self.tx_rate_limiter_config = tx;
+     }
+ 
+-    /// Gives every queue pair's receive and transmit limiters new buckets
+-    /// while the guest runs. Only a NIC created with both limiters has them
+-    /// to change.
++    /// Gives the receive and transmit limiters new buckets while the guest
++    /// runs. Only a NIC created with both limiters has them to change.
+     pub fn update_rate_limiters(
+         &mut self,
+         rx: RateLimiterConfig,
+@@ -782,10 +805,13 @@
+                 self.id
+             )));
+         }
+-        for (limiters, config) in [(&self.rx_rate_limiters, rx), (&self.tx_rate_limiters, tx)] {
+-            for limiter in limiters {
++        for (group, config) in [
++            (&self.rx_rate_limit_group, rx),
++            (&self.tx_rate_limit_group, tx),
++        ] {
++            if let Some(group) = group {
+                 let (bytes, ops) = config.bucket_updates();
+-                limiter.update_buckets(bytes, ops);
++                group.update_buckets(bytes, ops);
+             }
+         }
+         self.rate_limiter_config = Some(rx);
+@@ -991,8 +1017,16 @@
+         }
+ 
+         let mut taps = self.taps.clone();
+-        self.rx_rate_limiters.clear();
+-        self.tx_rate_limiters.clear();
++        // One limiter per direction, which every queue pair draws on, so the
++        // NIC's limit holds however many queue pairs the guest uses.
++        self.rx_rate_limit_group = self
++            .rate_limiter_config
++            .map(|config| rate_limit_group(&format!("{}-rx", self.id), config, &self.exit_evt))
++            .transpose()?;
++        self.tx_rate_limit_group = self
++            .tx_rate_limiter_config
++            .map(|config| rate_limit_group(&format!("{}-tx", self.id), config, &self.exit_evt))
++            .transpose()?;
+         for i in 0..queues.len() / 2 {
+             let rx = RxVirtio::new();
+             let tx = TxVirtio::new(self.common.feature_acked(VIRTIO_NET_F_CSUM.into()));
+@@ -1008,21 +1042,19 @@
+ 
+             let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
+ 
+-            let rx_rate_limiter: Option<Arc<RateLimiter>> = self
+-                .rate_limiter_config
+-                .map(RateLimiterConfig::try_into)
+-                .transpose()
+-                .map_err(ActivateError::CreateRateLimiter)?
+-                .map(Arc::new);
++            let rx_rate_limiter = self
++                .rx_rate_limit_group
++                .as_ref()
++                .map(RateLimiterGroup::new_handle)
++                .transpose()
++                .map_err(|e| ActivateError::CreateRateLimiter(io::Error::other(e)))?;
+ 
+-            let tx_rate_limiter: Option<Arc<RateLimiter>> = self
+-                .tx_rate_limiter_config
+-                .map(RateLimiterConfig::try_into)
++            let tx_rate_limiter = self
++                .tx_rate_limit_group
++                .as_ref()
++                .map(RateLimiterGroup::new_handle)
+                 .transpose()
+-                .map_err(ActivateError::CreateRateLimiter)?
+-                .map(Arc::new);
+-            self.rx_rate_limiters.extend(rx_rate_limiter.clone());
+-            self.tx_rate_limiters.extend(tx_rate_limiter.clone());
++                .map_err(|e| ActivateError::CreateRateLimiter(io::Error::other(e)))?;
+ 
+             let tap = taps.remove(0);
+             #[cfg(not(fuzzing))]

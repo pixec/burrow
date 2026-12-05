@@ -1,9 +1,10 @@
 #!/bin/sh
 # Builds Cloud Hypervisor with Burrow's display device, a rate limiter of its
-# own on each direction of a NIC, and token buckets that keep the part of a
-# token a refill computes, so a disk's request limit reaches its rate, API
-# calls that change a running disk's limiter and a running NIC's, and CPUID
-# bits a VM config hides from its guest (`cpus.features.cpuid_masks`).
+# own on each direction of a NIC, shared by all of the NIC's queue pairs, and
+# token buckets that keep the part of a token a refill computes, so a disk's
+# request limit reaches its rate, API calls that change a running disk's
+# limiter and a running NIC's, and CPUID bits a VM config hides from its guest
+# (`cpus.features.cpuid_masks`).
 #
 #   build.sh SOURCE DISPLAY OUT
 #
