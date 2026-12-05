@@ -137,6 +137,27 @@ impl std::fmt::Display for Phases {
     }
 }
 
+/// The rest of writing a snapshot's memory into place, once the VMM has
+/// written the snapshot.
+pub struct Sealing(Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>>);
+
+impl Sealing {
+    pub fn done() -> Self {
+        Self(None)
+    }
+
+    pub fn pending(rest: impl std::future::Future<Output = Result<()>> + Send + 'static) -> Self {
+        Self(Some(Box::pin(rest)))
+    }
+
+    pub async fn finish(self) -> Result<()> {
+        match self.0 {
+            Some(rest) => rest.await,
+            None => Ok(()),
+        }
+    }
+}
+
 /// A VM restore under way: its VMM started, its snapshot not yet loaded.
 pub enum Restoring {
     Firecracker(Box<firecracker::MicroVm>),
@@ -362,11 +383,28 @@ impl Vm {
     }
 
     /// Snapshots a **paused** VM's dirtied pages into `mem_file`, layered over
-    /// the memory it was restored from. Only where
+    /// `below`, the chain its memory is now, oldest first. Only where
     /// [`Capabilities::is_diff_snapshot_supported`].
-    pub async fn snapshot_diff(&self, mem_file: &str) -> Result<()> {
+    pub async fn snapshot_diff(&self, mem_file: &str, below: &[String]) -> Result<()> {
         let _outside = self.snapshotting();
-        dispatch!(self, vm => vm.snapshot_diff(mem_file).await)
+        dispatch!(self, vm => vm.snapshot_diff(mem_file, below).await)
+    }
+
+    /// [`Self::snapshot_diff`], returning once the VMM has written it, with
+    /// what is left of putting its memory in place. The guest may be resumed
+    /// in between; the layer is only there once the rest is finished.
+    pub async fn write_diff(&self, mem_file: &str, below: &[String]) -> Result<Sealing> {
+        let _outside = self.snapshotting();
+        match self {
+            Vm::Firecracker(vm) => {
+                vm.write_snapshot(firecracker::SnapshotType::Diff, mem_file, below)
+                    .await
+            }
+            _ => self
+                .snapshot_diff(mem_file, below)
+                .await
+                .map(|()| Sealing::done()),
+        }
     }
 
     /// Waits for the guest to shut itself down, as after a `shutdown -h` in

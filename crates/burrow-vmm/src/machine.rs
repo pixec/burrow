@@ -72,7 +72,7 @@ pub(crate) trait Machine {
         Err(Error::ConsoleUnavailable)
     }
 
-    async fn snapshot_diff(&self, _mem_file: &str) -> Result<()> {
+    async fn snapshot_diff(&self, _mem_file: &str, _below: &[String]) -> Result<()> {
         Err(self.unsupported("take a diff snapshot"))
     }
 

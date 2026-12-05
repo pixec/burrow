@@ -371,13 +371,35 @@ impl MicroVm {
     /// A diff snapshot must go to its own file: it records only the pages
     /// touched since the last snapshot, so writing it over the base would
     /// destroy everything it does not contain.
-    pub async fn snapshot_to(&self, kind: SnapshotType, mem_file: &str) -> Result<()> {
+    ///
+    /// `below` is the chain a diff is layered over, oldest first.
+    pub async fn snapshot_to(
+        &self,
+        kind: SnapshotType,
+        mem_file: &str,
+        below: &[String],
+    ) -> Result<()> {
+        self.write_snapshot(kind, mem_file, below)
+            .await?
+            .finish()
+            .await
+    }
+
+    /// [`Self::snapshot_to`], returning once Firecracker has written the
+    /// snapshot, with what is left of putting its memory in place: the VM
+    /// may be resumed before that is finished.
+    pub async fn write_snapshot(
+        &self,
+        kind: SnapshotType,
+        mem_file: &str,
+        below: &[String],
+    ) -> Result<crate::Sealing> {
         // Only what is about to be written is unlinked. A diff is layered over
         // the memory file it was taken against, so removing that base, as
         // detaching everything would, leaves a chain pointing at nothing.
         detach_snapshot_targets(&self.spec.workdir, mem_file).await?;
         if let Some(sealer) = &self.spec.seal {
-            return self.snapshot_sealed(kind, mem_file, sealer).await;
+            return self.write_sealed(kind, mem_file, sealer, below).await;
         }
         self.api
             .create_snapshot(&CreateSnapshot {
@@ -399,18 +421,20 @@ impl MicroVm {
             );
             crate::memfile::append_map(&path, &map)?;
         }
-        Ok(())
+        Ok(crate::Sealing::done())
     }
 
-    /// [`Self::snapshot_to`] with the memory sealed: Firecracker writes it to
-    /// the VM's tmpfs, under a memory ceiling raised by the guest's size for
-    /// the while, and it is sealed from there into the working directory.
-    async fn snapshot_sealed(
+    /// [`Self::write_snapshot`] with the memory sealed: Firecracker writes it
+    /// to the VM's tmpfs, under a memory ceiling raised by the guest's size
+    /// until it is gone, and it is sealed from there into the working
+    /// directory once the VM may run again.
+    async fn write_sealed(
         &self,
         kind: SnapshotType,
         mem_file: &str,
         sealer: &crate::sealed::Sealer,
-    ) -> Result<()> {
+        below: &[String],
+    ) -> Result<crate::Sealing> {
         let relative = format!("{}/{mem_file}", crate::scratch::DIR);
         let plain = self.spec.workdir.join(&relative);
         crate::snapfile::replace_target(&plain).await?;
@@ -419,8 +443,8 @@ impl MicroVm {
             .process
             .cgroup()
             .and_then(|cgroup| cgroup.raise_memory(guest_mib));
+        let mut phases = crate::Phases::start();
         let written = async {
-            let mut phases = crate::Phases::start();
             self.api
                 .create_snapshot(&CreateSnapshot {
                     snapshot_type: kind,
@@ -428,63 +452,70 @@ impl MicroVm {
                     mem_file_path: relative.clone(),
                 })
                 .await?;
-            phases.mark("write");
             crate::snapfile::restrict(&self.spec.workdir.join(SNAPSHOT_FILE)).await?;
             let map = match kind {
                 SnapshotType::Diff => self.served_or_extents(&plain)?,
                 SnapshotType::Full => crate::sealed::full_map(&plain)?,
             };
-            let pages = map.count();
-            phases.mark("map");
-            let (from, to, sealer) = (
-                plain.clone(),
-                self.spec.workdir.join(mem_file),
-                sealer.clone(),
-            );
-            // A layer gone from under a diff, flattened since the restore,
-            // leaves its zero pages all kept.
-            let below = match kind {
-                SnapshotType::Full => None,
-                SnapshotType::Diff => Some(self.restored_layers().ok()),
-            };
-            tokio::task::spawn_blocking(move || {
-                let zeroes = match &below {
-                    None => crate::sealed::Zeroes::All,
-                    Some(Some(layers)) => crate::sealed::Zeroes::Over(layers),
-                    Some(None) => crate::sealed::Zeroes::Kept,
-                };
-                crate::sealed::seal(&from, &map, &to, &sealer, &zeroes)
-            })
-            .await
-            .map_err(std::io::Error::other)??;
-            phases.mark("seal");
-            tracing::debug!(vm_id = self.spec.vm_id, ?kind, pages, %phases, "sealed snapshot written");
-            Ok::<_, Error>(())
+            Ok::<_, Error>(map)
         }
         .await;
-        let _ = tokio::fs::remove_file(&plain).await;
-        drop(raised);
-        written
+        let map = match written {
+            Ok(map) => map,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&plain).await;
+                return Err(err);
+            }
+        };
+        phases.mark("write");
+        let pages = map.count();
+        let (to, sealer) = (self.spec.workdir.join(mem_file), sealer.clone());
+        // A layer gone from under a diff, flattened since it was named, leaves
+        // every page kept.
+        let below = match kind {
+            SnapshotType::Full => None,
+            SnapshotType::Diff => Some(self.open_below(below, &sealer).ok()),
+        };
+        let vm_id = self.spec.vm_id.clone();
+        Ok(crate::Sealing::pending(async move {
+            let sealed = tokio::task::spawn_blocking({
+                let plain = plain.clone();
+                move || {
+                    let zeroes = match &below {
+                        None => crate::sealed::Zeroes::All,
+                        Some(Some(layers)) => crate::sealed::Zeroes::Below(layers),
+                        Some(None) => crate::sealed::Zeroes::Kept,
+                    };
+                    crate::sealed::seal(&plain, &map, &to, &sealer, &zeroes)
+                }
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|sealed| sealed);
+            phases.mark("seal");
+            tracing::debug!(vm_id, ?kind, pages, %phases, "sealed snapshot written");
+            let _ = tokio::fs::remove_file(&plain).await;
+            drop(raised);
+            sealed.map_err(Error::from)
+        }))
     }
 
-    /// What each layer this VM was restored from defines, which a diff of it
-    /// is layered over.
-    fn restored_layers(&self) -> Result<Vec<crate::memfile::Layer>> {
-        let names: Vec<String> = match self.spec.restore.memory.chain.is_empty() {
-            true => vec![SNAPSHOT_MEM_FILE.to_string()],
-            false => self.spec.restore.memory.chain.clone(),
-        };
+    /// The layers of `names` a diff is taken over, opened to be read, with
+    /// this VM's own key beside those it was restored with: the diffs it has
+    /// written since are sealed with it.
+    fn open_below(
+        &self,
+        names: &[String],
+        sealer: &crate::sealed::Sealer,
+    ) -> Result<Vec<crate::sealed::LayerFile>> {
+        let mut keys = self.spec.restore.memory.keys.clone();
+        keys.insert(sealer.owner.clone(), sealer.key.clone());
         names
             .iter()
             .enumerate()
             .map(|(index, name)| {
-                crate::sealed::LayerFile::open(
-                    &self.spec.workdir.join(name),
-                    index,
-                    &self.spec.restore.memory.keys,
-                )
-                .map(|layer| layer.layer().clone())
-                .map_err(Error::from)
+                crate::sealed::LayerFile::open(&self.spec.workdir.join(name), index, &keys)
+                    .map_err(Error::from)
             })
             .collect()
     }
@@ -798,7 +829,7 @@ impl Machine for MicroVm {
     }
 
     async fn snapshot(&self) -> Result<()> {
-        self.snapshot_to(SnapshotType::Full, SNAPSHOT_MEM_FILE)
+        self.snapshot_to(SnapshotType::Full, SNAPSHOT_MEM_FILE, &[])
             .await
     }
 
@@ -920,8 +951,8 @@ impl Machine for MicroVm {
         Ok(self.api.memory_hotplug().await?.plugged_size_mib)
     }
 
-    async fn snapshot_diff(&self, mem_file: &str) -> Result<()> {
-        self.snapshot_to(SnapshotType::Diff, mem_file).await
+    async fn snapshot_diff(&self, mem_file: &str, below: &[String]) -> Result<()> {
+        self.snapshot_to(SnapshotType::Diff, mem_file, below).await
     }
 
     fn process(&self) -> Option<&VmmProcess> {

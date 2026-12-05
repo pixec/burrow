@@ -2635,7 +2635,7 @@ impl RunningSandbox {
         let result = async {
             vm.pause().await?;
             if diff {
-                vm.snapshot_diff(&next).await
+                vm.snapshot_diff(&next, &chain).await
             } else {
                 vm.snapshot().await
             }
@@ -3275,19 +3275,22 @@ impl RunningSandbox {
             vm.pause().await?;
             phases.mark("pause");
             if diff {
-                vm.snapshot_diff(&next).await
+                vm.write_diff(&next, &chain).await
             } else {
-                vm.snapshot().await
+                vm.snapshot().await.map(|()| burrow_vmm::Sealing::done())
             }
         }
         .await;
         phases.mark("snapshot");
 
-        if let Err(err) = result {
-            // Nothing usable was written; the VM is only paused.
-            let _ = vm.resume().await;
-            return Err(Status::internal(format!("snapshot failed: {err}")));
-        }
+        let sealing = match result {
+            Ok(sealing) => sealing,
+            Err(err) => {
+                // Nothing usable was written; the VM is only paused.
+                let _ = vm.resume().await;
+                return Err(Status::internal(format!("snapshot failed: {err}")));
+            }
+        };
         if let Some(capture) = capture
             && let Err(err) = crate::rootdisk::clone(&self.disk_path(), capture).await
         {
@@ -3305,6 +3308,30 @@ impl RunningSandbox {
         // snapshot does not.
         self.logs.mark_checkpoint();
 
+        let tpm = capture
+            .filter(|_| self.has_tpm())
+            .and_then(|capture| self.tpm_capture(capture));
+        // The guest runs again as soon as the VMM has written the snapshot;
+        // its memory is sealed into place behind it, from a copy the guest
+        // no longer touches. A TPM capture restores from the layer, so it
+        // waits for it.
+        let (resumed, paused_for, sealed) = match tpm {
+            Some(_) => (Ok(()), None, sealing.finish().await),
+            None => {
+                let resumed = vm.resume().await;
+                let paused_for = paused.elapsed();
+                phases.mark("resume");
+                (resumed, Some(paused_for), sealing.finish().await)
+            }
+        };
+        if let Err(err) = sealed {
+            if tpm.is_some() {
+                let _ = vm.resume().await;
+            }
+            return Err(Status::internal(format!("snapshot failed: {err}")));
+        }
+        phases.mark("seal");
+
         {
             let mut current = self.memory_chain.lock().await;
             if diff {
@@ -3315,10 +3342,7 @@ impl RunningSandbox {
             }
         }
 
-        if let Some(tpm) = capture
-            .filter(|_| self.has_tpm())
-            .and_then(|capture| self.tpm_capture(capture))
-        {
+        if let Some(tpm) = tpm {
             let written = match diff {
                 true => Some(next.as_str()),
                 false => self.layout().memory,
@@ -3330,9 +3354,7 @@ impl RunningSandbox {
             return self.restore_past_tpm(slot, &tpm, paused).await;
         }
 
-        let resumed = vm.resume().await;
-        let paused_for = paused.elapsed();
-        phases.mark("resume");
+        let paused_for = paused_for.unwrap_or_else(|| paused.elapsed());
         tracing::debug!(
             sandbox = self.id(),
             paused_ms = paused_for.as_millis() as u64,

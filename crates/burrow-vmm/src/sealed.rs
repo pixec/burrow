@@ -231,24 +231,56 @@ impl SealedFile {
     }
 }
 
-/// Which zero pages a sealed file may leave out, to read as zeroes.
+/// Which pages a sealed file may leave out, to read as the layers below it.
 pub enum Zeroes<'a> {
-    /// A full image's: every one.
+    /// A full image's: every zero page.
     All,
     /// A diff's whose chain is unknown: none, since a zero page there may
     /// say the guest wrote zeroes over older data.
     Kept,
-    /// A diff's over these layers: those no layer below defines.
-    Over(&'a [Layer]),
+    /// A diff's over these layers, oldest first: every page that reads as
+    /// they do, zeroes where none of them defines it. A guest restored from
+    /// them writes few of the pages it reads, so most of a diff is pages it
+    /// never changed.
+    Below(&'a [LayerFile]),
 }
 
 impl Zeroes<'_> {
-    fn may_skip(&self, page: u64) -> bool {
-        match self {
-            Self::All => true,
-            Self::Kept => false,
-            Self::Over(layers) => !layers.iter().any(|layer| layer.defines(page * PAGE)),
+    /// Which of the pages in `buf`, the first of them page `first`, may be
+    /// left out. `below` is room for what the layers below hold there.
+    fn skippable(&self, first: u64, buf: &[u8], below: &mut Vec<u8>) -> io::Result<Vec<bool>> {
+        let size = PAGE as usize;
+        let pages = buf.len() / size;
+        let page = |n: usize| &buf[n * size..(n + 1) * size];
+        let is_zero = |n: usize| page(n).iter().all(|&b| b == 0);
+        let layers = match self {
+            Self::All => return Ok((0..pages).map(is_zero).collect()),
+            Self::Kept => return Ok(vec![false; pages]),
+            Self::Below(layers) => layers,
+        };
+        let resolve = |n: usize| crate::memfile::resolve(layers, (first + n as u64) * PAGE);
+        let mut skippable = vec![false; pages];
+        let mut n = 0;
+        while n < pages {
+            let layer = resolve(n);
+            let mut end = n + 1;
+            while end < pages && resolve(end) == layer {
+                end += 1;
+            }
+            match layer {
+                None => (n..end).for_each(|i| skippable[i] = is_zero(i)),
+                Some(index) => {
+                    let len = (end - n) * size;
+                    below.resize(len.max(below.len()), 0);
+                    layers[index].read_exact_at(&mut below[..len], (first + n as u64) * PAGE)?;
+                    for i in n..end {
+                        skippable[i] = *page(i) == below[(i - n) * size..(i - n + 1) * size];
+                    }
+                }
+            }
+            n = end;
         }
+        Ok(skippable)
     }
 }
 
@@ -439,6 +471,7 @@ fn seal_ranges(
 ) -> io::Result<Vec<u64>> {
     const BATCH: u64 = 256 * PAGE;
     let mut buf = vec![0u8; BATCH as usize];
+    let mut below = Vec::new();
     let mut tags = Vec::with_capacity((BATCH / PAGE) as usize * TAG_BYTES);
     let mut skipped = Vec::new();
     for &(start, end) in ranges {
@@ -449,22 +482,17 @@ fn seal_ranges(
             read(buf, at)?;
             let first = at / PAGE;
             let pages = buf.len() / PAGE as usize;
+            let skippable = zeroes.skippable(first, buf, &mut below)?;
             // Each run of pages kept is sealed and written at once.
             let mut n = 0;
             while n < pages {
-                let is_zero = |n: usize| {
-                    zeroes.may_skip(first + n as u64)
-                        && buf[n * PAGE as usize..(n + 1) * PAGE as usize]
-                            .iter()
-                            .all(|&b| b == 0)
-                };
-                if is_zero(n) {
+                if skippable[n] {
                     skipped.push(first + n as u64);
                     n += 1;
                     continue;
                 }
                 let run = n;
-                while n < pages && !is_zero(n) {
+                while n < pages && !skippable[n] {
                     n += 1;
                 }
                 tags.clear();
@@ -726,6 +754,43 @@ mod tests {
         let back = std::fs::read(&unsealed).unwrap();
         assert_eq!(back.len() as u64, 8 * PAGE);
         assert_eq!(&back[5 * 4096..6 * 4096], &[3u8; 4096][..]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A diff leaves out every page that reads as the chain below it does,
+    /// a sealed layer of it as much as a plain one.
+    #[test]
+    fn a_diff_keeps_only_the_pages_that_changed_from_below() {
+        let dir = dir();
+        let base = dir.join("base");
+        let file = File::create(&base).unwrap();
+        file.set_len(8 * PAGE).unwrap();
+        file.write_all_at(&[1; 4096], 0).unwrap();
+        file.write_all_at(&[2; 4096], 5 * PAGE).unwrap();
+        let sealer = sealer();
+        let keys: Keys = [(sealer.owner.clone(), sealer.key.clone())].into();
+        let diff = |name: &str, pages: &[(u64, u8)], below: &[std::path::PathBuf]| {
+            let plain = dir.join(format!("{name}.plain"));
+            let file = File::create(&plain).unwrap();
+            file.set_len(8 * PAGE).unwrap();
+            let mut map = PageMap::new(8);
+            for &(page, byte) in pages {
+                file.write_all_at(&[byte; 4096], page * PAGE).unwrap();
+                map.insert(page);
+            }
+            let layers = open_chain(below, &keys).unwrap();
+            let out = dir.join(name);
+            seal(&plain, &map, &out, &sealer, &Zeroes::Below(&layers)).unwrap();
+            SealedFile::open(&out, &keys).unwrap()
+        };
+        let first = diff(
+            "first",
+            &[(0, 1), (5, 4), (6, 0)],
+            std::slice::from_ref(&base),
+        );
+        assert_eq!(first.layer.defined, vec![(5 * PAGE, 6 * PAGE)]);
+        let second = diff("second", &[(0, 7), (5, 4)], &[base, dir.join("first")]);
+        assert_eq!(second.layer.defined, vec![(0, PAGE)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

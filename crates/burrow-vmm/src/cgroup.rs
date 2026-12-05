@@ -90,16 +90,16 @@ impl Limits {
 }
 
 /// What [`Cgroup::raise_memory`] raised, put back on drop.
-pub struct MemoryRaise<'a> {
-    cgroup: &'a Cgroup,
+pub struct MemoryRaise {
+    path: PathBuf,
     high: String,
     max: String,
 }
 
-impl Drop for MemoryRaise<'_> {
+impl Drop for MemoryRaise {
     fn drop(&mut self) {
-        let _ = write(&self.cgroup.path.join("memory.high"), &self.high);
-        let _ = write(&self.cgroup.path.join("memory.max"), &self.max);
+        let _ = write(&self.path.join("memory.high"), &self.high);
+        let _ = write(&self.path.join("memory.max"), &self.max);
     }
 }
 
@@ -272,7 +272,7 @@ impl Cgroup {
     /// returned guard lives, then puts back what they were: a snapshot written
     /// to a tmpfs is charged to the VMM writing it, beside the guest it holds.
     /// `None` where neither is set.
-    pub fn raise_memory(&self, mib: u32) -> Option<MemoryRaise<'_>> {
+    pub fn raise_memory(&self, mib: u32) -> Option<MemoryRaise> {
         let read = |name: &str| std::fs::read_to_string(self.path.join(name)).ok();
         let (high, max) = (read("memory.high")?, read("memory.max")?);
         let raised = |value: &str| {
@@ -291,7 +291,7 @@ impl Cgroup {
             return None;
         }
         Some(MemoryRaise {
-            cgroup: self,
+            path: self.path.clone(),
             high: high.trim().to_string(),
             max: max.trim().to_string(),
         })
