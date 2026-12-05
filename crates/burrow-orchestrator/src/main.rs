@@ -151,6 +151,32 @@ struct Args {
         value_delimiter = ','
     )]
     byol_node_labels: Vec<String>,
+    /// How a create picks among the nodes that can run it: balanced, pack or
+    /// spread. Comma-separated KEY=VALUE:STRATEGY entries choose a strategy
+    /// for creates asking for that node label, the first match winning, and
+    /// default:STRATEGY for the rest, as in pool=gpu:spread,default:balanced.
+    #[arg(long, default_value = "balanced", env = "BURROW_PLACEMENT_STRATEGY")]
+    placement_strategy: registry::Strategies,
+    /// The fraction of headroom, from 0 up to 1, a node holding a warm
+    /// snapshot for the create may give up under balanced: 0.5 places on it
+    /// until its headroom falls below half of a cold node's.
+    #[arg(
+        long,
+        default_value_t = registry::DEFAULT_WARM_BONUS,
+        value_parser = registry::parse_bonus,
+        env = "BURROW_PLACEMENT_WARM_BONUS"
+    )]
+    placement_warm_bonus: f64,
+    /// The fraction of headroom, from 0 up to 1, a node holding the
+    /// template's build may give up under balanced against one that would
+    /// fetch it from the object store first.
+    #[arg(
+        long,
+        default_value_t = registry::DEFAULT_BUILD_BONUS,
+        value_parser = registry::parse_bonus,
+        env = "BURROW_PLACEMENT_BUILD_BONUS"
+    )]
+    placement_build_bonus: f64,
     /// The fleet's sandbox address pool: one /30 per sandbox, sliced between
     /// nodes. Private: inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or
     /// 100.64.0.0/10, a /10 at most, and overlapping no node's own network.
@@ -1249,8 +1275,18 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .max(1)
             .min(u32::MAX as u64) as u32,
     };
+    tracing::info!(
+        strategy = %args.placement_strategy,
+        warm_bonus = args.placement_warm_bonus,
+        build_bonus = args.placement_build_bonus,
+        "placement"
+    );
     let state = Arc::new(OrchestratorState {
-        nodes: registry::NodeRegistry::new(pool),
+        nodes: registry::NodeRegistry::new(pool).with_placement(registry::PlacementConfig {
+            strategies: args.placement_strategy.clone(),
+            warm_bonus: args.placement_warm_bonus,
+            build_bonus: args.placement_build_bonus,
+        }),
         sandboxes,
         leader: leader::Leader::spawn(store.clone()),
         events: events::EventLog::new(store.clone()),

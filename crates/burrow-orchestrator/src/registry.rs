@@ -521,6 +521,180 @@ impl NodeEntry {
     }
 }
 
+/// How placement ranks the nodes that pass every hard rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Strategy {
+    /// One concave score of headroom plus bonuses for a warm VM and the build.
+    #[default]
+    Balanced,
+    /// Locality first, then the fullest node that still fits.
+    Pack,
+    /// Most headroom first, locality only breaking ties.
+    Spread,
+}
+
+impl std::str::FromStr for Strategy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "balanced" => Ok(Self::Balanced),
+            "pack" => Ok(Self::Pack),
+            "spread" => Ok(Self::Spread),
+            other => Err(format!(
+                "unknown placement strategy {other:?}: expected balanced, pack or spread"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for Strategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Balanced => "balanced",
+            Self::Pack => "pack",
+            Self::Spread => "spread",
+        })
+    }
+}
+
+/// The strategy for each placement: the first `KEY=VALUE:STRATEGY` whose
+/// label the create asks for, else the default. Parsed from
+/// `pool=gpu:spread,default:balanced`, or a bare strategy.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Strategies {
+    pub default: Strategy,
+    pub by_label: Vec<(String, String, Strategy)>,
+}
+
+impl Strategies {
+    fn for_labels(&self, labels: &HashMap<String, String>) -> Strategy {
+        self.by_label
+            .iter()
+            .find(|(key, value, _)| labels.get(key) == Some(value))
+            .map_or(self.default, |(_, _, strategy)| *strategy)
+    }
+}
+
+impl std::str::FromStr for Strategies {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut out = Self::default();
+        for entry in s.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            match entry.rsplit_once(':') {
+                None => out.default = entry.parse()?,
+                Some(("default", strategy)) => out.default = strategy.parse()?,
+                Some((selector, strategy)) => {
+                    let (key, value) = selector
+                        .split_once('=')
+                        .filter(|(key, _)| !key.is_empty())
+                        .ok_or_else(|| {
+                            format!("{selector:?} is neither default nor a KEY=VALUE label")
+                        })?;
+                    out.by_label
+                        .push((key.into(), value.into(), strategy.parse()?));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl std::fmt::Display for Strategies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (key, value, strategy) in &self.by_label {
+            write!(f, "{key}={value}:{strategy},")?;
+        }
+        match self.by_label.is_empty() {
+            true => write!(f, "{}", self.default),
+            false => write!(f, "default:{}", self.default),
+        }
+    }
+}
+
+/// The placement strategy and the bonuses `balanced` scores locality with.
+///
+/// A bonus is the fraction of headroom a node may give up for it: with a
+/// warm bonus of 0.5, a warm node wins over an otherwise equal one until its
+/// headroom falls below half of the other's. Bonuses multiply, so a node with
+/// both wins over one with neither until its headroom falls below
+/// `(1 - warm) * (1 - build)` of the other's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacementConfig {
+    pub strategies: Strategies,
+    /// Worth a cold boot, about a second, saved on every create it serves.
+    pub warm_bonus: f64,
+    /// Worth an object-store fetch, seconds, saved on the node's first create.
+    pub build_bonus: f64,
+}
+
+impl Default for PlacementConfig {
+    fn default() -> Self {
+        Self {
+            strategies: Strategies::default(),
+            warm_bonus: DEFAULT_WARM_BONUS,
+            build_bonus: DEFAULT_BUILD_BONUS,
+        }
+    }
+}
+
+pub const DEFAULT_WARM_BONUS: f64 = 0.5;
+pub const DEFAULT_BUILD_BONUS: f64 = 0.6;
+
+/// Parses a bonus, a fraction of headroom from 0 up to but not including 1.
+pub fn parse_bonus(s: &str) -> Result<f64, String> {
+    let bonus: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    match (0.0..1.0).contains(&bonus) {
+        true => Ok(bonus),
+        false => Err(format!("{bonus} is not in [0, 1)")),
+    }
+}
+
+/// How a node ranks for a placement: punctual heartbeats and the peers' node
+/// for every strategy, then what the strategy orders by.
+type Rank = (bool, bool, [i64; 4]);
+
+fn rank(
+    config: &PlacementConfig,
+    strategy: Strategy,
+    entry: &NodeEntry,
+    pending: &HashMap<String, Reserved>,
+    want: &Placement,
+) -> Rank {
+    let warm = holds_warm(entry, want);
+    let build = want.template.is_empty() || entry.status.builds.contains(&want.template);
+    let headroom = headroom(entry, pending);
+    let milli = (headroom * 1000.0) as i64;
+    // Absolute free memory breaks the remaining ties, and decides entirely
+    // for a node that has not reported its capacity, where every fraction is 1.0.
+    let free = free_mem(entry, pending) as i64;
+    let order = match strategy {
+        // ln makes each bonus a ratio of headroom, and its fall towards zero
+        // headroom is what spills a burst off a warm node before it fills.
+        Strategy::Balanced => {
+            let bonus = |on: bool, fraction: f64| match on {
+                true => -(1.0 - fraction).ln(),
+                false => 0.0,
+            };
+            let score = headroom.max(1e-4).ln()
+                + bonus(warm, config.warm_bonus)
+                + bonus(build, config.build_bonus);
+            [(score * 1e6) as i64, free, 0, 0]
+        }
+        Strategy::Pack => [i64::from(warm), i64::from(build), -milli, -free],
+        Strategy::Spread => [milli, i64::from(warm), i64::from(build), free],
+    };
+    (
+        // A node whose heartbeats are late is busy, so it only takes what no
+        // punctual node can.
+        entry.is_healthy(),
+        // Same node as the peers: no encryption, no extra hop.
+        want.prefer_node.as_deref() == Some(entry.info.id.as_str()),
+        order,
+    )
+}
+
 /// In-memory node registry: nodes re-register after an orchestrator restart,
 /// because Heartbeat answers `is_reregistration_required` for an id it does not know.
 #[derive(Default)]
@@ -537,6 +711,7 @@ pub struct NodeRegistry {
     /// Each leased node's lessee, as the store last said or this replica
     /// last changed it. The store's slot claim checks the lease again.
     leases: Mutex<HashMap<String, String>>,
+    placement: PlacementConfig,
 }
 
 /// How often a node's usage totals are recorded against its open intervals.
@@ -732,6 +907,10 @@ impl NodeRegistry {
             pool: std::sync::RwLock::new(pool),
             ..Default::default()
         }
+    }
+
+    pub fn with_placement(self, placement: PlacementConfig) -> Self {
+        Self { placement, ..self }
     }
 
     /// Whether a node's usage is due to be recorded, noting that it now is.
@@ -1109,13 +1288,13 @@ impl NodeRegistry {
     /// different nodes would silently fail to reach each other rather than
     /// erroring.
     ///
-    /// Among eligible nodes, one already holding a warm snapshot of the
-    /// template at the shape asked for wins (a ~300ms create against a ~1.5s
-    /// one), then one holding the build, which any other fetches from the
-    /// object store first, and the least-loaded node breaks the remaining
-    /// ties. "Least loaded" means the node whose *tightest* dimension
-    /// has the most headroom: a memory-rich but cpu-saturated node would
-    /// otherwise look like the best place for more work.
+    /// Among eligible nodes, punctual ones and the peers' node come first,
+    /// and the [`Strategy`] for the create's labels ranks the rest by a warm
+    /// snapshot of the template at the shape asked for (a ~300ms create
+    /// against a ~1.5s one), the build, which any other node fetches from the
+    /// object store first, and headroom on the node's *tightest* dimension: a
+    /// memory-rich but cpu-saturated node would otherwise look like the best
+    /// place for more work.
     pub fn place_for(&self, want: &Placement) -> Result<String, PlacementError> {
         self.place_excluding(want, &std::collections::HashSet::new())
     }
@@ -1296,28 +1475,10 @@ impl NodeRegistry {
             });
         }
 
+        let strategy = self.placement.strategies.for_labels(&want.node_labels);
         let chosen = with_room
             .into_iter()
-            .max_by_key(|e| {
-                (
-                    // A node whose heartbeats are late is busy, so it only
-                    // takes what no punctual node can.
-                    e.is_healthy(),
-                    // Same node as the peers: no encryption, no extra hop.
-                    want.prefer_node.as_deref() == Some(e.info.id.as_str()),
-                    holds_warm(e, want),
-                    // A node without the build fetches it from the object
-                    // store first.
-                    want.template.is_empty() || e.status.builds.contains(&want.template),
-                    // Headroom on the tightest dimension, in thousandths so it
-                    // orders as an integer.
-                    (headroom(e, &pending) * 1000.0) as i64,
-                    // Absolute free memory breaks the remaining ties, and
-                    // decides entirely for a node that has not reported its
-                    // capacity, where every fraction is 1.0.
-                    free_mem(e, &pending),
-                )
-            })
+            .max_by_key(|e| rank(&self.placement, strategy, e, &pending, want))
             .map(|e| (e.info.id.clone(), want.mem_charge_mib(&e.info, &e.status)))
             .ok_or(PlacementError::NoHealthyNode)?;
         drop(pending);
@@ -3448,5 +3609,182 @@ mod tests {
             })),
             4096 * burrow_common::disk::MIB
         );
+    }
+
+    fn ranked_by(registry: NodeRegistry, strategy: Strategy) -> NodeRegistry {
+        registry.with_placement(PlacementConfig {
+            strategies: Strategies {
+                default: strategy,
+                by_label: Vec::new(),
+            },
+            ..Default::default()
+        })
+    }
+
+    fn headroom_of(registry: &NodeRegistry, id: &str) -> f64 {
+        let nodes = registry.nodes.lock().unwrap();
+        let pending = registry.pending.lock().unwrap();
+        headroom(&nodes[id], &pending)
+    }
+
+    fn warm_create() -> Placement {
+        Placement {
+            template: "t".into(),
+            vcpus: 1,
+            mem_mib: 512,
+            ..Default::default()
+        }
+    }
+
+    /// A warm node at 70% takes a burst until its headroom falls below
+    /// `(1 - warm) * (1 - build)` of the idle node's, and the burst spills
+    /// before the warm node is 90% full.
+    #[test]
+    fn balanced_spills_a_burst_off_a_warm_node_before_it_fills() {
+        let registry = registry(&[
+            ("warm", status(&["t"], &["t"], 19_200)),
+            ("idle", status(&[], &[], 64_000)),
+        ]);
+        set_capacity(&registry, "warm", 0, 64_000);
+        set_capacity(&registry, "idle", 0, 64_000);
+
+        let mut placed = Vec::new();
+        let spill = loop {
+            let before = headroom_of(&registry, "warm");
+            let chosen = registry.place_for(&warm_create()).unwrap();
+            if chosen == "idle" {
+                break before;
+            }
+            placed.push(chosen);
+            assert!(placed.len() < 64, "the burst never left the warm node");
+        };
+        assert!(placed.len() >= 5, "only {} creates went warm", placed.len());
+        assert!(spill > 0.1, "spilled at {spill:.3} headroom");
+        assert!(spill < 0.21, "spilled early, at {spill:.3} headroom");
+    }
+
+    #[test]
+    fn pack_fills_the_local_node_before_another() {
+        let registry = ranked_by(
+            registry(&[
+                ("local", status(&["t"], &[], 4_000)),
+                ("other", status(&[], &[], 8_000)),
+            ]),
+            Strategy::Pack,
+        );
+        set_capacity(&registry, "local", 0, 8_000);
+        set_capacity(&registry, "other", 0, 8_000);
+        let placed: Vec<_> = (0..12)
+            .map(|_| registry.place_for(&warm_create()).unwrap())
+            .collect();
+        let first_other = placed.iter().position(|id| id == "other").unwrap();
+        assert!(first_other >= 5, "{placed:?}");
+        assert!(placed[..first_other].iter().all(|id| id == "local"));
+        assert!(placed[first_other..].iter().all(|id| id == "other"));
+    }
+
+    #[test]
+    fn pack_prefers_the_fuller_of_two_equal_nodes() {
+        let registry = ranked_by(
+            registry(&[
+                ("half", status(&["t"], &[], 4_000)),
+                ("empty", status(&["t"], &[], 8_000)),
+            ]),
+            Strategy::Pack,
+        );
+        set_capacity(&registry, "half", 0, 8_000);
+        set_capacity(&registry, "empty", 0, 8_000);
+        assert_eq!(registry.place_for(&warm_create()).unwrap(), "half");
+    }
+
+    #[test]
+    fn spread_alternates_whatever_the_locality() {
+        let registry = ranked_by(
+            registry(&[
+                ("local", status(&["t"], &["t"], 8_000)),
+                ("other", status(&[], &[], 8_000)),
+            ]),
+            Strategy::Spread,
+        );
+        set_capacity(&registry, "local", 0, 8_000);
+        set_capacity(&registry, "other", 0, 8_000);
+        let placed: Vec<_> = (0..6)
+            .map(|_| registry.place_for(&warm_create()).unwrap())
+            .collect();
+        assert_eq!(
+            placed,
+            ["local", "other", "local", "other", "local", "other"]
+        );
+    }
+
+    #[test]
+    fn every_strategy_keeps_the_hard_rules() {
+        for strategy in [Strategy::Balanced, Strategy::Pack, Strategy::Spread] {
+            let fleet = || {
+                let registry = ranked_by(
+                    registry(&[
+                        ("roomy", status(&["t"], &["t"], 64_000)),
+                        ("loaded", status(&[], &[], 8_000)),
+                    ]),
+                    strategy,
+                );
+                set_capacity(&registry, "roomy", 0, 64_000);
+                set_capacity(&registry, "loaded", 0, 64_000);
+                registry
+            };
+
+            let late = fleet();
+            late.age("roomy", STALE_AFTER + Duration::from_secs(5));
+            assert_eq!(
+                late.place_for(&warm_create()).unwrap(),
+                "loaded",
+                "{strategy}"
+            );
+
+            for mesh in [false, true] {
+                let want = Placement {
+                    prefer_node: Some("loaded".into()),
+                    is_mesh_available: mesh,
+                    ..warm_create()
+                };
+                assert_eq!(fleet().place_for(&want).unwrap(), "loaded", "{strategy}");
+            }
+
+            let leased = fleet();
+            leased.set_lease("roomy", Some("tenant".into()));
+            assert_eq!(
+                leased.place_for(&warm_create()).unwrap(),
+                "loaded",
+                "{strategy}"
+            );
+            let tenant = Placement {
+                lessee: "tenant".into(),
+                ..warm_create()
+            };
+            assert_eq!(leased.place_for(&tenant).unwrap(), "roomy", "{strategy}");
+        }
+    }
+
+    #[test]
+    fn a_label_chooses_its_own_strategy() {
+        let strategies: Strategies = "pool=gpu:spread,default:pack".parse().unwrap();
+        assert_eq!(strategies.default, Strategy::Pack);
+        assert_eq!(
+            strategies.for_labels(&wants(&[("pool", "gpu")])),
+            Strategy::Spread
+        );
+        assert_eq!(
+            strategies.for_labels(&wants(&[("pool", "cpu")])),
+            Strategy::Pack
+        );
+        assert_eq!(strategies.to_string(), "pool=gpu:spread,default:pack");
+        assert_eq!(
+            "spread".parse::<Strategies>().unwrap().default,
+            Strategy::Spread
+        );
+        assert!("pool:spread".parse::<Strategies>().is_err());
+        assert!("default:fill".parse::<Strategies>().is_err());
+        assert!(parse_bonus("1").is_err());
+        assert_eq!(parse_bonus("0.5"), Ok(0.5));
     }
 }
