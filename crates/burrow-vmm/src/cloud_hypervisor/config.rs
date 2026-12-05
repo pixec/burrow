@@ -33,9 +33,14 @@ const MIB: u64 = 1024 * 1024;
 /// guest. The guest caches its own disk. Not for Windows: Cloud Hypervisor
 /// then gives the disk 4096-byte logical blocks, and neither its firmware nor
 /// Windows finds the GPT of a disk installed with 512-byte sectors.
+///
+/// A Linux guest's disk has a queue per vCPU, each served by a VMM thread
+/// of its own, so I/O from several vCPUs is not serialised on one. The
+/// disk's limiter is one group across its queues.
 pub(crate) fn disk(
     drive: &crate::DriveSpec,
     guest_os: GuestOs,
+    vcpus: u32,
     disk_io: &burrow_common::diskio::DiskIo,
 ) -> Value {
     let mut disk = json!({
@@ -47,6 +52,9 @@ pub(crate) fn disk(
         // What a Windows guest finds a volume's disk by.
         "serial": drive.id,
     });
+    if guest_os == GuestOs::Linux {
+        disk["num_queues"] = json!(vcpus);
+    }
     limit_disk(&mut disk, disk_io);
     disk
 }
@@ -214,7 +222,7 @@ pub(crate) fn vm_config(
         .devices
         .drives
         .iter()
-        .map(|drive| disk(drive, spec.guest_os, &spec.devices.disk_io))
+        .map(|drive| disk(drive, spec.guest_os, spec.cpu.vcpus, &spec.devices.disk_io))
         .collect();
     let mut vm = json!({
         "cpus": { "boot_vcpus": spec.cpu.vcpus, "max_vcpus": spec.cpu.max_vcpus.max(spec.cpu.vcpus) },
@@ -520,6 +528,7 @@ mod tests {
                     "direct",
                     "id",
                     "image_type",
+                    "num_queues",
                     "path",
                     "rate_limiter_config",
                     "readonly",
@@ -530,12 +539,14 @@ mod tests {
         let hotplugged = disk(
             &crate::DriveSpec::scratch_rw("volume1.ext4"),
             GuestOs::Linux,
+            2,
             &Default::default(),
         );
         assert_eq!(hotplugged["image_type"], "Raw");
         assert_eq!(hotplugged["serial"], "scratch");
         assert_eq!(hotplugged["direct"], true);
-        assert_eq!(hotplugged.as_object().unwrap().len(), 7);
+        assert_eq!(hotplugged["num_queues"], 2);
+        assert_eq!(hotplugged.as_object().unwrap().len(), 8);
     }
 
     /// A Linux guest finds its disks by order, so the order is the spec's; a
@@ -609,7 +620,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|disk| disk["direct"] == false)
+                .all(|disk| disk["direct"] == false && disk.get("num_queues").is_none())
         );
         assert_eq!(vm["net"][0]["num_queues"], 2);
         assert_eq!(vm["serial"]["file"], "console.pipe");
