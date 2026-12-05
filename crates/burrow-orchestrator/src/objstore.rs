@@ -105,11 +105,16 @@ impl FleetStore {
             anyhow::bail!("--object-store needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY");
         }
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .build()?;
         let endpoint = options.endpoint.trim_end_matches('/');
+        let mut http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(30));
+        // A plaintext endpoint needs no roots, and a host without any would
+        // otherwise refuse to build the client.
+        if endpoint.starts_with("http://") {
+            http = http.tls_certs_only([]);
+        }
+        let http = http.build()?;
         let s3 = opendal::services::S3::default()
             .endpoint(endpoint)
             .region(&options.region)
