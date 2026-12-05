@@ -1,9 +1,11 @@
 //! Tokens the orchestrator presents on a call to a node's API.
 //!
-//! The node token never goes over the wire. The orchestrator signs each call
-//! with it instead, HMAC-SHA256 over the one node the call is for and an
-//! expiry minutes out, so a token taken from one node is refused by every
-//! other and stops working soon after.
+//! Each node has a call key of its own, derived from the credential it was
+//! issued ([`crate::nodecred::call_key`]), which never goes over the wire.
+//! The orchestrator signs each call with the key of the node it goes to,
+//! HMAC-SHA256 over that node's id and an expiry minutes out, so a node
+//! holds no key that another node accepts, and a token taken from one stops
+//! working soon after.
 //!
 //! It reads `bo1.<expiry ms>.<node id>.<tag>`, the tag base64url.
 
@@ -19,8 +21,8 @@ const SKEW_MS: i64 = 30 * 1000;
 pub struct Key(hmac::Key);
 
 impl Key {
-    pub fn new(secret: &str) -> Self {
-        Self(hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()))
+    pub fn new(secret: &[u8]) -> Self {
+        Self(hmac::Key::new(hmac::HMAC_SHA256, secret))
     }
 }
 
@@ -80,35 +82,47 @@ mod tests {
     const NOW: i64 = 1_800_000_000_000;
 
     fn keys() -> Vec<Key> {
-        vec![Key::new("node-token")]
+        vec![Key::new(b"node-token")]
     }
 
     #[test]
     fn a_token_is_accepted_by_its_node() {
-        let token = mint(&Key::new("node-token"), "node_a.b", NOW);
+        let token = mint(&Key::new(b"node-token"), "node_a.b", NOW);
         assert_eq!(verify(&keys(), "node_a.b", &token, NOW), Ok(()));
         assert_eq!(verify(&keys(), "node_a.b", &token, NOW + TTL_MS), Ok(()));
     }
 
     #[test]
     fn any_configured_key_verifies_so_keys_can_be_rotated() {
-        let token = mint(&Key::new("new"), "node_a", NOW);
-        let keys = [Key::new("old"), Key::new("new")];
+        let token = mint(&Key::new(b"new"), "node_a", NOW);
+        let keys = [Key::new(b"old"), Key::new(b"new")];
         assert_eq!(verify(&keys, "node_a", &token, NOW), Ok(()));
     }
 
     #[test]
     fn another_node_refuses_it() {
-        let token = mint(&Key::new("node-token"), "node_a", NOW);
+        let token = mint(&Key::new(b"node-token"), "node_a", NOW);
         assert_eq!(
             verify(&keys(), "node_b", &token, NOW),
             Err(Refused::OtherNode("node_a".into()))
         );
     }
 
+    /// What node A holds signs nothing node B accepts, even a token that
+    /// names B.
+    #[test]
+    fn a_nodes_own_key_cannot_call_another_node() {
+        let a = Key::new(&crate::nodecred::call_key("secret-a"));
+        let b = [Key::new(&crate::nodecred::call_key("secret-b"))];
+        for named in ["node_a", "node_b"] {
+            let token = mint(&a, named, NOW);
+            assert_eq!(verify(&b, "node_b", &token, NOW), Err(Refused::Signature));
+        }
+    }
+
     #[test]
     fn an_expired_token_is_refused_past_the_skew() {
-        let token = mint(&Key::new("node-token"), "node_a", NOW);
+        let token = mint(&Key::new(b"node-token"), "node_a", NOW);
         let expiry = NOW + TTL_MS;
         assert_eq!(verify(&keys(), "node_a", &token, expiry + SKEW_MS), Ok(()));
         assert_eq!(
@@ -119,7 +133,7 @@ mod tests {
 
     #[test]
     fn a_tampered_token_is_refused() {
-        let token = mint(&Key::new("node-token"), "node_a", NOW);
+        let token = mint(&Key::new(b"node-token"), "node_a", NOW);
         let retargeted = token.replacen("node_a", "node_b", 1);
         assert_eq!(
             verify(&keys(), "node_b", &retargeted, NOW),
@@ -140,7 +154,7 @@ mod tests {
 
     #[test]
     fn another_key_or_garbage_is_refused() {
-        let token = mint(&Key::new("other"), "node_a", NOW);
+        let token = mint(&Key::new(b"other"), "node_a", NOW);
         assert_eq!(
             verify(&keys(), "node_a", &token, NOW),
             Err(Refused::Signature)

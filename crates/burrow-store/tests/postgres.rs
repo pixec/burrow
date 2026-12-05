@@ -96,8 +96,18 @@ async fn the_control_tables_round_trip_on_postgres() {
     assert!(store.remove_snapshot(&a).await.unwrap());
     assert!(store.remove_volume(&b).await.unwrap());
 
-    assert!(store.claim_node_credential(&node, b"one", 1).await.unwrap());
-    assert!(!store.claim_node_credential(&node, b"two", 1).await.unwrap());
+    assert!(
+        store
+            .claim_node_credential(&node, b"one", b"k1", 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .claim_node_credential(&node, b"two", b"k0", 1)
+            .await
+            .unwrap()
+    );
     assert!(
         store
             .stage_node_credential(&node, b"one", b"two")
@@ -106,12 +116,23 @@ async fn the_control_tables_round_trip_on_postgres() {
     );
     assert!(
         store
-            .promote_node_credential(&node, b"two", 2)
+            .promote_node_credential(&node, b"two", b"k2", 2)
             .await
             .unwrap()
     );
     let held = store.node_credential(&node).await.unwrap().unwrap();
-    assert_eq!((held.digest.as_slice(), held.pending), (&b"two"[..], None));
+    assert_eq!(
+        (held.digest.as_slice(), held.pending, held.call_key),
+        (&b"two"[..], None, Some(b"k2".to_vec()))
+    );
+    assert!(store.set_node_call_key(&node, b"two", b"k3").await.unwrap());
+    assert!(
+        store
+            .node_call_keys()
+            .await
+            .unwrap()
+            .contains(&(node.clone(), b"k3".to_vec()))
+    );
     store
         .insert_placement(&PlacementRow {
             id: a.clone(),

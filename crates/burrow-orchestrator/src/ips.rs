@@ -312,7 +312,7 @@ impl ApiService {
             .ok_or_else(|| Status::unavailable(format!("node {node_id} is unreachable")))?;
         self.0
             .channels
-            .get(&endpoint, node_id, self.0.node_key.as_ref())
+            .get(&endpoint, node_id, &self.0.node_keys)
             .await
             .map_err(|err| Status::unavailable(format!("cannot reach node {node_id}: {err}")))
     }

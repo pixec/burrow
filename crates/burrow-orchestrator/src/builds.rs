@@ -775,7 +775,7 @@ async fn evict(state: &OrchestratorState) {
             continue;
         };
         let Ok(mut client) =
-            crate::api::connect_node_unary(endpoint, &node_id, state.node_key.as_ref()).await
+            crate::api::connect_node_unary(endpoint, &node_id, &state.node_keys).await
         else {
             continue;
         };

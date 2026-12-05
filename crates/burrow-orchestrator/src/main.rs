@@ -57,14 +57,13 @@ struct Args {
     /// may set its own.
     #[arg(long, default_value_t = 86_400, env = "BURROW_IP_QUARANTINE_SECS")]
     ip_quarantine_secs: i64,
-    /// The node-facing secret, shared with every node's --node-token.
+    /// The join token, shared with every joining node's --node-token.
     ///
-    /// Nodes join the fleet with it, and are issued a credential of their
-    /// own that every later call presents; this orchestrator signs its calls to
-    /// nodes with it. Distinct from --api-key because registration decides
-    /// where exec and logs are routed, and because a client key should not
-    /// drive a node directly. Unset falls back to the api key, which the
-    /// startup warning calls out.
+    /// Nodes join the fleet with it and are issued a credential of their own,
+    /// which every later call presents; this orchestrator signs its calls to
+    /// each node with a key derived from that node's credential. Distinct from
+    /// --api-key because registration decides where exec and logs are routed.
+    /// Unset falls back to the api key, which the startup warning calls out.
     #[arg(long, env = "BURROW_NODE_TOKEN", hide_env_values = true)]
     node_token: Option<String>,
     /// File of accepted node tokens, one per line; `#` comments allowed.
@@ -240,11 +239,9 @@ pub struct OrchestratorState {
     pub volumes: volumes::VolumeRegistry,
     /// Reused channels to nodes, so routing a call does not dial one.
     pub channels: api::NodeChannels,
-    /// Signs calls *out* to nodes. Made from `--node-token`, which guards the
-    /// node-facing hop in both directions, so the client api key never
-    /// reaches a node. Falls back to `--api-key` only when no node token is
-    /// set, which the startup warning calls out.
-    pub node_key: Option<burrow_common::nodecall::Key>,
+    /// Signs calls *out* to nodes, each with the key of the node it goes to,
+    /// which comes from that node's own credential.
+    pub node_keys: Arc<nodeauth::NodeKeys>,
     /// Who may register with the join token rather than a node credential.
     pub node_join: nodeauth::Join,
     /// How long a node may go unheard before it must stop resuming durable
@@ -313,7 +310,9 @@ impl NodeRegistry for NodeRegistryService {
     ) -> Result<Response<nodepb::RegisterResponse>, Status> {
         let credentials = self.0.sandboxes.store();
         let caller = match nodeauth::presents_credential(req.metadata()) {
-            true => Some(nodeauth::authenticate(credentials, req.metadata()).await?),
+            true => {
+                Some(nodeauth::authenticate(credentials, &self.0.node_keys, req.metadata()).await?)
+            }
             false => {
                 nodeauth::admit(&self.0.node_join, req.metadata())?;
                 None
@@ -342,7 +341,7 @@ impl NodeRegistry for NodeRegistryService {
         // that holds a credential changes nothing about that node.
         let joined = match &caller {
             Some(_) => None,
-            None => Some(nodeauth::claim(credentials, &info.id).await?),
+            None => Some(nodeauth::claim(credentials, &self.0.node_keys, &info.id).await?),
         };
         let claimed_id = info.id.clone();
         let (node_id, node_index, pool) = match self.admit_node(info, req).await {
@@ -350,6 +349,7 @@ impl NodeRegistry for NodeRegistryService {
             Err(err) => {
                 if joined.is_some() {
                     let _ = credentials.revoke_node_credential(&claimed_id).await;
+                    self.0.node_keys.forget(&claimed_id);
                 }
                 return Err(err);
             }
@@ -396,7 +396,9 @@ impl NodeRegistry for NodeRegistryService {
         &self,
         req: Request<nodepb::HeartbeatRequest>,
     ) -> Result<Response<nodepb::HeartbeatResponse>, Status> {
-        let caller = nodeauth::authenticate(self.0.sandboxes.store(), req.metadata()).await?;
+        let caller =
+            nodeauth::authenticate(self.0.sandboxes.store(), &self.0.node_keys, req.metadata())
+                .await?;
         let mut req = req.into_inner();
         caller.require(&req.node_id)?;
         req.node_id = caller.node_id.clone();
@@ -617,7 +619,9 @@ impl NodeRegistry for NodeRegistryService {
         &self,
         req: Request<nodepb::PushEventsRequest>,
     ) -> Result<Response<nodepb::PushEventsResponse>, Status> {
-        let caller = nodeauth::authenticate(self.0.sandboxes.store(), req.metadata()).await?;
+        let caller =
+            nodeauth::authenticate(self.0.sandboxes.store(), &self.0.node_keys, req.metadata())
+                .await?;
         let mut req = req.into_inner();
         caller.require(&req.node_id)?;
         req.node_id = caller.node_id;
@@ -634,7 +638,9 @@ impl NodeRegistry for NodeRegistryService {
         &self,
         req: Request<nodepb::DataKeysRequest>,
     ) -> Result<Response<nodepb::DataKeysResponse>, Status> {
-        let caller = nodeauth::authenticate(self.0.sandboxes.store(), req.metadata()).await?;
+        let caller =
+            nodeauth::authenticate(self.0.sandboxes.store(), &self.0.node_keys, req.metadata())
+                .await?;
         let req = req.into_inner();
         caller.require(&req.node_id)?;
         let node_id = caller.node_id;
@@ -792,14 +798,13 @@ async fn settle_unanswered(state: Arc<OrchestratorState>, node_id: String, ids: 
     let Some(endpoint) = state.nodes.endpoint(&node_id) else {
         return;
     };
-    let mut client =
-        match crate::api::connect_node(endpoint, &node_id, state.node_key.as_ref()).await {
-            Ok(client) => client,
-            Err(err) => {
-                tracing::warn!(node_id, %err, "cannot reach node to record what it built");
-                return;
-            }
-        };
+    let mut client = match crate::api::connect_node(endpoint, &node_id, &state.node_keys).await {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(node_id, %err, "cannot reach node to record what it built");
+            return;
+        }
+    };
     for id in ids {
         let Ok(Some(row)) = state.sandboxes.store().get_placement(&id).await else {
             continue;
@@ -843,7 +848,7 @@ pub async fn refresh_inventory(state: &OrchestratorState, node_id: &str) {
     let Some(endpoint) = state.nodes.endpoint(node_id) else {
         return;
     };
-    match crate::api::connect_node(endpoint, node_id, state.node_key.as_ref()).await {
+    match crate::api::connect_node(endpoint, node_id, &state.node_keys).await {
         Ok(mut client) => inventory(state, node_id, &mut client).await,
         Err(err) => tracing::debug!(node_id, %err, "cannot reach node to refresh its inventory"),
     }
@@ -1086,6 +1091,18 @@ async fn reap_dead_nodes(state: Arc<OrchestratorState>, expiry: Option<std::time
 /// past the furthest back one reads.
 const PLACEMENT_DELETES_KEPT_MS: i64 = 600_000;
 
+/// Rereads every node's call key, so a key another replica issued, rotated
+/// or revoked reaches this one.
+async fn refresh_node_keys(state: Arc<OrchestratorState>) {
+    let mut tick = tokio::time::interval(nodeauth::CALL_KEYS_REFRESH);
+    loop {
+        tick.tick().await;
+        if let Err(err) = state.node_keys.refresh(state.sandboxes.store()).await {
+            tracing::warn!(%err, "could not reread the nodes' call keys");
+        }
+    }
+}
+
 /// Writes off one node, if this replica still leads and the node is still
 /// silent in the store, which another replica's heartbeat may have updated
 /// since this one read it. Returns whether it did.
@@ -1118,6 +1135,7 @@ async fn write_off_node(
     state.snapshots.forget_node(node_id);
     let volumes = state.volumes.forget_node(node_id);
     state.nodes.remove_node(node_id);
+    state.node_keys.forget(node_id);
     for sandbox in unplaced.iter().filter(|s| !s.public_ips.is_empty()) {
         tracing::warn!(
             node_id,
@@ -1163,32 +1181,27 @@ async fn run(args: Args) -> anyhow::Result<()> {
         );
     }
 
-    // The node-facing hop is a separate privilege from using the API, and it is
-    // symmetric: `--node-token` both guards inbound registration *and* is
-    // what this orchestrator signs its calls to nodes with. Sharing one secret with
-    // clients lets any API client register a node over a real one and have
-    // other tenants' exec and log streams routed to it, and hands every client
-    // a key that drives nodes directly.
+    // The join token is a separate privilege from using the API: it admits a
+    // node to the fleet, and sharing it with clients would let any API client
+    // register a node over a real one and have other tenants' exec and log
+    // streams routed to it. Calls out to nodes are signed with each node's own
+    // key, never with it.
     let node_tokens = burrow_common::auth::load_tokens(
         args.node_token.as_deref(),
         args.node_token_file.as_deref(),
     );
-    let (node_auth, outbound_node_token) = if node_tokens.is_empty() {
-        if auth.is_enabled() {
+    let node_auth = if node_tokens.is_empty() {
+        if auth.is_enabled() && !args.is_node_join_disabled {
             tracing::warn!(
                 "no --node-token configured: node registration accepts the client \
-                 api key and that key is what this orchestrator signs node calls with, \
-                 so any API client can register a node over a real one, have other \
-                 tenants' sandboxes routed to it, and call nodes directly. Set \
-                 --node-token (or BURROW_NODE_TOKEN) and give nodes the same value."
+                 api key, so any API client can register a node and have other tenants' \
+                 sandboxes routed to it. Set --node-token (or BURROW_NODE_TOKEN) and give \
+                 joining nodes the same value."
             );
         }
-        (auth.clone(), tokens.first().cloned())
+        auth.clone()
     } else {
-        (
-            burrow_common::auth::TokenAuth::new(node_tokens.clone()),
-            node_tokens.first().cloned(),
-        )
+        burrow_common::auth::TokenAuth::new(node_tokens.clone())
     };
 
     let mut secrets = None;
@@ -1292,6 +1305,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         events: events::EventLog::new(store.clone()),
         store: store.clone(),
         control_plane_hosts: std::sync::Mutex::new(Vec::new()),
+        node_keys: Arc::new(nodeauth::NodeKeys::new(Arc::clone(&data_key))),
         data_key,
         secrets,
         access,
@@ -1299,9 +1313,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
         snapshots: snapshots::SnapshotRegistry::default(),
         volumes: volumes::VolumeRegistry::default(),
         channels: api::NodeChannels::default(),
-        node_key: outbound_node_token
-            .as_deref()
-            .map(burrow_common::nodecall::Key::new),
         node_join: nodeauth::Join {
             token: node_auth,
             is_disabled: args.is_node_join_disabled,
@@ -1345,6 +1356,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
         }
         secs => Some(std::time::Duration::from_secs(secs)),
     };
+    state
+        .node_keys
+        .refresh(state.sandboxes.store())
+        .await
+        .context("reading the nodes' call keys")?;
+    tokio::spawn(refresh_node_keys(Arc::clone(&state)));
     tokio::spawn(reap_dead_nodes(Arc::clone(&state), expiry));
     tokio::spawn(builds::retain_forever(Arc::clone(&state)));
     tokio::spawn(collect::run(Arc::clone(&state)));
@@ -1716,6 +1733,106 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_ne!(rejoined.credential, credential);
+    }
+
+    /// Calls to each node are signed with a key from that node's own
+    /// credential: node A's key is refused by node B, a rotation moves the
+    /// key on, a revocation removes it, and a replica sharing the store signs
+    /// with the same keys.
+    #[tokio::test]
+    async fn calls_to_each_node_are_signed_with_its_own_key() {
+        use burrow_common::{nodecall, nodecred};
+        let (registry, store) = registry().await;
+        let join = |id: &'static str| {
+            let registry = &registry;
+            async move {
+                registry
+                    .register(nodeauth::with_bearer(info(id), "join"))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .credential
+            }
+        };
+        let (a, b) = (join("n1").await, join("n2").await);
+        let now = burrow_common::unix_now_ms();
+        let held_by = |credential: &str| {
+            [nodecall::Key::new(&nodecred::call_key(
+                nodecred::parse(credential).unwrap().secret,
+            ))]
+        };
+        let signed = |keys: &nodeauth::NodeKeys, signer: &str, named: &str| {
+            nodecall::mint(&keys.get(signer).unwrap(), named, now)
+        };
+        let keys = &registry.0.node_keys;
+        assert!(nodecall::verify(&held_by(&a), "n1", &signed(keys, "n1", "n1"), now).is_ok());
+        assert!(nodecall::verify(&held_by(&b), "n2", &signed(keys, "n2", "n2"), now).is_ok());
+        for named in ["n1", "n2"] {
+            assert_eq!(
+                nodecall::verify(&held_by(&b), "n2", &signed(keys, "n1", named), now),
+                Err(nodecall::Refused::Signature)
+            );
+        }
+
+        let replica = nodeauth::test_keys();
+        replica.refresh(&store).await.unwrap();
+        assert!(nodecall::verify(&held_by(&a), "n1", &signed(&replica, "n1", "n1"), now).is_ok());
+
+        let rotated = registry
+            .register(nodeauth::with_bearer(info("n1"), &a))
+            .await
+            .unwrap()
+            .into_inner()
+            .credential;
+        registry
+            .push_events(nodeauth::with_bearer(
+                nodepb::PushEventsRequest::default(),
+                &rotated,
+            ))
+            .await
+            .unwrap();
+        let token = signed(keys, "n1", "n1");
+        assert!(nodecall::verify(&held_by(&rotated), "n1", &token, now).is_ok());
+        assert!(nodecall::verify(&held_by(&a), "n1", &token, now).is_err());
+
+        assert!(store.revoke_node_credential("n1").await.unwrap());
+        replica.refresh(&store).await.unwrap();
+        assert!(replica.get("n1").is_none());
+        assert!(replica.get("n2").is_some());
+    }
+
+    /// With joins off, the join token registers nothing, and a node holding
+    /// its own credential still registers and is still signed for.
+    #[tokio::test]
+    async fn joins_off_refuse_the_join_token_and_keep_existing_nodes() {
+        let (joining, store) = registry().await;
+        let credential = joining
+            .register(nodeauth::with_bearer(info("n1"), "join"))
+            .await
+            .unwrap()
+            .into_inner()
+            .credential;
+        let mut state = crate::api::tests::state(
+            sandboxes::SandboxRegistry::open(Arc::clone(&store))
+                .await
+                .unwrap(),
+        );
+        state.node_join.is_disabled = true;
+        let registry = NodeRegistryService(Arc::new(state));
+        let rogue = registry
+            .register(nodeauth::with_bearer(info("rogue"), "join"))
+            .await
+            .unwrap_err();
+        assert_eq!(rogue.code(), tonic::Code::PermissionDenied);
+        assert!(store.node_credential("rogue").await.unwrap().is_none());
+        assert!(
+            registry
+                .register(nodeauth::with_bearer(info("n1"), &credential))
+                .await
+                .is_ok()
+        );
+        registry.0.node_keys.refresh(&store).await.unwrap();
+        assert!(registry.0.node_keys.get("n1").is_some());
     }
 
     /// A registration with the current credential is handed a replacement,

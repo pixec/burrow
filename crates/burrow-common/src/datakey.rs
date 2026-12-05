@@ -107,7 +107,17 @@ impl ClusterKey {
     }
 
     pub fn derive(&self, kind: Kind, id: &str) -> DataKey {
-        let info = [kind.as_str().as_bytes(), b"\0", id.as_bytes()];
+        self.expand(kind.as_str(), id)
+    }
+
+    /// The key a node's call key is sealed under in the store. Never handed
+    /// to a node.
+    pub fn node_key(&self, node_id: &str) -> DataKey {
+        self.expand("node", node_id)
+    }
+
+    fn expand(&self, kind: &str, id: &str) -> DataKey {
+        let info = [kind.as_bytes(), b"\0", id.as_bytes()];
         let mut out = [0u8; KEY_BYTES];
         self.prk
             .expand(&info, Len)

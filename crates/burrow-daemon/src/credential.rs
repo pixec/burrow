@@ -3,17 +3,24 @@
 //!
 //! The credential is issued at registration and kept in `node.credential`
 //! under the data directory, readable by root alone, so a restart presents
-//! it again rather than joining anew.
+//! it again rather than joining anew. Orchestrator calls to this node are
+//! signed with a key derived from it, so a node with none accepts none.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 const FILE: &str = "node.credential";
 
+/// How long the credential before a rotation still verifies calls: the
+/// orchestrator signs with the old key until the node first presents the new
+/// credential, and every replica has reread the keys well within this.
+const PREVIOUS_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 pub struct Credentials {
     join: Option<String>,
     path: PathBuf,
     own: RwLock<Option<String>>,
+    previous: RwLock<Option<(String, std::time::Instant)>>,
 }
 
 impl Credentials {
@@ -40,6 +47,7 @@ impl Credentials {
             join,
             path,
             own: RwLock::new(own),
+            previous: RwLock::new(None),
         })
     }
 
@@ -64,6 +72,33 @@ impl Credentials {
             .map(|credential| credential.node_id.to_string())
     }
 
+    /// The keys an orchestrator call to this node may be signed with: the
+    /// current credential's, and for [`PREVIOUS_GRACE`] after a rotation
+    /// the one before it.
+    pub fn call_keys(&self) -> Vec<burrow_common::nodecall::Key> {
+        let previous = self
+            .previous
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < PREVIOUS_GRACE)
+            .map(|(credential, _)| credential.clone());
+        self.own
+            .read()
+            .unwrap()
+            .iter()
+            .cloned()
+            .chain(previous)
+            .filter_map(|credential| {
+                burrow_common::nodecred::parse(&credential).map(|parsed| {
+                    burrow_common::nodecall::Key::new(&burrow_common::nodecred::call_key(
+                        parsed.secret,
+                    ))
+                })
+            })
+            .collect()
+    }
+
     /// Keeps `credential` and presents it from now on. It is written before
     /// it is used: the orchestrator retires the one before it on first use.
     pub async fn replace(&self, credential: &str) {
@@ -71,7 +106,11 @@ impl Credentials {
             return;
         }
         match write_private(&self.path, credential).await {
-            Ok(()) => *self.own.write().unwrap() = Some(credential.to_string()),
+            Ok(()) => {
+                let before = self.own.write().unwrap().replace(credential.to_string());
+                *self.previous.write().unwrap() =
+                    before.map(|before| (before, std::time::Instant::now()));
+            }
             Err(err) => tracing::warn!(
                 path = %self.path.display(),
                 %err,
@@ -83,6 +122,7 @@ impl Credentials {
     /// Drops a credential the orchestrator no longer accepts.
     pub async fn forget(&self) {
         *self.own.write().unwrap() = None;
+        *self.previous.write().unwrap() = None;
         let _ = tokio::fs::remove_file(&self.path).await;
     }
 }
@@ -102,6 +142,39 @@ async fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Calls verify only under keys from this node's own credentials: none
+    /// before it has one, and the one before a rotation alongside the new.
+    #[tokio::test]
+    async fn calls_verify_under_the_nodes_own_credentials_only() {
+        use burrow_common::{nodecall, nodecred};
+        let dir = tempfile::tempdir().unwrap();
+        let held = Credentials::load(dir.path(), Some("join".into()), "");
+        assert!(held.call_keys().is_empty());
+        let signed = |secret: &str| {
+            nodecall::mint(
+                &nodecall::Key::new(&nodecred::call_key(secret)),
+                "node_a",
+                burrow_common::unix_now_ms(),
+            )
+        };
+        let accepts = |token: &str| {
+            nodecall::verify(
+                &held.call_keys(),
+                "node_a",
+                token,
+                burrow_common::unix_now_ms(),
+            )
+            .is_ok()
+        };
+        held.replace("bn1.node_a.one").await;
+        assert!(accepts(&signed("one")));
+        assert!(!accepts(&signed("join")));
+        held.replace("bn1.node_a.two").await;
+        assert!(accepts(&signed("two")) && accepts(&signed("one")));
+        held.forget().await;
+        assert!(!accepts(&signed("two")));
+    }
 
     #[tokio::test]
     async fn a_credential_is_kept_private_and_presented_over_the_join_token() {

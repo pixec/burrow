@@ -237,18 +237,18 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 7)]
     pub artifact_retention_days: u32,
     /// Fallback for --node-token, kept so a single-binary dev setup can hand
-    /// one token to everything. A node has no client-facing surface of its
-    /// own, so using the tenant api key here lets a leaked tenant key drive
-    /// this node directly; the node warns at startup when it falls back.
+    /// one token to everything. Using the tenant api key here lets a leaked
+    /// tenant key join a node to the fleet.
     #[arg(long, env = "BURROW_API_KEY", hide_env_values = true)]
     pub api_key: Option<String>,
     #[arg(long, env = "BURROW_API_KEY_FILE")]
     pub api_key_file: Option<PathBuf>,
-    /// The node-facing secret, matching the orchestrator's --node-token.
+    /// The join token, matching the orchestrator's --node-token.
     ///
-    /// Used in both directions: this node accepts orchestrator calls signed
-    /// with it and presents it when registering. Keeping it distinct from
-    /// --api-key is what stops a tenant key registering a node or calling one.
+    /// Presented only to register while this node holds no credential of its
+    /// own. Orchestrator calls to this node are verified with a key derived
+    /// from that credential, never with this token. Keeping it distinct from
+    /// --api-key is what stops a tenant key joining a node.
     #[arg(long, env = "BURROW_NODE_TOKEN", hide_env_values = true)]
     pub node_token: Option<String>,
     #[arg(long, env = "BURROW_NODE_TOKEN_FILE")]
@@ -1963,17 +1963,21 @@ impl tonic::service::Interceptor for OrchestratorAuth {
 }
 
 /// Admits a NodeService call only with a token the orchestrator signed for
-/// this node. No keys admits every call, matching an unset --node-token.
+/// this node under the key of this node's own credential. A node that holds
+/// no credential yet admits none.
 #[derive(Clone)]
 struct NodeCallAuth {
-    keys: Arc<[burrow_common::nodecall::Key]>,
+    credentials: Arc<crate::credential::Credentials>,
     node_id: Arc<Mutex<String>>,
 }
 
 impl tonic::service::Interceptor for NodeCallAuth {
     fn call(&mut self, req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
-        if self.keys.is_empty() {
-            return Ok(req);
+        let keys = self.credentials.call_keys();
+        if keys.is_empty() {
+            return Err(tonic::Status::unavailable(
+                "this node holds no credential yet; it accepts calls once it has registered",
+            ));
         }
         let token = req
             .metadata()
@@ -1982,7 +1986,7 @@ impl tonic::service::Interceptor for NodeCallAuth {
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or_else(|| tonic::Status::unauthenticated("expected a Bearer node call token"))?;
         let node_id = self.node_id.lock().unwrap().clone();
-        burrow_common::nodecall::verify(&self.keys, &node_id, token, burrow_common::unix_now_ms())
+        burrow_common::nodecall::verify(&keys, &node_id, token, burrow_common::unix_now_ms())
             .map_err(|refused| {
                 tracing::warn!(%refused, "refused a node call");
                 tonic::Status::unauthenticated(refused.to_string())
@@ -2586,31 +2590,8 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     }
 
     // A node has no client-facing surface: everything on it is reached over the
-    // node-facing hop from the orchestrator. So one secret guards all of it,
-    // in both directions: the orchestrator signs NodeService calls with it, and
-    // the node registers with it.
-    //
-    // `--api-key` is the fallback only so the single-binary dev setup, where
-    // one token is handed to everything, keeps working. Sharing the client key
-    // here means a leaked tenant key drives nodes directly.
-    let api_tokens =
-        burrow_common::auth::load_tokens(args.api_key.as_deref(), args.api_key_file.as_deref());
-    let node_tokens = burrow_common::auth::load_tokens(
-        args.node_token.as_deref(),
-        args.node_token_file.as_deref(),
-    );
-    let tokens = if node_tokens.is_empty() {
-        if !api_tokens.is_empty() {
-            tracing::warn!(
-                "no --node-token configured: this node's API accepts the client \
-                 api key, so any API client can call it directly. Set --node-token \
-                 (or BURROW_NODE_TOKEN) to the same value the orchestrator uses."
-            );
-        }
-        api_tokens
-    } else {
-        node_tokens
-    };
+    // node-facing hop from the orchestrator, which signs each call with a key
+    // derived from this node's own credential. The join token only joins.
     let api = NodeApi {
         sandboxes: sandboxes.clone(),
         node_id: node_id.clone(),
@@ -2622,18 +2603,9 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         access_sessions: Arc::default(),
     };
     let auth = NodeCallAuth {
-        keys: tokens
-            .iter()
-            .filter(|token| !token.trim().is_empty())
-            .map(|token| burrow_common::nodecall::Key::new(token))
-            .collect(),
+        credentials: Arc::clone(&credentials),
         node_id: Arc::clone(&node_id),
     };
-    if auth.keys.is_empty() {
-        tracing::warn!(
-            "no --node-token or --api-key configured: this node's API is UNAUTHENTICATED"
-        );
-    }
     sandboxes
         .metrics()
         .register(Arc::clone(&node_id), sandboxes.cold_boots());

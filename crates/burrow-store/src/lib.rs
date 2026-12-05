@@ -189,12 +189,14 @@ pub struct EgressFilter {
     pub limit: u32,
 }
 
-/// A node's credential as the store keeps it: digests only.
+/// A node's credential as the store keeps it: digests, and the key calls to
+/// the node are signed with, sealed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeCredentialRow {
     pub digest: Vec<u8>,
     pub pending: Option<Vec<u8>>,
     pub issued_at_ms: i64,
+    pub call_key: Option<Vec<u8>>,
 }
 
 /// An orchestrator's record of where a sandbox lives: every sandbox that
@@ -1467,21 +1469,24 @@ impl Store {
         Ok(rows.into_iter().map(|(record,)| record).collect())
     }
 
-    /// Gives `node_id` a credential, `digest` being its secret's, unless it
-    /// holds one. False when it does.
+    /// Gives `node_id` a credential, `digest` being its secret's and
+    /// `call_key` the sealed key calls to it are signed with, unless it holds
+    /// one. False when it does.
     pub async fn claim_node_credential(
         &self,
         node_id: &str,
         digest: &[u8],
+        call_key: &[u8],
         now_ms: i64,
     ) -> Result<bool> {
         let done = on_pool!(self, pool => sqlx::query(
-            "INSERT INTO node_credentials (node_id, digest, pending, issued_at_ms)
-             VALUES ($1, $2, NULL, $3) ON CONFLICT (node_id) DO NOTHING",
+            "INSERT INTO node_credentials (node_id, digest, pending, issued_at_ms, call_key)
+             VALUES ($1, $2, NULL, $3, $4) ON CONFLICT (node_id) DO NOTHING",
         )
         .bind(node_id)
         .bind(digest)
         .bind(now_ms)
+        .bind(call_key)
         .execute(pool)
         .await
         .map(|done| done.rows_affected()))?;
@@ -1489,19 +1494,51 @@ impl Store {
     }
 
     pub async fn node_credential(&self, node_id: &str) -> Result<Option<NodeCredentialRow>> {
-        let row: Option<(Vec<u8>, Option<Vec<u8>>, i64)> = on_pool!(self, pool => sqlx::query_as(
-            "SELECT digest, pending, issued_at_ms FROM node_credentials WHERE node_id=$1",
+        type Raw = (Vec<u8>, Option<Vec<u8>>, i64, Option<Vec<u8>>);
+        let row: Option<Raw> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT digest, pending, issued_at_ms, call_key FROM node_credentials
+             WHERE node_id=$1",
         )
         .bind(node_id)
         .fetch_optional(pool)
         .await)?;
-        Ok(
-            row.map(|(digest, pending, issued_at_ms)| NodeCredentialRow {
+        Ok(row.map(
+            |(digest, pending, issued_at_ms, call_key)| NodeCredentialRow {
                 digest,
                 pending,
                 issued_at_ms,
-            }),
+                call_key,
+            },
+        ))
+    }
+
+    /// Every node's sealed call key, by node id.
+    pub async fn node_call_keys(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        Ok(on_pool!(self, pool => sqlx::query_as(
+            "SELECT node_id, call_key FROM node_credentials WHERE call_key IS NOT NULL",
         )
+        .fetch_all(pool)
+        .await)?)
+    }
+
+    /// Sets the sealed call key of `node_id`'s credential while it is still
+    /// `digest`. False when it is not.
+    pub async fn set_node_call_key(
+        &self,
+        node_id: &str,
+        digest: &[u8],
+        call_key: &[u8],
+    ) -> Result<bool> {
+        let done = on_pool!(self, pool => sqlx::query(
+            "UPDATE node_credentials SET call_key=$3 WHERE node_id=$1 AND digest=$2",
+        )
+        .bind(node_id)
+        .bind(digest)
+        .bind(call_key)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected()))?;
+        Ok(done == 1)
     }
 
     /// Records `pending` as the credential `node_id` moves to, while its
@@ -1524,21 +1561,24 @@ impl Store {
         Ok(done == 1)
     }
 
-    /// Makes `pending` `node_id`'s credential, dropping the one before it,
-    /// once the node presents it. False when it is no longer pending.
+    /// Makes `pending` `node_id`'s credential, with `call_key` its sealed
+    /// call key, dropping the one before it, once the node presents it.
+    /// False when it is no longer pending.
     pub async fn promote_node_credential(
         &self,
         node_id: &str,
         pending: &[u8],
+        call_key: &[u8],
         now_ms: i64,
     ) -> Result<bool> {
         let done = on_pool!(self, pool => sqlx::query(
-            "UPDATE node_credentials SET digest=$2, pending=NULL, issued_at_ms=$3
+            "UPDATE node_credentials SET digest=$2, pending=NULL, issued_at_ms=$3, call_key=$4
              WHERE node_id=$1 AND pending=$2",
         )
         .bind(node_id)
         .bind(pending)
         .bind(now_ms)
+        .bind(call_key)
         .execute(pool)
         .await
         .map(|done| done.rows_affected()))?;
@@ -4314,8 +4354,18 @@ mod tests {
     async fn a_node_credential_is_claimed_once_and_rotated_on_use() {
         let store = Store::open_in_memory().await.unwrap();
         reporting(&store, "n1").await;
-        assert!(store.claim_node_credential("n1", b"one", 1).await.unwrap());
-        assert!(!store.claim_node_credential("n1", b"evil", 1).await.unwrap());
+        assert!(
+            store
+                .claim_node_credential("n1", b"one", b"k1", 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_node_credential("n1", b"evil", b"k0", 1)
+                .await
+                .unwrap()
+        );
         assert!(
             !store
                 .stage_node_credential("n1", b"evil", b"two")
@@ -4328,15 +4378,19 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert_eq!(
+            store.node_call_keys().await.unwrap(),
+            [("n1".to_string(), b"k1".to_vec())]
+        );
         assert!(
             !store
-                .promote_node_credential("n1", b"one", 2)
+                .promote_node_credential("n1", b"one", b"k0", 2)
                 .await
                 .unwrap()
         );
         assert!(
             store
-                .promote_node_credential("n1", b"two", 2)
+                .promote_node_credential("n1", b"two", b"k2", 2)
                 .await
                 .unwrap()
         );
@@ -4346,7 +4400,14 @@ mod tests {
                 digest: b"two".to_vec(),
                 pending: None,
                 issued_at_ms: 2,
+                call_key: Some(b"k2".to_vec()),
             })
+        );
+        assert!(!store.set_node_call_key("n1", b"one", b"k0").await.unwrap());
+        assert!(store.set_node_call_key("n1", b"two", b"k3").await.unwrap());
+        assert_eq!(
+            store.node_call_keys().await.unwrap(),
+            [("n1".to_string(), b"k3".to_vec())]
         );
         let epoch = store.next_leader_epoch().await.unwrap();
         store
@@ -4355,9 +4416,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(store.node_credential("n1").await.unwrap().is_none());
+        assert!(store.node_call_keys().await.unwrap().is_empty());
         assert!(
             store
-                .claim_node_credential("n1", b"three", 3)
+                .claim_node_credential("n1", b"three", b"k4", 3)
                 .await
                 .unwrap()
         );

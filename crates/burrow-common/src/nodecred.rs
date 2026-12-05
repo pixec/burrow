@@ -38,6 +38,16 @@ pub fn digest(secret: &str) -> Vec<u8> {
     sha2::Sha256::digest(secret.as_bytes()).to_vec()
 }
 
+/// The key orchestrator calls to the node holding `secret` are signed with
+/// ([`crate::nodecall`]).
+pub fn call_key(secret: &str) -> [u8; 32] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    ring::hmac::sign(&key, b"burrow node call v1")
+        .as_ref()
+        .try_into()
+        .expect("HMAC-SHA256 is 32 bytes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
