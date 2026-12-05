@@ -278,14 +278,14 @@ impl SandboxManager {
             )
             .await
             .map_err(|err| Status::failed_precondition(format!("template {template:?}: {err}")))?;
-            let disk = staged_workdir.join(crate::rootdisk::ROOT_DISK);
             self.spares
-                .take(&templates_dir, &template, &disk)
+                .take(
+                    &templates_dir,
+                    &template,
+                    &staged_workdir.join(crate::rootdisk::ROOT_DISK),
+                    super::disk_wanted(guest_os, resources.disk_mib),
+                )
                 .await
-                .map_err(|err| Status::internal(format!("making the root disk: {err}")))?;
-            crate::rootdisk::grow(&disk, resources.disk_mib)
-                .await
-                .map(drop)
         }
         .await;
         if let Err(err) = made {

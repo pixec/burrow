@@ -8,9 +8,10 @@
 //! the guest never sees, so the disk can always be compared with the image it
 //! was cloned from.
 //!
-//! Nothing here reads a guest's filesystem: a disk grows as a file, and the
-//! guest grows its filesystem from inside. A guest controls the bytes on its
-//! disk, so the host kernel never mounts one and no host tool parses one.
+//! The host kernel never mounts a disk. A disk no guest has booted yet, a
+//! clone of its template's image, is filled to its size with `resize2fs`.
+//! Once a guest has run on a disk, it grows as a file and the guest grows its
+//! filesystem from inside.
 
 #![allow(clippy::result_large_err)]
 
@@ -586,20 +587,43 @@ pub fn changed_since(disk: &Path, base: &Path) -> Option<bool> {
     }
 }
 
-/// Disks made ahead of the creates that need them, on a filesystem that
-/// cannot clone: one per template, copied in the background and replaced as
-/// it is taken, so a create renames a disk into place instead of copying the
-/// image on its own critical path.
+/// What a create wants its root disk to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wanted {
+    pub mib: u32,
+    /// An ext4 root, which the host fills to the disk with `resize2fs`.
+    pub is_linux: bool,
+}
+
+/// What a base was made as: from which version of the image, at what size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BaseKey {
+    version: String,
+    mib: u32,
+}
+
+/// Root disks made ahead of the creates that need them, one per template:
+/// the image at the size the last create asked for, its filesystem filled
+/// to it.
+///
+/// A create whose disk a base can serve clones it, or renames it into place
+/// on a filesystem that cannot clone, and its guest boots with nothing left
+/// to grow. One it cannot serve is made as before,
+/// and the base is made again for it in the background. A base serves any
+/// create at least its size, so alternating sizes settle on the smaller.
+///
+/// A base never leaves this node: the image and its digest are untouched, and
+/// a disk cloned from a base differs from the image only in blocks a guest's
+/// own writes would differ in.
 #[derive(Clone)]
 pub struct Spares {
     dir: PathBuf,
-    /// One spare per template, with the version of its image it copies.
-    held: std::sync::Arc<Mutex<HashMap<String, (String, PathBuf)>>>,
+    held: std::sync::Arc<Mutex<HashMap<String, (BaseKey, PathBuf)>>>,
     filling: std::sync::Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl Spares {
-    /// Spares are cheap to make again, so whatever a previous run left is
+    /// Bases are cheap to make again, so whatever a previous run left is
     /// dropped rather than trusted.
     pub fn new(dir: PathBuf) -> Self {
         let _ = std::fs::remove_dir_all(&dir);
@@ -610,73 +634,93 @@ impl Spares {
         }
     }
 
-    /// Makes `dest` a root disk from `template`'s image: a clone where the
-    /// filesystem makes one instantly, else the template's spare.
+    /// Makes `dest` a root disk of `wanted` from `template`'s image.
     pub async fn take(
         &self,
         templates_dir: &Path,
         template: &str,
         dest: &Path,
-    ) -> std::io::Result<()> {
+        wanted: Wanted,
+    ) -> Result<(), Status> {
+        let io = |err: std::io::Error| Status::internal(format!("making the root disk: {err}"));
         let image = templates_dir.join(template).join(IMAGE);
         let dir = dest.parent().unwrap_or(Path::new("."));
-        if is_clonable(&image, dir) && clone(&image, dest).await? == Made::Clone {
-            return Ok(());
-        }
-        let version = image_version(&image)?;
-        let spare = self.held.lock().unwrap().remove(template);
-        let taken = match spare {
-            Some((held, spare)) if held == version => tokio::fs::rename(&spare, dest).await.is_ok(),
-            Some((_, stale)) => {
-                let _ = tokio::fs::remove_file(stale).await;
-                false
+        let version = image_version(&image).map_err(io)?;
+        let held = self.held.lock().unwrap().get(template).cloned();
+        let base = held.filter(|(made, _)| made.version == version && made.mib <= wanted.mib);
+        let (made_mib, refill) = match base {
+            Some((made, base)) if is_clonable(&base, dir) => {
+                clone(&base, dest).await.map_err(io)?;
+                (Some(made.mib), None)
             }
-            None => false,
+            Some((made, base)) if tokio::fs::rename(&base, dest).await.is_ok() => {
+                self.held.lock().unwrap().remove(template);
+                (Some(made.mib), Some(made))
+            }
+            _ => {
+                clone(&image, dest).await.map_err(io)?;
+                let made = BaseKey {
+                    version,
+                    mib: wanted.mib,
+                };
+                (None, Some(made))
+            }
         };
-        if !taken && !tokio::fs::try_exists(dest).await.unwrap_or(false) {
-            clone(&image, dest).await?;
+        if made_mib != Some(wanted.mib) && grow(dest, wanted.mib).await? && wanted.is_linux {
+            fill(dest).await;
         }
-        self.refill(template.to_string(), version, image);
+        if let Some(made) = refill {
+            self.refill(template.to_string(), made, image);
+        }
         Ok(())
     }
 
-    /// Copies a template's image into a spare behind whatever took the last.
-    fn refill(&self, template: String, version: String, image: PathBuf) {
+    /// Makes a template's base behind whatever took or missed the last.
+    fn refill(&self, template: String, made: BaseKey, image: PathBuf) {
         if !self.filling.lock().unwrap().insert(template.clone()) {
             return;
         }
         let spares = self.clone();
         tokio::spawn(async move {
-            let path = spares.dir.join(format!("{template}-{version}.ext4"));
+            let path = spares
+                .dir
+                .join(format!("{template}-{}-{}.ext4", made.version, made.mib));
             let made = async {
                 tokio::fs::create_dir_all(&spares.dir).await?;
                 let temp = path.with_extension("tmp");
                 clone(&image, &temp).await?;
-                tokio::fs::rename(&temp, &path).await
+                if grow(&temp, made.mib)
+                    .await
+                    .map_err(|err| std::io::Error::other(err.message().to_string()))?
+                {
+                    fill(&temp).await;
+                }
+                tokio::fs::rename(&temp, &path).await?;
+                Ok::<_, std::io::Error>(made)
             }
             .await;
             match made {
-                // A template deleted while its spare was copied keeps none.
-                Ok(()) if !tokio::fs::try_exists(&image).await.unwrap_or(false) => {
+                // A template deleted while its base was made keeps none.
+                Ok(_) if !tokio::fs::try_exists(&image).await.unwrap_or(false) => {
                     let _ = tokio::fs::remove_file(&path).await;
                 }
-                Ok(()) => {
+                Ok(made) => {
                     let stale = spares
                         .held
                         .lock()
                         .unwrap()
-                        .insert(template.clone(), (version, path.clone()));
+                        .insert(template.clone(), (made, path.clone()));
                     if let Some((_, stale)) = stale.filter(|(_, stale)| *stale != path) {
                         let _ = tokio::fs::remove_file(stale).await;
                     }
                 }
-                Err(err) => tracing::warn!(spare = template, %err, "could not make a spare disk"),
+                Err(err) => tracing::warn!(base = template, %err, "could not make a base disk"),
             }
             spares.filling.lock().unwrap().remove(&template);
         });
     }
 
-    /// Drops a deleted template's spare.
+    /// Drops a deleted template's base.
     pub async fn forget(&self, template: &str) {
         let spare = self.held.lock().unwrap().remove(template);
         if let Some((_, spare)) = spare {
@@ -685,7 +729,7 @@ impl Spares {
     }
 }
 
-/// Which version of a template's image a spare copies: the file's inode and
+/// Which version of a template's image a base copies: the file's inode and
 /// modification time.
 fn image_version(image: &Path) -> std::io::Result<String> {
     use std::os::unix::fs::MetadataExt as _;
@@ -1070,13 +1114,14 @@ mod tests {
         assert!(!super::is_cross_filesystem((1, 1), &unsupported));
     }
 
-    /// A template keeps one spare: a new version of its image replaces the
-    /// old one, and deleting the template drops it.
+    /// A template keeps one base, which serves a create of its size or more,
+    /// is replaced by a new version of its image, and goes with the template.
     #[tokio::test]
-    async fn a_template_keeps_one_spare_and_loses_it_when_deleted() {
+    async fn a_template_keeps_one_base_and_loses_it_when_deleted() {
         let root = std::env::temp_dir().join(format!("burrow-spares-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let image = root.join("builds/t").join(IMAGE);
+        let builds = root.join("builds");
+        let image = builds.join("t").join(IMAGE);
         std::fs::create_dir_all(image.parent().unwrap()).unwrap();
         let spares = Spares::new(root.join("spares"));
         let filled = |spares: &Spares| {
@@ -1088,11 +1133,23 @@ mod tests {
                 std::fs::read_dir(&spares.dir).map_or(0, |dir| dir.count())
             }
         };
+        let wanted = |mib| Wanted {
+            mib,
+            is_linux: false,
+        };
+        let disk = root.join("disk");
         for bytes in [b"one".as_slice(), b"two"] {
             let _ = std::fs::remove_file(&image);
             std::fs::write(&image, bytes).unwrap();
-            spares.refill("t".into(), image_version(&image).unwrap(), image.clone());
-            assert_eq!(filled(&spares).await, 1);
+            for mib in [1, 2] {
+                spares.take(&builds, "t", &disk, wanted(mib)).await.unwrap();
+                assert_eq!(
+                    std::fs::metadata(&disk).unwrap().len(),
+                    u64::from(mib) * MIB
+                );
+                assert_eq!(&std::fs::read(&disk).unwrap()[..3], bytes);
+                assert_eq!(filled(&spares).await, 1);
+            }
         }
         spares.forget("t").await;
         assert_eq!(filled(&spares).await, 0);

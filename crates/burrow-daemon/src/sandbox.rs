@@ -778,6 +778,14 @@ fn memory_step_mib(guest_os: burrow_vmm::GuestOs) -> u32 {
 /// Why a Windows guest keeps its vCPUs or memory until it boots again.
 const WINDOWS_KEEPS: &str = "a Windows guest gives up neither vCPUs nor memory";
 
+/// The root disk a `guest_os` sandbox of `mib` is made with.
+pub(crate) fn disk_wanted(guest_os: burrow_vmm::GuestOs, mib: u32) -> crate::rootdisk::Wanted {
+    crate::rootdisk::Wanted {
+        mib,
+        is_linux: guest_os == burrow_vmm::GuestOs::Linux,
+    }
+}
+
 /// The virtio-mem region a VM booting with `boot_mib` gets to grow to
 /// `max_mib`: none where its memory cannot change while it runs, and
 /// otherwise rounded up to what both backends size a region in.
@@ -8983,17 +8991,20 @@ impl SandboxManager {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(io(err)),
             _ => {}
         }
-        self.spares
-            .take(&self.config.builds_dir(), sandbox.build(), &disk)
-            .await
-            .map_err(io)?;
         let disk_mib = sandbox
             .record()
             .policy
             .and_then(|policy| policy.resources)
             .unwrap_or_default()
             .disk_mib;
-        crate::rootdisk::grow(&disk, disk_mib).await?;
+        self.spares
+            .take(
+                &self.config.builds_dir(),
+                sandbox.build(),
+                &disk,
+                disk_wanted(sandbox.guest_os(), disk_mib),
+            )
+            .await?;
         let _ = tokio::fs::remove_file(sandbox.workdir.join(crate::warm::PREFETCH_PLAN)).await;
         let _ = tokio::fs::remove_dir_all(self.config.tpm_dir(sandbox.id())).await;
         Ok(())
@@ -10170,16 +10181,14 @@ impl SandboxManager {
                     .map_err(|err| {
                         Status::failed_precondition(format!("template {template:?}: {err}"))
                     })?;
-                    let disk = workdir.join(crate::rootdisk::ROOT_DISK);
                     self.spares
-                        .take(&templates_dir, &template, &disk)
-                        .await
-                        .map_err(|err| Status::internal(format!("making the root disk: {err}")))?;
-                    if crate::rootdisk::grow(&disk, resources.disk_mib).await?
-                        && guest_os == burrow_vmm::GuestOs::Linux
-                    {
-                        crate::rootdisk::fill(&disk).await;
-                    }
+                        .take(
+                            &templates_dir,
+                            &template,
+                            &workdir.join(crate::rootdisk::ROOT_DISK),
+                            disk_wanted(guest_os, resources.disk_mib),
+                        )
+                        .await?;
                 }
                 staged.mark("disk");
                 self.finish_workdir(
