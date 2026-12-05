@@ -77,6 +77,7 @@ def build_template(
     allow_domains: Optional[List[str]] = None,
     systemd: bool = False,
     lessee: str = "",
+    node_labels: Optional[Dict[str, str]] = None,
     on_build_logs: Optional[Callable[[BuildLogEvent], Any]] = None,
     timeout: float = 30 * 60.0,
 ) -> BuiltTemplate:
@@ -127,6 +128,9 @@ def build_template(
         # The build's VM holds a slot on a node leased to this lessee while
         # it runs. A macOS build needs one.
         lessee=lessee,
+        # Labels the node running the build must carry, all of them. The
+        # template it makes is not bound to them.
+        node_labels=node_labels or {},
     )
     result: Optional[BuiltTemplate] = None
     # Builds install packages; minutes, not seconds.

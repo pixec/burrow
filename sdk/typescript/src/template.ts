@@ -56,6 +56,12 @@ export interface BuildOptions extends CallOptions {
    * this lessee while it runs. A macOS build needs one.
    */
   lessee?: string;
+  /**
+   * Labels the node running the build must carry, all of them, matched
+   * exactly. The template it makes is not bound to them: every sandbox
+   * created from it is placed by its own labels.
+   */
+  nodeLabels?: Record<string, string>;
   /** Called for every build log line. */
   onBuildLogs?: (log: BuildLogEvent) => void;
 }
@@ -302,6 +308,7 @@ export class TemplateBuilder {
       kernel: options.kernel ?? "",
       diskMib: options.diskMib ?? 0,
       lessee: options.lessee ?? "",
+      nodeLabels: options.nodeLabels ?? {},
     };
   }
 }

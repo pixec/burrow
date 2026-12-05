@@ -68,3 +68,17 @@ def test_an_image_build_asks_for_a_display():
     request = recorder.requests[0]
     assert request.from_image == "debian:12"
     assert (request.display.width, request.display.height) == (1024, 768)
+
+
+def test_a_build_asks_for_the_labels_its_node_must_carry():
+    recorder = Recorder()
+    build_template(
+        recorder,
+        TemplateBuilder().from_template("node").run_cmd("npm ci"),
+        "app",
+        node_labels={"role": "build"},
+    )
+    assert dict(recorder.requests[0].node_labels) == {"role": "build"}
+    unlabelled = Recorder()
+    build_template(unlabelled, TemplateBuilder().from_template("node"), "app")
+    assert dict(unlabelled.requests[0].node_labels) == {}

@@ -348,11 +348,14 @@ class Templates:
         allow_domains: Optional[List[str]] = None,
         systemd: bool = False,
         lessee: str = "",
+        node_labels: Optional[Dict[str, str]] = None,
         on_build_logs: Optional[Callable[[BuildLogEvent], Any]] = None,
         timeout: float = 30 * 60.0,
     ) -> BuiltTemplate:
         """Builds a template and publishes it under `name`. `lessee` runs the
-        build on a node leased to that lessee, which a macOS build needs."""
+        build on a node leased to that lessee, which a macOS build needs, and
+        `node_labels` on a node carrying every one of those labels. The
+        template is not bound to the build's labels."""
         return build_template(
             self._transport,
             template,
@@ -365,6 +368,7 @@ class Templates:
             allow_domains=allow_domains,
             systemd=systemd,
             lessee=lessee,
+            node_labels=node_labels,
             on_build_logs=on_build_logs,
             timeout=timeout,
         )

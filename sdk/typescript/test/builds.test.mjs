@@ -42,3 +42,9 @@ test("an image build asks for a display", () => {
     .toRequest("desk", {});
   assert.deepEqual([request.fromImage, request.display], ["debian:12", { width: 1024, height: 768 }]);
 });
+
+test("a build asks for the labels its node must carry", () => {
+  const builder = new TemplateBuilder().fromTemplate("node").runCmd("npm ci");
+  assert.deepEqual(builder.toRequest("app", { nodeLabels: { role: "build" } }).nodeLabels, { role: "build" });
+  assert.deepEqual(builder.toRequest("app", {}).nodeLabels, {});
+});
