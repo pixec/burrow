@@ -279,15 +279,17 @@ fn region(region: Option<api::DisplayRegion>) -> Option<burrow_display::Rect> {
 }
 
 fn screenshot(
-    frame: &burrow_display::client::Frame,
+    settled: &crate::display::Settled,
     region: Option<burrow_display::Rect>,
 ) -> Result<api::ScreenshotResponse, Status> {
-    let (png, width, height) =
-        crate::display::screenshot(frame, region).map_err(Status::invalid_argument)?;
+    let (png, width, height) = settled
+        .screenshot(region)
+        .map_err(Status::invalid_argument)?;
     Ok(api::ScreenshotResponse { png, width, height })
 }
 
-/// The size of the screen `viewer` shows, once it shows one.
+/// The size of the screen `viewer` shows, once it shows one, and the
+/// display's preferred mode while the guest has switched its screen off.
 async fn screen_size(
     viewer: &mut crate::display::Viewer,
     sandbox_id: &str,
@@ -296,17 +298,24 @@ async fn screen_size(
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut frame = viewer.frame.clone();
+    let mut is_off = viewer.is_off;
     loop {
         if let Some(frame) = &frame {
             return Ok((frame.mode().width, frame.mode().height));
         }
+        if is_off {
+            return Ok(viewer.preferred);
+        }
         match tokio::time::timeout_at(deadline, viewer.events.recv()).await {
             Err(_) => {
-                return Err(Status::failed_precondition(format!(
-                    "{sandbox_id} shows nothing"
+                return Err(Status::unavailable(format!(
+                    "{sandbox_id}'s display did not answer"
                 )));
             }
-            Ok(Ok(crate::display::Event::Frame(new))) => frame = new,
+            Ok(Ok(crate::display::Event::Frame(new))) => {
+                is_off = new.is_none();
+                frame = new;
+            }
             Ok(Ok(_) | Err(RecvError::Lagged(_))) => {}
             Ok(Err(RecvError::Closed)) => {
                 return Err(Status::unavailable(format!(
@@ -602,10 +611,13 @@ impl Access for AccessApi {
         let settled = crate::display::settle(viewer, Duration::ZERO, Duration::from_secs(10))
             .await
             .map_err(|err| Status::unavailable(format!("{}'s display: {err}", req.sandbox_id)))?;
-        let frame = settled.frame.ok_or_else(|| {
-            Status::failed_precondition(format!("{} shows nothing", req.sandbox_id))
-        })?;
-        screenshot(&frame, region(req.region)).map(Response::new)
+        if !settled.is_quiet {
+            return Err(Status::unavailable(format!(
+                "{}'s display did not answer",
+                req.sandbox_id
+            )));
+        }
+        screenshot(&settled, region(req.region)).map(Response::new)
     }
 
     async fn wait_for_settle(
@@ -636,21 +648,15 @@ impl Access for AccessApi {
             _ = held.session.ended.cancelled() => return Err(revoked()),
         }
         .map_err(|err| Status::unavailable(format!("{}'s display: {err}", req.sandbox_id)))?;
-        let frame = match settled {
-            crate::display::Settled {
-                frame: Some(frame),
-                is_quiet: true,
-            } => frame,
-            _ => {
-                return Err(Status::deadline_exceeded(format!(
-                    "{}'s display did not settle in {} ms",
-                    req.sandbox_id,
-                    timeout.as_millis()
-                )));
-            }
-        };
+        if !settled.is_quiet {
+            return Err(Status::deadline_exceeded(format!(
+                "{}'s display did not settle in {} ms",
+                req.sandbox_id,
+                timeout.as_millis()
+            )));
+        }
         let screenshot = match req.screenshot {
-            true => Some(screenshot(&frame, region)?),
+            true => Some(screenshot(&settled, region)?),
             false => None,
         };
         Ok(Response::new(api::WaitForSettleResponse {
@@ -963,6 +969,15 @@ mod tests {
         let view = claims(&[OP_DISPLAY_VIEW]);
         assert!(permit(&view, "sbx_a", OP_DISPLAY_VIEW).is_ok());
         assert!(permit(&view, "sbx_a", OP_DISPLAY_CONTROL).is_err());
+    }
+
+    #[test]
+    fn a_view_token_opens_a_view_only_display() {
+        assert_eq!(display_op(&claims(&[OP_DISPLAY_VIEW])), OP_DISPLAY_VIEW);
+        assert_eq!(
+            display_op(&claims(&[OP_DISPLAY_VIEW, OP_DISPLAY_CONTROL])),
+            OP_DISPLAY_CONTROL
+        );
     }
 
     #[tokio::test]

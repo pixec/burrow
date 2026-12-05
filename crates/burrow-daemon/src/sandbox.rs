@@ -6755,6 +6755,11 @@ impl SandboxManager {
                 "{id}'s template has no display"
             )));
         }
+        if !sandbox.is_running() {
+            return Err(Status::unavailable(format!(
+                "{id} is not running, so neither is its display"
+            )));
+        }
         Ok(sandbox.workdir.join(burrow_vmm::DISPLAY_UDS))
     }
 

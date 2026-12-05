@@ -1240,6 +1240,40 @@ fn xt_to_key(code: u32) -> Option<u16> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_view_only_session_sends_the_guest_no_input() {
+        use burrow_display::wire::HostMessage;
+        use tokio::io::AsyncWriteExt as _;
+
+        for (access, wanted) in [(Access::View, 0), (Access::Control, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join(burrow_vmm::DISPLAY_UDS);
+            let received = crate::display::tests::fake_device(&socket);
+            let viewer = crate::display::watch(&socket).await.unwrap();
+            let (mut client, server) = tokio::io::duplex(4096);
+            let (out, mut sent) = mpsc::channel(64);
+            tokio::spawn(async move { while sent.recv().await.is_some() {} });
+            tokio::spawn(serve(server, out, viewer, access, "test"));
+            client.write_all(b"RFB 003.008\n").await.unwrap();
+            client.write_all(&[1, 1]).await.unwrap();
+            for down in [1, 0] {
+                client
+                    .write_all(&[4, down, 0, 0, 0, 0, 0, 0x61])
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let inputs = received
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .filter(|message| matches!(message, HostMessage::Input(_)))
+                .count();
+            assert_eq!(inputs, wanted, "{access:?}");
+        }
+    }
+
     #[test]
     fn damage_is_kept_apart_until_there_is_too_much_of_it() {
         let mut dirty = Dirty::default();

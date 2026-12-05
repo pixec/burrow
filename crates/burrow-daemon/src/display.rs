@@ -195,6 +195,8 @@ pub struct Viewer {
     pub events: broadcast::Receiver<Event>,
     /// The frame when the viewer joined; later frames arrive as events.
     pub frame: Option<Arc<Frame>>,
+    /// The guest had switched its screen off when the viewer joined.
+    pub is_off: bool,
     pub cursor: Option<CursorPosition>,
     pub cursor_image: Option<Arc<CursorImage>>,
     /// The display's preferred mode when it was first watched.
@@ -239,6 +241,7 @@ impl Viewer {
 #[derive(Default)]
 struct Current {
     frame: Option<Arc<Frame>>,
+    is_off: bool,
     cursor: Option<CursorPosition>,
     cursor_image: Option<Arc<CursorImage>>,
 }
@@ -321,6 +324,7 @@ fn viewer_of(shared: &Shared, commands: mpsc::Sender<Command>) -> Viewer {
     Viewer {
         events: shared.events.subscribe(),
         frame: current.frame.clone(),
+        is_off: current.is_off,
         cursor: current.cursor,
         cursor_image: current.cursor_image.clone(),
         preferred: shared.preferred,
@@ -364,7 +368,10 @@ async fn relay(
                 };
                 let mut current = shared.current.lock().unwrap();
                 match &event {
-                    Event::Frame(frame) => current.frame = frame.clone(),
+                    Event::Frame(frame) => {
+                        current.frame = frame.clone();
+                        current.is_off = frame.is_none();
+                    }
                     Event::Cursor(position) => current.cursor = Some(*position),
                     Event::CursorImage(image) => current.cursor_image = Some(Arc::clone(image)),
                     Event::Damage(_) => {}
@@ -492,10 +499,7 @@ async fn carry_out(request: Request, displays: &impl Displays) -> anyhow::Result
             let viewer = watch(&socket).await?;
             let settled =
                 settle(viewer, Duration::from_millis(500), Duration::from_secs(10)).await?;
-            let Some(frame) = settled.frame else {
-                anyhow::bail!("{sandbox} shows nothing");
-            };
-            let (png, width, height) = screenshot(&frame, None).map_err(anyhow::Error::msg)?;
+            let (png, width, height) = settled.screenshot(None).map_err(anyhow::Error::msg)?;
             let reply = Reply::Png {
                 width,
                 height,
@@ -529,14 +533,30 @@ async fn carry_out(request: Request, displays: &impl Displays) -> anyhow::Result
 }
 
 /// How a wait for a display to settle ended: the frame it then showed, and
-/// whether it went quiet before the wait ran out.
+/// whether it went quiet before the wait ran out. No frame and quiet is a
+/// guest that switched its screen off, as a desktop does when idle.
 pub struct Settled {
     pub frame: Option<Arc<Frame>>,
     pub is_quiet: bool,
+    /// The display's preferred mode, which a screen switched off is shown at.
+    pub preferred: (u32, u32),
 }
 
-/// Waits for the guest to show a frame and then draw nothing for `quiet`,
-/// counted from the call at the earliest, and `timeout` at most.
+impl Settled {
+    /// What the screen shows, or `region` of it, as a PNG with its width and
+    /// height: black at the preferred mode while the screen is off.
+    pub fn screenshot(&self, region: Option<Rect>) -> Result<(Vec<u8>, u32, u32), String> {
+        match (&self.frame, self.is_quiet) {
+            (Some(frame), _) => screenshot(frame, region),
+            (None, true) => blank(self.preferred, region),
+            (None, false) => Err("the display showed nothing before the wait ran out".into()),
+        }
+    }
+}
+
+/// Waits for the guest to show a frame, or switch its screen off, and then
+/// draw nothing for `quiet`, counted from the call at the earliest, and
+/// `timeout` at most.
 pub async fn settle(
     mut viewer: Viewer,
     quiet: Duration,
@@ -546,29 +566,35 @@ pub async fn settle(
     use tokio::time::Instant;
 
     let deadline = Instant::now() + timeout;
+    let preferred = viewer.preferred;
     let mut frame = viewer.frame.take();
+    let mut is_off = viewer.is_off;
     let mut changed = Instant::now();
     loop {
         let now = Instant::now();
-        if frame.is_some() && now >= changed + quiet {
+        let is_answered = frame.is_some() || is_off;
+        if is_answered && now >= changed + quiet {
             return Ok(Settled {
                 frame,
                 is_quiet: true,
+                preferred,
             });
         }
         if now >= deadline {
             return Ok(Settled {
                 frame,
                 is_quiet: false,
+                preferred,
             });
         }
-        let until = match frame {
-            Some(_) => (changed + quiet).min(deadline),
-            None => deadline,
+        let until = match is_answered {
+            true => (changed + quiet).min(deadline),
+            false => deadline,
         };
         match tokio::time::timeout_at(until, viewer.events.recv()).await {
             Err(_) => {}
             Ok(Ok(Event::Frame(new))) => {
+                is_off = new.is_none();
                 frame = new;
                 changed = Instant::now();
             }
@@ -581,6 +607,29 @@ pub async fn settle(
     }
 }
 
+/// A black screen of `size`, or `region` of it, as a PNG with its width and
+/// height.
+fn blank(size: (u32, u32), region: Option<Rect>) -> Result<(Vec<u8>, u32, u32), String> {
+    let region = region.unwrap_or(Rect::new(0, 0, size.0, size.1));
+    check_region(region, size)?;
+    let rgb = vec![0u8; region.width as usize * region.height as usize * 3];
+    Ok((
+        png(region.width, region.height, &rgb),
+        region.width,
+        region.height,
+    ))
+}
+
+fn check_region(region: Rect, (width, height): (u32, u32)) -> Result<(), String> {
+    if region.is_empty() || !region.fits(width, height) {
+        return Err(format!(
+            "the region {}x{} at {},{} does not lie inside the {width}x{height} display",
+            region.width, region.height, region.x, region.y
+        ));
+    }
+    Ok(())
+}
+
 /// `frame`, or `region` of it, as a PNG with its width and height.
 pub fn screenshot(frame: &Frame, region: Option<Rect>) -> Result<(Vec<u8>, u32, u32), String> {
     let mode = frame.mode();
@@ -591,12 +640,7 @@ pub fn screenshot(frame: &Frame, region: Option<Rect>) -> Result<(Vec<u8>, u32, 
             mode.height,
         ));
     };
-    if region.is_empty() || !region.fits(mode.width, mode.height) {
-        return Err(format!(
-            "the region {}x{} at {},{} does not lie inside the {}x{} display",
-            region.width, region.height, region.x, region.y, mode.width, mode.height
-        ));
-    }
+    check_region(region, (mode.width, mode.height))?;
     let mut raw = Vec::new();
     frame.copy_rect(region, &mut raw);
     let [r, g, b] = mode.format.rgb_offsets();
@@ -855,7 +899,7 @@ fn find_socket(id: &str, data_dir: &Path, chroot_base: &Path) -> anyhow::Result<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -870,7 +914,7 @@ mod tests {
 
     /// A display device that greets each connection and records what the
     /// host sends it, by connection.
-    fn fake_device(socket: &Path) -> Arc<Mutex<Vec<Vec<HostMessage>>>> {
+    pub(crate) fn fake_device(socket: &Path) -> Arc<Mutex<Vec<Vec<HostMessage>>>> {
         use std::io::{Read as _, Write as _};
 
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
@@ -906,6 +950,53 @@ mod tests {
             }
         });
         received
+    }
+
+    #[tokio::test]
+    async fn a_screen_switched_off_settles_and_shows_black() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join(burrow_vmm::DISPLAY_UDS);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello = DeviceMessage::Hello {
+                version: burrow_display::wire::VERSION,
+                width: 1280,
+                height: 800,
+            };
+            stream
+                .write_all(&burrow_display::wire::encode(&hello))
+                .unwrap();
+            stream
+                .write_all(&burrow_display::wire::encode(&DeviceMessage::Disabled))
+                .unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+        });
+
+        let _kept = watch(&socket).await.unwrap();
+        let viewer = watch(&socket).await.unwrap();
+        let settled = settle(viewer, Duration::ZERO, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(settled.frame.is_none());
+        assert!(settled.is_quiet);
+        let (png, width, height) = settled.screenshot(None).unwrap();
+        assert_eq!((width, height), (1280, 800));
+        assert_eq!(&png[16..24], &[0, 0, 5, 0, 0, 0, 3, 32]);
+        assert_eq!(
+            settled.screenshot(Some(Rect::new(0, 0, 64, 32))).unwrap().1,
+            64
+        );
+        assert!(
+            settled
+                .screenshot(Some(Rect::new(1270, 0, 64, 32)))
+                .is_err()
+        );
+
+        let joined = watch(&socket).await.unwrap();
+        assert!(joined.is_off);
     }
 
     #[derive(Clone)]
