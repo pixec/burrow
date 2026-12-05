@@ -189,14 +189,12 @@ pub struct EgressFilter {
     pub limit: u32,
 }
 
-/// A node's credential as the store keeps it: digests, and the key calls to
-/// the node are signed with, sealed.
+/// A node's credential as the store keeps it: its digests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeCredentialRow {
     pub digest: Vec<u8>,
     pub pending: Option<Vec<u8>>,
     pub issued_at_ms: i64,
-    pub call_key: Option<Vec<u8>>,
 }
 
 /// An orchestrator's record of where a sandbox lives: every sandbox that
@@ -529,6 +527,7 @@ pub struct Store {
 
 mod builds;
 mod leases;
+mod migrate_0_1;
 pub use builds::{BUILDING, DROPPED, FAILED, READY};
 pub use builds::{BuildRow, Finished, TagRow, TemplateRow};
 pub use leases::{
@@ -1493,23 +1492,23 @@ impl Store {
         Ok(done == 1)
     }
 
+    /// `node_id`'s credential, if it holds one with a call key.
     pub async fn node_credential(&self, node_id: &str) -> Result<Option<NodeCredentialRow>> {
-        type Raw = (Vec<u8>, Option<Vec<u8>>, i64, Option<Vec<u8>>);
+        type Raw = (Vec<u8>, Option<Vec<u8>>, i64);
         let row: Option<Raw> = on_pool!(self, pool => sqlx::query_as(
-            "SELECT digest, pending, issued_at_ms, call_key FROM node_credentials
-             WHERE node_id=$1",
+            "SELECT digest, pending, issued_at_ms FROM node_credentials
+             WHERE node_id=$1 AND call_key IS NOT NULL",
         )
         .bind(node_id)
         .fetch_optional(pool)
         .await)?;
-        Ok(row.map(
-            |(digest, pending, issued_at_ms, call_key)| NodeCredentialRow {
+        Ok(
+            row.map(|(digest, pending, issued_at_ms)| NodeCredentialRow {
                 digest,
                 pending,
                 issued_at_ms,
-                call_key,
-            },
-        ))
+            }),
+        )
     }
 
     /// Every node's sealed call key, by node id.
@@ -1519,26 +1518,6 @@ impl Store {
         )
         .fetch_all(pool)
         .await)?)
-    }
-
-    /// Sets the sealed call key of `node_id`'s credential while it is still
-    /// `digest`. False when it is not.
-    pub async fn set_node_call_key(
-        &self,
-        node_id: &str,
-        digest: &[u8],
-        call_key: &[u8],
-    ) -> Result<bool> {
-        let done = on_pool!(self, pool => sqlx::query(
-            "UPDATE node_credentials SET call_key=$3 WHERE node_id=$1 AND digest=$2",
-        )
-        .bind(node_id)
-        .bind(digest)
-        .bind(call_key)
-        .execute(pool)
-        .await
-        .map(|done| done.rows_affected()))?;
-        Ok(done == 1)
     }
 
     /// Records `pending` as the credential `node_id` moves to, while its
@@ -4400,14 +4379,11 @@ mod tests {
                 digest: b"two".to_vec(),
                 pending: None,
                 issued_at_ms: 2,
-                call_key: Some(b"k2".to_vec()),
             })
         );
-        assert!(!store.set_node_call_key("n1", b"one", b"k0").await.unwrap());
-        assert!(store.set_node_call_key("n1", b"two", b"k3").await.unwrap());
         assert_eq!(
             store.node_call_keys().await.unwrap(),
-            [("n1".to_string(), b"k3".to_vec())]
+            [("n1".to_string(), b"k2".to_vec())]
         );
         let epoch = store.next_leader_epoch().await.unwrap();
         store

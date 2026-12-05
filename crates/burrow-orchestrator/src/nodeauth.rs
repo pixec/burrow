@@ -87,7 +87,7 @@ impl NodeKeys {
         format!("node-call/{node_id}").into_bytes()
     }
 
-    fn seal(&self, node_id: &str, secret: &str) -> Result<(Key, Vec<u8>), Status> {
+    pub(crate) fn seal(&self, node_id: &str, secret: &str) -> Result<(Key, Vec<u8>), Status> {
         let raw = nodecred::call_key(secret);
         let sealed = self
             .cluster
@@ -105,7 +105,7 @@ impl NodeKeys {
         Ok(Key::new(&raw))
     }
 
-    fn learn(&self, node_id: &str, key: Key) {
+    pub(crate) fn learn(&self, node_id: &str, key: Key) {
         let mut keys = self.keys.write().unwrap();
         self.changes
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -128,7 +128,7 @@ fn bearer(metadata: &MetadataMap) -> Option<&str> {
         .map(str::trim)
 }
 
-fn unavailable(err: burrow_store::StoreError) -> Status {
+pub(crate) fn unavailable(err: burrow_store::StoreError) -> Status {
     Status::unavailable(format!("reading node credentials: {err}"))
 }
 
@@ -152,6 +152,7 @@ pub async fn authenticate(
         )
     })?;
     let node_id = presented.node_id.to_string();
+    crate::migrate_0_1::key_unkeyed_credential(store, keys, &node_id, presented.secret).await?;
     let row = store
         .node_credential(&node_id)
         .await
@@ -164,18 +165,6 @@ pub async fn authenticate(
         })?;
     let digest = nodecred::digest(presented.secret);
     if burrow_common::auth::constant_time_eq(&row.digest, &digest) {
-        // A credential issued before call keys were kept gets its key on
-        // first use.
-        if row.call_key.is_none() {
-            let (key, sealed) = keys.seal(&node_id, presented.secret)?;
-            if store
-                .set_node_call_key(&node_id, &digest, &sealed)
-                .await
-                .map_err(unavailable)?
-            {
-                keys.learn(&node_id, key);
-            }
-        }
         return Ok(Caller {
             node_id,
             digest,
