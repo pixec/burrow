@@ -156,21 +156,12 @@ fn masks(unmasked: &str, is_modular: bool, has_tpm: bool) -> Vec<&'static str> {
 /// each of them would be a first boot: systemd-firstboot, presets applied to
 /// every unit, and units conditioned on it, on every create.
 fn ensure_machine_id() {
-    const PATH: &str = "/etc/machine-id";
-    match std::fs::read_to_string(PATH) {
-        Ok(id) if id.trim() != "uninitialized" => return,
+    match std::fs::read_to_string("/etc/machine-id") {
+        Ok(id) if !matches!(id.trim(), "" | "uninitialized") => return,
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => return,
         _ => {}
     }
-    let mut id = [0u8; 16];
-    if let Err(err) = std::fs::File::open("/dev/urandom")
-        .and_then(|mut random| std::io::Read::read_exact(&mut random, &mut id))
-    {
-        tracing::warn!(%err, "no randomness for a machine ID; systemd will take a first boot");
-        return;
-    }
-    let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
-    if let Err(err) = std::fs::write(PATH, format!("{id}\n")) {
+    if let Err(err) = super::identity::write_machine_id() {
         tracing::warn!(%err, "could not write a machine ID; systemd will take a first boot");
     }
 }

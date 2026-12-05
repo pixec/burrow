@@ -23,9 +23,16 @@ struct RandPoolInfo {
 // RNDADDENTROPY is _IOW('R', 0x03, int[2]): the encoded size is that of the
 // two leading ints, and the kernel reads the variable-length tail itself.
 nix::ioctl_write_ptr!(rnd_add_entropy, b'R', 0x03, [c_int; 2]);
+nix::ioctl_none!(rnd_reseed_crng, b'R', 0x07);
 
-/// Mixes host-supplied entropy into the guest pool *and credits it*, so
-/// `/dev/random` and anything reading it diverge immediately across clones.
+/// Mixes host-supplied entropy into the guest pool, credits it and reseeds
+/// the kernel's generator from it, so `getrandom`, `/dev/urandom` and
+/// `/dev/random` diverge at once across clones.
+///
+/// The reseed is what makes it immediate: a ready generator otherwise draws
+/// on the pool only at its next scheduled reseed, up to a minute later. A
+/// VMGenID device has the kernel reseed on restore by itself; this covers a
+/// hypervisor without one.
 pub fn reseed_rng(entropy: &[u8]) -> anyhow::Result<()> {
     if entropy.is_empty() {
         return Ok(());
@@ -42,6 +49,7 @@ pub fn reseed_rng(entropy: &[u8]) -> anyhow::Result<()> {
     // SAFETY: `pool` outlives the call and matches the layout the kernel reads.
     unsafe {
         rnd_add_entropy(file.as_raw_fd(), (&raw const pool).cast::<[c_int; 2]>())?;
+        rnd_reseed_crng(file.as_raw_fd())?;
     }
     tracing::debug!(bytes = len, "rng reseeded from host entropy");
     Ok(())

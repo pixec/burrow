@@ -201,14 +201,7 @@ pub fn handshake_with_network(
     restored: bool,
     network: Option<burrow_proto::guest::v1::NetworkConfig>,
 ) -> burrow_proto::guest::v1::HandshakeRequest {
-    handshake_full(
-        restored,
-        network,
-        String::new(),
-        Vec::new(),
-        Vec::new(),
-        String::new(),
-    )
+    handshake_full(restored, network, String::new(), Vec::new(), Vec::new(), "")
 }
 
 /// Handshake carrying the inspection CA as well.
@@ -223,7 +216,7 @@ pub fn handshake_full(
     inspection_ca_pem: String,
     extra_trust_bundles: Vec<burrow_proto::guest::v1::TrustBundle>,
     volumes: Vec<burrow_proto::guest::v1::VolumeMount>,
-    hostname: String,
+    sandbox_id: &str,
 ) -> burrow_proto::guest::v1::HandshakeRequest {
     burrow_proto::guest::v1::HandshakeRequest {
         inspection_ca_pem,
@@ -233,8 +226,9 @@ pub fn handshake_full(
         is_restored: restored,
         network,
         volumes,
-        hostname,
+        hostname: hostname(sandbox_id),
         agent_digest: String::new(),
+        sandbox_id: sandbox_id.to_string(),
     }
 }
 

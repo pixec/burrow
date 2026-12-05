@@ -10299,7 +10299,7 @@ impl SandboxManager {
             self.inspection_ca_for(&policy),
             self.trust_bundles_for(&template, &policy).await,
             crate::volume::agent_mounts(&policy.volumes, guest_os),
-            guestconn::hostname(&id),
+            &id,
         );
         let inspected = !request.inspection_ca_pem.is_empty();
         let inspection_root = self.inspection_root_of(&request);
@@ -11762,7 +11762,7 @@ impl SandboxManager {
                 true => Vec::new(),
                 false => crate::volume::agent_mounts(&policy.volumes, guest_os),
             },
-            guestconn::hostname(&id),
+            &id,
         );
         let inspection_root = self.inspection_root_of(&request);
         phases.mark("attach");
@@ -11960,6 +11960,7 @@ impl SandboxManager {
         let policy = record.policy.clone().unwrap_or_default();
         let mut request = guestconn::handshake_request(true);
         request.hostname = guestconn::hostname(id);
+        request.sandbox_id = id.to_string();
         request.network = self
             .guest_network(
                 &sandbox.lease,
@@ -12306,7 +12307,7 @@ impl SandboxManager {
             self.inspection_ca_for(&policy),
             self.trust_bundles_in(&environment, &policy),
             crate::volume::agent_mounts(&policy.volumes, guest_os),
-            guestconn::hostname(id),
+            id,
         );
         let booted = match self.cold_boots.admit(id).await {
             Ok(cold_boot) => {

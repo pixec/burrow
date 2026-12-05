@@ -3,6 +3,7 @@
 //! Runs as PID 1 inside the microVM and serves the node daemon over vsock,
 //! alone or with the template's systemd under it (see [`systemd`]).
 
+mod identity;
 mod init;
 mod netconf;
 pub mod oom;
@@ -245,6 +246,10 @@ pub async fn handshake(
         tracing::error!(%err, "failed to mount volumes");
         return Err(Status::internal(format!("mounting volumes: {err}")));
     }
+    // A clone, a sandbox made from a snapshot or a first boot is another
+    // machine than the one this guest last answered as. After the volumes, so
+    // a restore hook finds them, and before systemd starts on a cold boot.
+    identity::assume(&req.sandbox_id).await;
     // Last, so systemd boots with the guest's clock, name and volumes in
     // place, and because waiting for it can take as long as its boot. A warm
     // snapshot is taken when this returns, so its clones restore with systemd

@@ -474,6 +474,12 @@ message HandshakeRequest {
   // can upgrade it first and systemd always boots under the host's agent.
   // Empty starts it under whatever agent answers.
   string agent_digest = 9;
+  // The sandbox this guest now is. A guest that last answered as another, a
+  // clone of a warm snapshot, a sandbox made from a snapshot or a first boot,
+  // takes an identity of its own before answering: a fresh machine ID and the
+  // template's restore hooks. Empty, as for a warm snapshot's own build,
+  // leaves the identity alone.
+  string sandbox_id = 10;
 }
 
 // Deliberately not burrow.common.v1.VolumeMount: the guest protocol versions

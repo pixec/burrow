@@ -248,6 +248,7 @@ mod probe {
                 volumes: vec![],
                 hostname: String::new(),
                 agent_digest: String::new(),
+                sandbox_id: String::new(),
             })
             .await;
         let digest = match &handshake {

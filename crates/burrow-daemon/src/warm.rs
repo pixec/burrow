@@ -1153,9 +1153,9 @@ async fn exercise_agent(
             trust.ca.clone(),
             trust.bundles.clone(),
             // A warm snapshot is shared by every sandbox restored from it, so
-            // it must not carry any one sandbox's volumes.
+            // it must not carry any one sandbox's volumes, nor its identity.
             Vec::new(),
-            String::new(),
+            "",
         ),
         upgrade,
         agent_timeout,
