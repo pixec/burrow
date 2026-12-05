@@ -420,6 +420,7 @@ impl MicroVm {
             .cgroup()
             .and_then(|cgroup| cgroup.raise_memory(guest_mib));
         let written = async {
+            let mut phases = crate::Phases::start();
             self.api
                 .create_snapshot(&CreateSnapshot {
                     snapshot_type: kind,
@@ -427,11 +428,14 @@ impl MicroVm {
                     mem_file_path: relative.clone(),
                 })
                 .await?;
+            phases.mark("write");
             crate::snapfile::restrict(&self.spec.workdir.join(SNAPSHOT_FILE)).await?;
             let map = match kind {
                 SnapshotType::Diff => self.served_or_extents(&plain)?,
                 SnapshotType::Full => crate::sealed::full_map(&plain)?,
             };
+            let pages = map.count();
+            phases.mark("map");
             let (from, to, sealer) = (
                 plain.clone(),
                 self.spec.workdir.join(mem_file),
@@ -453,6 +457,8 @@ impl MicroVm {
             })
             .await
             .map_err(std::io::Error::other)??;
+            phases.mark("seal");
+            tracing::debug!(vm_id = self.spec.vm_id, ?kind, pages, %phases, "sealed snapshot written");
             Ok::<_, Error>(())
         }
         .await;

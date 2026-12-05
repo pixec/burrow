@@ -980,10 +980,22 @@ fn serve(
         }
     }
 
-    let faulted = handle_faults(&uffd, &regions, &layers, served, stop, blocks.as_mut())?;
+    let mut recorder = Recorder::default();
+    handle_faults(
+        &uffd,
+        &regions,
+        &layers,
+        served,
+        stop,
+        blocks.as_mut(),
+        &mut recorder,
+    )?;
+    if !recorder.is_early_closed {
+        recorder.close_early();
+    }
 
     if let Some(path) = &plan.record_to {
-        let mut offsets: Vec<u64> = faulted.into_iter().collect();
+        let mut offsets = recorder.order;
         offsets.sort_unstable();
         if let Err(err) = write_plan(path, &offsets) {
             tracing::warn!(path = %path.display(), %err, "could not write the prefetch plan");
@@ -1071,6 +1083,53 @@ fn receive_layout(stream: &UnixStream) -> io::Result<(Vec<RegionMapping>, OwnedF
     )))
 }
 
+/// How long after a restore the faults a guest takes are its early working
+/// set: what it reaches for on the way to its first commands.
+pub const EARLY_WINDOW: Duration = Duration::from_secs(5);
+
+/// The pages a VM faulted on, in the order it first did, and what answering
+/// its faults cost.
+#[derive(Default)]
+struct Recorder {
+    order: Vec<u64>,
+    seen: std::collections::HashSet<u64>,
+    faults: u64,
+    serving: Duration,
+    restored_at: Option<Instant>,
+    is_early_closed: bool,
+}
+
+impl Recorder {
+    fn fault(&mut self, offset: u64, took: Duration) {
+        self.faults += 1;
+        self.serving += took;
+        if self.seen.insert(offset) {
+            self.order.push(offset);
+        }
+    }
+
+    fn restored(&mut self) {
+        self.restored_at.get_or_insert_with(Instant::now);
+    }
+
+    /// When the early window closes, while it is open.
+    fn early_deadline(&self) -> Option<Instant> {
+        self.restored_at
+            .filter(|_| !self.is_early_closed)
+            .map(|at| at + EARLY_WINDOW)
+    }
+
+    fn close_early(&mut self) {
+        self.is_early_closed = true;
+        tracing::debug!(
+            faults = self.faults,
+            pages = self.order.len(),
+            serving_us = self.serving.as_micros() as u64,
+            "early working set"
+        );
+    }
+}
+
 /// The fault-serving loop. Returns when Firecracker closes the descriptor.
 fn handle_faults(
     uffd: &OwnedFd,
@@ -1079,13 +1138,20 @@ fn handle_faults(
     served: &Served,
     stop: &Stop,
     mut blocks: Option<&mut Blocks>,
-) -> io::Result<std::collections::BTreeSet<u64>> {
+    recorder: &mut Recorder,
+) -> io::Result<()> {
     let fd = uffd.as_raw_fd();
     let mut buf = [0u8; UFFD_MSG_SIZE];
-    let mut faulted = std::collections::BTreeSet::new();
     loop {
         if stop.is_set() {
-            return Ok(faulted);
+            return Ok(());
+        }
+        if stop.is_restored() {
+            recorder.restored();
+        }
+        let now = Instant::now();
+        if recorder.early_deadline().is_some_and(|at| now >= at) {
+            recorder.close_early();
         }
         // Firecracker makes the descriptor non-blocking, so a bare read spun
         // a host core for as long as the guest ran. Waiting blocks are filled
@@ -1094,7 +1160,15 @@ fn handle_faults(
             && blocks
                 .as_deref()
                 .is_some_and(|blocks| !blocks.waiting.is_empty());
-        if !stop.wait(fd, if is_filling { 0 } else { -1 })? {
+        let timeout = match (is_filling, recorder.early_deadline()) {
+            (true, _) => 0,
+            (false, Some(at)) => {
+                let left = at.saturating_duration_since(now).as_millis();
+                left.clamp(1, libc::c_int::MAX as u128) as libc::c_int
+            }
+            (false, None) => -1,
+        };
+        if !stop.wait(fd, timeout)? {
             if let Some(blocks) = blocks.as_deref_mut()
                 && !stop.is_set()
             {
@@ -1106,14 +1180,14 @@ fn handle_faults(
         let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), UFFD_MSG_SIZE) };
         if read == 0 {
             // Firecracker exited; nothing left to serve.
-            return Ok(faulted);
+            return Ok(());
         }
         if read < 0 {
             let err = io::Error::last_os_error();
             match err.kind() {
                 io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => continue,
                 // The VMM died and took the descriptor with it.
-                _ if err.raw_os_error() == Some(libc::EBADF) => return Ok(faulted),
+                _ if err.raw_os_error() == Some(libc::EBADF) => return Ok(()),
                 _ => return Err(err),
             }
         }
@@ -1128,15 +1202,16 @@ fn handle_faults(
                     )));
                 };
                 let page = address & !(region.page_size as u64 - 1);
-                // Recorded by file offset, because the address a region lands
-                // at is a property of this restore, not of the snapshot.
-                faulted.insert(region.offset_of(page));
+                let began = Instant::now();
                 match blocks.as_deref_mut() {
                     Some(blocks) if region.page_size as u64 == memfile::PAGE => {
                         blocks.serve(fd, region, page, layers, served, stop.is_restored())?
                     }
                     _ => copy_page(fd, region, page, layers, served)?,
                 }
+                // Recorded by file offset, because the address a region lands
+                // at is a property of this restore, not of the snapshot.
+                recorder.fault(region.offset_of(page), began.elapsed());
             }
             Event::Remove { start, end } => {
                 if let Some(region) = regions.iter().find(|r| r.is_in_region(start)) {
@@ -1355,7 +1430,15 @@ mod tests {
         let handler = {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
-                handle_faults(&read, &[], &[], &served, &stop, None).map(drop)
+                handle_faults(
+                    &read,
+                    &[],
+                    &[],
+                    &served,
+                    &stop,
+                    None,
+                    &mut Recorder::default(),
+                )
             })
         };
         std::thread::sleep(Duration::from_millis(50));
@@ -1595,7 +1678,7 @@ mod tests {
             blocks: Option<&mut Blocks>,
             served: &Served,
             guest: impl FnOnce(),
-        ) -> std::collections::BTreeSet<u64> {
+        ) -> std::collections::HashSet<u64> {
             self.serve_restoring(layers, blocks, served, |stop| {
                 stop.restored();
                 guest();
@@ -1609,12 +1692,24 @@ mod tests {
             blocks: Option<&mut Blocks>,
             served: &Served,
             guest: impl FnOnce(&Stop),
-        ) -> std::collections::BTreeSet<u64> {
+        ) -> std::collections::HashSet<u64> {
             let stop = Stop::new().unwrap();
             std::thread::scope(|scope| {
                 let handler = scope.spawn({
                     let stop = &stop;
-                    move || handle_faults(&self.uffd, &self.regions, &layers, served, stop, blocks)
+                    move || {
+                        let mut recorder = Recorder::default();
+                        handle_faults(
+                            &self.uffd,
+                            &self.regions,
+                            &layers,
+                            served,
+                            stop,
+                            blocks,
+                            &mut recorder,
+                        )
+                        .map(|()| recorder.seen)
+                    }
                 });
                 guest(&stop);
                 stop.signal();

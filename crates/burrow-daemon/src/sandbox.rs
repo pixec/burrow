@@ -3270,8 +3270,10 @@ impl RunningSandbox {
         let next = Layout::diff(chain.len());
 
         let paused = std::time::Instant::now();
+        let mut phases = burrow_vmm::Phases::start();
         let result = async {
             vm.pause().await?;
+            phases.mark("pause");
             if diff {
                 vm.snapshot_diff(&next).await
             } else {
@@ -3279,6 +3281,7 @@ impl RunningSandbox {
             }
         }
         .await;
+        phases.mark("snapshot");
 
         if let Err(err) = result {
             // Nothing usable was written; the VM is only paused.
@@ -3297,6 +3300,7 @@ impl RunningSandbox {
                 return Err(Status::internal(format!("capturing a volume: {err}")));
             }
         }
+        phases.mark("capture");
         // While the guest is still paused, so the mark holds no output the
         // snapshot does not.
         self.logs.mark_checkpoint();
@@ -3328,6 +3332,13 @@ impl RunningSandbox {
 
         let resumed = vm.resume().await;
         let paused_for = paused.elapsed();
+        phases.mark("resume");
+        tracing::debug!(
+            sandbox = self.id(),
+            paused_ms = paused_for.as_millis() as u64,
+            %phases,
+            "checkpoint timing"
+        );
         if let Err(err) = resumed {
             let vm = slot.take().expect("the vm was present a moment ago");
             self.forget_agent().await;
@@ -11087,6 +11098,7 @@ impl SandboxManager {
         node_id: String,
         name: String,
     ) -> Result<common::Sandbox, Status> {
+        let began = std::time::Instant::now();
         self.require_settled(source_id)?;
         let source = self.get(source_id).await?;
         if crate::macnode::is_macos(source.guest_os()) {
@@ -11143,7 +11155,12 @@ impl SandboxManager {
         // or forks past [`MAX_MEMORY_CHAIN`]: most children are gone before
         // then, and a flatten now would be a merge and an fsync for nothing.
         self.persist(&sandbox).await;
-        tracing::info!(source = source_id, sandbox = child_id, "sandbox forked");
+        tracing::info!(
+            source = source_id,
+            sandbox = child_id,
+            total_ms = began.elapsed().as_millis() as u64,
+            "sandbox forked"
+        );
         Ok(record)
     }
 
