@@ -283,7 +283,7 @@ impl SandboxManager {
                     &templates_dir,
                     &template,
                     &staged_workdir.join(crate::rootdisk::ROOT_DISK),
-                    super::disk_wanted(guest_os, resources.disk_mib),
+                    super::disk_wanted(old.id(), guest_os, resources.disk_mib),
                 )
                 .await
         }

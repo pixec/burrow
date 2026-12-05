@@ -778,11 +778,16 @@ fn memory_step_mib(guest_os: burrow_vmm::GuestOs) -> u32 {
 /// Why a Windows guest keeps its vCPUs or memory until it boots again.
 const WINDOWS_KEEPS: &str = "a Windows guest gives up neither vCPUs nor memory";
 
-/// The root disk a `guest_os` sandbox of `mib` is made with.
-pub(crate) fn disk_wanted(guest_os: burrow_vmm::GuestOs, mib: u32) -> crate::rootdisk::Wanted {
+/// The root disk sandbox `id` is made with. A build's keeps its image's agent.
+pub(crate) fn disk_wanted(
+    id: &str,
+    guest_os: burrow_vmm::GuestOs,
+    mib: u32,
+) -> crate::rootdisk::Wanted {
     crate::rootdisk::Wanted {
         mib,
         is_linux: guest_os == burrow_vmm::GuestOs::Linux,
+        is_agent_kept: id.starts_with(crate::template::BUILD_SANDBOX_PREFIX),
     }
 }
 
@@ -4236,7 +4241,10 @@ impl SandboxManager {
                 config.share.clone(),
                 &config.data_dir,
             )),
-            spares: crate::rootdisk::Spares::new(config.data_dir.join("spares")),
+            spares: crate::rootdisk::Spares::new(
+                config.data_dir.join("spares"),
+                config.upgrade_for(burrow_vmm::GuestOs::Linux).cloned(),
+            ),
             resizer: Default::default(),
             cold_boots: Arc::new(crate::coldboot::ColdBoots::new(
                 config.cold_boots,
@@ -9002,7 +9010,7 @@ impl SandboxManager {
                 &self.config.builds_dir(),
                 sandbox.build(),
                 &disk,
-                disk_wanted(sandbox.guest_os(), disk_mib),
+                disk_wanted(sandbox.id(), sandbox.guest_os(), disk_mib),
             )
             .await?;
         let _ = tokio::fs::remove_file(sandbox.workdir.join(crate::warm::PREFETCH_PLAN)).await;
@@ -10186,7 +10194,7 @@ impl SandboxManager {
                             &templates_dir,
                             &template,
                             &workdir.join(crate::rootdisk::ROOT_DISK),
-                            disk_wanted(guest_os, resources.disk_mib),
+                            disk_wanted(&id, guest_os, resources.disk_mib),
                         )
                         .await?;
                 }

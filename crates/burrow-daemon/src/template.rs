@@ -174,6 +174,17 @@ pub(crate) async fn read_manifest(
     Some(manifest)
 }
 
+/// The digest of the agent the build in `key` under `builds` was made with,
+/// empty where its manifest does not say.
+pub(crate) async fn baked_agent(builds: &Path, key: &str) -> String {
+    let Ok(bytes) = tokio::fs::read(builds.join(key).join(MANIFEST)).await else {
+        return String::new();
+    };
+    serde_json::from_slice::<burrow_common::build::Manifest>(&bytes)
+        .map(|manifest| manifest.agent)
+        .unwrap_or_default()
+}
+
 /// The manifest of the build in `key` as its bytes, which its digest is
 /// taken of, if this node holds all of it.
 pub(crate) async fn manifest_bytes(data_dir: &Path, key: &str) -> Option<String> {

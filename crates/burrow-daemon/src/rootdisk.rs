@@ -9,9 +9,10 @@
 //! was cloned from.
 //!
 //! The host kernel never mounts a disk. A disk no guest has booted yet, a
-//! clone of its template's image, is filled to its size with `resize2fs`.
-//! Once a guest has run on a disk, it grows as a file and the guest grows its
-//! filesystem from inside.
+//! clone of its template's image, is edited with e2fsprogs: `resize2fs` fills
+//! it to its size and `debugfs` puts the node's agent in it. Once a guest has
+//! run on a disk, it grows as a file and the guest grows its filesystem from
+//! inside.
 
 #![allow(clippy::result_large_err)]
 
@@ -591,24 +592,31 @@ pub fn changed_since(disk: &Path, base: &Path) -> Option<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Wanted {
     pub mib: u32,
-    /// An ext4 root, which the host fills to the disk with `resize2fs`.
+    /// An ext4 root, which the host fills to the disk with `resize2fs`, and
+    /// whose baked agent is replaced with the node's where it differs.
     pub is_linux: bool,
+    /// Keep the image's own agent: a build's disk becomes an image whose
+    /// manifest names the agent it was built on.
+    pub is_agent_kept: bool,
 }
 
-/// What a base was made as: from which version of the image, at what size.
+/// What a base was made as: from which version of the image, at what size,
+/// and whether the node's agent replaced the image's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BaseKey {
     version: String,
     mib: u32,
+    is_agent_installed: bool,
 }
 
 /// Root disks made ahead of the creates that need them, one per template:
 /// the image at the size the last create asked for, its filesystem filled
-/// to it.
+/// to it and, for an image built with another agent than the node's, with
+/// the node's agent in place of its own.
 ///
 /// A create whose disk a base can serve clones it, or renames it into place
 /// on a filesystem that cannot clone, and its guest boots with nothing left
-/// to grow. One it cannot serve is made as before,
+/// to grow and no agent to upload. One it cannot serve is made as before,
 /// and the base is made again for it in the background. A base serves any
 /// create at least its size, so alternating sizes settle on the smaller.
 ///
@@ -618,6 +626,8 @@ struct BaseKey {
 #[derive(Clone)]
 pub struct Spares {
     dir: PathBuf,
+    /// The agent this node boots Linux guests with.
+    agent: Option<crate::guestconn::GuestUpgrade>,
     held: std::sync::Arc<Mutex<HashMap<String, (BaseKey, PathBuf)>>>,
     filling: std::sync::Arc<Mutex<std::collections::HashSet<String>>>,
 }
@@ -625,10 +635,11 @@ pub struct Spares {
 impl Spares {
     /// Bases are cheap to make again, so whatever a previous run left is
     /// dropped rather than trusted.
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(dir: PathBuf, agent: Option<crate::guestconn::GuestUpgrade>) -> Self {
         let _ = std::fs::remove_dir_all(&dir);
         Self {
             dir,
+            agent,
             held: Default::default(),
             filling: Default::default(),
         }
@@ -646,8 +657,18 @@ impl Spares {
         let image = templates_dir.join(template).join(IMAGE);
         let dir = dest.parent().unwrap_or(Path::new("."));
         let version = image_version(&image).map_err(io)?;
+        let is_agent_installed = match &self.agent {
+            Some(agent) if wanted.is_linux && !wanted.is_agent_kept => {
+                crate::template::baked_agent(templates_dir, template).await != agent.digest
+            }
+            _ => false,
+        };
         let held = self.held.lock().unwrap().get(template).cloned();
-        let base = held.filter(|(made, _)| made.version == version && made.mib <= wanted.mib);
+        let base = held.filter(|(made, _)| {
+            made.version == version
+                && made.mib <= wanted.mib
+                && made.is_agent_installed == is_agent_installed
+        });
         let (made_mib, refill) = match base {
             Some((made, base)) if is_clonable(&base, dir) => {
                 clone(&base, dest).await.map_err(io)?;
@@ -662,6 +683,7 @@ impl Spares {
                 let made = BaseKey {
                     version,
                     mib: wanted.mib,
+                    is_agent_installed,
                 };
                 (None, Some(made))
             }
@@ -682,13 +704,28 @@ impl Spares {
         }
         let spares = self.clone();
         tokio::spawn(async move {
-            let path = spares
-                .dir
-                .join(format!("{template}-{}-{}.ext4", made.version, made.mib));
+            let path = spares.dir.join(format!(
+                "{template}-{}-{}{}.ext4",
+                made.version,
+                made.mib,
+                if made.is_agent_installed {
+                    "-agent"
+                } else {
+                    ""
+                }
+            ));
             let made = async {
                 tokio::fs::create_dir_all(&spares.dir).await?;
                 let temp = path.with_extension("tmp");
                 clone(&image, &temp).await?;
+                let mut made = made;
+                if made.is_agent_installed
+                    && let Some(agent) = &spares.agent
+                    && let Err(err) = install_agent(&temp, &agent.path).await
+                {
+                    tracing::warn!(base = template, %err, "could not put the node's agent in a base disk");
+                    made.is_agent_installed = false;
+                }
                 if grow(&temp, made.mib)
                     .await
                     .map_err(|err| std::io::Error::other(err.message().to_string()))?
@@ -726,6 +763,63 @@ impl Spares {
         if let Some((_, spare)) = spare {
             let _ = tokio::fs::remove_file(spare).await;
         }
+    }
+}
+
+/// Replaces `/usr/bin/burrow-guest` in an image no guest has booted with
+/// `agent`, by debugfs, which edits the filesystem without mounting it, and
+/// reads it back to be sure.
+async fn install_agent(image: &Path, agent: &Path) -> std::io::Result<()> {
+    const AT: &str = "/usr/bin/burrow-guest";
+    let debugfs = |args: &[&str], commands: Option<String>| {
+        let mut command = tokio::process::Command::new("debugfs");
+        command
+            .args(args)
+            .arg(image)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        async move {
+            let mut child = command.spawn()?;
+            let mut stdin = child.stdin.take().expect("piped");
+            if let Some(commands) = commands {
+                tokio::io::AsyncWriteExt::write_all(&mut stdin, commands.as_bytes()).await?;
+            }
+            drop(stdin);
+            match child.wait().await? {
+                status if status.success() => Ok(()),
+                status => Err(std::io::Error::other(format!("debugfs {status}"))),
+            }
+        }
+    };
+    // debugfs splits its commands' arguments on whitespace.
+    let argument = |path: &Path| {
+        path.to_str()
+            .filter(|path| !path.contains(char::is_whitespace))
+            .map(str::to_owned)
+            .ok_or_else(|| std::io::Error::other(format!("debugfs cannot name {}", path.display())))
+    };
+    debugfs(
+        &["-w", "-f", "-"],
+        Some(format!(
+            "cd /usr/bin\nrm burrow-guest\nwrite {} burrow-guest\n\
+             sif burrow-guest mode 0100755\nsif burrow-guest uid 0\nsif burrow-guest gid 0\n",
+            argument(agent)?
+        )),
+    )
+    .await?;
+    let back = image.with_extension("agent");
+    let dumped = debugfs(&["-R", &format!("dump {AT} {}", argument(&back)?)], None).await;
+    let same = match dumped {
+        Ok(()) => tokio::fs::read(&back).await? == tokio::fs::read(agent).await?,
+        Err(_) => false,
+    };
+    let _ = tokio::fs::remove_file(&back).await;
+    match same {
+        true => Ok(()),
+        false => Err(std::io::Error::other(format!(
+            "{AT} does not read back as the node's agent"
+        ))),
     }
 }
 
@@ -1123,7 +1217,7 @@ mod tests {
         let builds = root.join("builds");
         let image = builds.join("t").join(IMAGE);
         std::fs::create_dir_all(image.parent().unwrap()).unwrap();
-        let spares = Spares::new(root.join("spares"));
+        let spares = Spares::new(root.join("spares"), None);
         let filled = |spares: &Spares| {
             let spares = spares.clone();
             async move {
@@ -1136,6 +1230,7 @@ mod tests {
         let wanted = |mib| Wanted {
             mib,
             is_linux: false,
+            is_agent_kept: false,
         };
         let disk = root.join("disk");
         for bytes in [b"one".as_slice(), b"two"] {
