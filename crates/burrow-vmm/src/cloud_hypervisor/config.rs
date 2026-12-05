@@ -79,18 +79,25 @@ pub(crate) fn rate_limiter(disk_io: &burrow_common::diskio::DiskIo) -> Value {
     Value::Object(config)
 }
 
-/// The NIC on the sandbox's tap, with checksum and segmentation offload.
+/// The NIC on the sandbox's tap, with checksum and segmentation offload and,
+/// for a Linux guest, a queue pair per vCPU.
 ///
-/// Cloud Hypervisor's API defaults every offload off (its command line
-/// defaults them on), and without them each guest TCP segment crosses the
-/// tap at MTU size with its checksum computed in software: guest to host
-/// TCP ran at 2 to 6 Gbit/s against Firecracker's 30 to 37 on the same
-/// host. The guest negotiates the features at boot and a restore keeps
-/// them, so this applies to VMs booted since.
-fn nic(net: &crate::NetSpec) -> Value {
+/// Cloud Hypervisor's API and command line both default every offload off,
+/// and without them each guest TCP segment crosses the tap at MTU size with
+/// its checksum computed in software: guest to host TCP ran at 2 to 6 Gbit/s
+/// against Firecracker's 30 to 37 on the same host. The guest negotiates the
+/// features at boot and a restore keeps them, so this applies to VMs booted
+/// since.
+///
+/// Each queue pair is served by a VMM thread of its own and the guest
+/// spreads its flows over them, where one pair put every flow on one thread.
+/// The NIC's limiters are shared by its queue pairs (Burrow's build), so its
+/// limits hold whatever the number of pairs.
+fn nic(net: &crate::NetSpec, pairs: u32) -> Value {
     let mut nic = json!({
         "id": NET_ID,
         "tap": net.tap,
+        "num_queues": 2 * pairs,
         "offload_csum": true,
         "offload_tso": true,
         "offload_ufo": true,
@@ -242,7 +249,11 @@ pub(crate) fn vm_config(
         vm["cpus"]["kvm_hyperv"] = json!(true);
     }
     if let Some(net) = &spec.devices.net {
-        vm["net"] = json!([nic(net)]);
+        let pairs = match spec.guest_os {
+            GuestOs::Linux => spec.cpu.vcpus,
+            _ => 1,
+        };
+        vm["net"] = json!([nic(net, pairs)]);
     }
     if spec.devices.is_vsock_enabled {
         vm["vsock"] = json!({ "id": "vsock", "cid": GUEST_CID, "socket": VSOCK_UDS });
@@ -452,6 +463,7 @@ mod tests {
             json!([{
                 "id": "net0",
                 "tap": "bt7",
+                "num_queues": 4,
                 "mac": "06:00:0a:00:00:1e",
                 "offload_csum": true,
                 "offload_tso": true,
@@ -599,6 +611,7 @@ mod tests {
                 .iter()
                 .all(|disk| disk["direct"] == false)
         );
+        assert_eq!(vm["net"][0]["num_queues"], 2);
         assert_eq!(vm["serial"]["file"], "console.pipe");
         assert_eq!(vm["console"]["mode"], "Off");
 

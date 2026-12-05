@@ -159,20 +159,14 @@ pub(crate) fn set_landlock(vm_config: &mut serde_json::Value, is_enabled: bool) 
     }
 }
 
-/// Points a snapshot's NICs at how the restoring VMM gets its taps. Jailed,
-/// it is a descriptor handed over with the restore, which Cloud Hypervisor
-/// applies only to a NIC the config records as descriptor-backed; unjailed,
-/// it is the tap by name, and a NIC recorded with descriptors would wait for
-/// ones that never come.
-pub(crate) fn address_nics(vm_config: &mut serde_json::Value, is_jailed: bool) {
+/// Points a snapshot's NICs at the descriptors handed over with the restore,
+/// which Cloud Hypervisor applies only to a NIC the config records as
+/// descriptor-backed.
+pub(crate) fn address_nics(vm_config: &mut serde_json::Value) {
     let nics = vm_config["net"].as_array_mut().into_iter().flatten();
     for nic in nics.filter_map(serde_json::Value::as_object_mut) {
-        if is_jailed {
-            nic.remove("tap");
-            nic.insert("fds".into(), serde_json::json!([-1]));
-        } else {
-            nic.remove("fds");
-        }
+        nic.remove("tap");
+        nic.insert("fds".into(), serde_json::json!([-1]));
     }
 }
 
@@ -209,11 +203,17 @@ pub fn run_if_helper() {
     }
 }
 
-/// Opens a tap the way Cloud Hypervisor would by name, for it to be handed
-/// the descriptor instead: attaching to a tap needs `CAP_NET_ADMIN`, which
-/// the jailed VMM does not have.
+/// Opens a multi-queue tap the way Cloud Hypervisor would by name, a
+/// descriptor per queue pair, for it to be handed the descriptors instead:
+/// attaching to a tap needs `CAP_NET_ADMIN`, which the jailed VMM does not
+/// have.
 #[cfg(target_os = "linux")]
-pub(crate) fn open_tap(name: &str) -> std::io::Result<std::os::fd::OwnedFd> {
+pub(crate) fn open_tap(name: &str, pairs: usize) -> std::io::Result<Vec<std::os::fd::OwnedFd>> {
+    (0..pairs).map(|_| open_tap_queue(name)).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn open_tap_queue(name: &str) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd as _, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -236,7 +236,8 @@ pub(crate) fn open_tap(name: &str) -> std::io::Result<std::os::fd::OwnedFd> {
         .into();
     let mut req = IfReq {
         name: [0; libc::IFNAMSIZ],
-        flags: (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short,
+        flags: (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR | libc::IFF_MULTI_QUEUE)
+            as libc::c_short,
         _pad: [0; 22],
     };
     req.name[..name.len()].copy_from_slice(name.as_bytes());
@@ -557,22 +558,19 @@ mod tests {
         assert!(vm.get("landlock_rules").is_none());
     }
 
-    /// A snapshot moves between jailed and unjailed VMMs: a warm snapshot
-    /// built before the jail, or a sandbox adopted across nodes.
     #[test]
-    fn a_restored_nic_takes_its_tap_the_way_this_vmm_can() {
-        let by_name =
-            json!({ "net": [{ "id": "net0", "tap": "bt3", "mac": "06:00:0a:00:00:0e" }] });
-        let mut jailed = by_name.clone();
-        address_nics(&mut jailed, true);
+    fn a_restored_nic_takes_its_tap_as_descriptors() {
+        let mut vm = json!({ "net": [{
+            "id": "net0",
+            "tap": "bt3",
+            "mac": "06:00:0a:00:00:0e",
+            "num_queues": 4,
+        }] });
+        address_nics(&mut vm);
         assert_eq!(
-            jailed["net"],
-            json!([{ "id": "net0", "fds": [-1], "mac": "06:00:0a:00:00:0e" }])
+            vm["net"],
+            json!([{ "id": "net0", "fds": [-1], "mac": "06:00:0a:00:00:0e", "num_queues": 4 }])
         );
-        let mut unjailed = jailed.clone();
-        unjailed["net"][0]["tap"] = json!("bt3");
-        address_nics(&mut unjailed, false);
-        assert_eq!(unjailed, by_name);
     }
 
     #[test]

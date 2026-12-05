@@ -889,9 +889,13 @@ pub async fn build_warm_snapshot(
     // A throwaway lease: the address only has to be valid enough for the guest
     // to finish booting, and every clone is re-addressed on resume anyway.
     burrow_net::tap::delete(WARM_TAP).await;
-    let tap = burrow_net::tap::create_named(WARM_TAP, &lease)
-        .await
-        .map_err(|err| Status::internal(format!("warm tap: {err}")))?;
+    let tap = burrow_net::tap::create_named(
+        WARM_TAP,
+        &lease,
+        hypervisor.capabilities().is_tap_multi_queue,
+    )
+    .await
+    .map_err(|err| Status::internal(format!("warm tap: {err}")))?;
 
     // A TPM template's snapshot holds a TPM, made fresh for the build, which
     // every sandbox restored from it starts with a copy of.
@@ -1251,9 +1255,13 @@ async fn profile_restore(
             .map_err(|err| Status::internal(format!("preparing the profiling jail: {err}")))?;
     }
     burrow_net::tap::delete(WARM_TAP).await;
-    let tap = burrow_net::tap::create_named(WARM_TAP, &lease)
-        .await
-        .map_err(|err| Status::internal(format!("profiling tap: {err}")))?;
+    let tap = burrow_net::tap::create_named(
+        WARM_TAP,
+        &lease,
+        hypervisor.capabilities().is_tap_multi_queue,
+    )
+    .await
+    .map_err(|err| Status::internal(format!("profiling tap: {err}")))?;
 
     // The build's own id, not one of its own: under the jailer the chroot is
     // derived from the id, and this VM restores the files that are inside the

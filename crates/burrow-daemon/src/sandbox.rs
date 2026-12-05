@@ -5285,7 +5285,8 @@ impl SandboxManager {
             crate::migrate_0_1::uids::reown(&workdir, owner).await;
         }
         if hypervisor.capabilities().is_tap_networked
-            && let Err(err) = tap::create(&lease).await
+            && let Err(err) =
+                tap::create(&lease, hypervisor.capabilities().is_tap_multi_queue).await
         {
             let reason = format!("its tap {} cannot be created: {err}", row.tap);
             return self.hold(&row, stored, Some(workdir), true, reason).await;
@@ -9983,7 +9984,7 @@ impl SandboxManager {
         // that nothing tears down.
         let tap_timed = timed(async {
             match capabilities.is_tap_networked {
-                true => tap::create(&lease).await,
+                true => tap::create(&lease, capabilities.is_tap_multi_queue).await,
                 false => Ok(String::new()),
             }
         });
@@ -11701,7 +11702,7 @@ impl SandboxManager {
         guard.tap = Some(tap_name.clone()).filter(|name| !name.is_empty());
         let ((staged, stage_ms), (tap, tap_ms), (rules, rules_ms)) = tokio::join!(
             timed(stage),
-            timed(tap::create(&lease)),
+            timed(tap::create(&lease, capabilities.is_tap_multi_queue)),
             timed(self.rule_ahead(ruled))
         );
         phases.mark("stage");
@@ -13980,10 +13981,10 @@ impl SandboxManager {
             }
             Ok::<_, Status>((local, is_tpm))
         };
-        let is_tapped = hypervisor.capabilities().is_tap_networked;
+        let capabilities = hypervisor.capabilities();
         let tapped = async {
-            match is_tapped {
-                true => tap::create(&lease).await,
+            match capabilities.is_tap_networked {
+                true => tap::create(&lease, capabilities.is_tap_multi_queue).await,
                 false => Ok(String::new()),
             }
         };

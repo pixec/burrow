@@ -14,22 +14,24 @@ pub fn tap_name(lease: &Lease) -> String {
     format!("bt{}", lease.block)
 }
 
-/// Creates the tap and gives the host side of the /30 to it.
+/// Creates the tap and gives the host side of the /30 to it. A multi-queue
+/// tap takes a descriptor per queue pair, and only a VMM that opens it with
+/// `IFF_MULTI_QUEUE` can attach to it.
 ///
 /// Any pre-existing device with the same name is removed first: a leftover
 /// from an unclean shutdown would otherwise fail creation and, worse, might
 /// carry stale addressing.
-pub async fn create(lease: &Lease) -> Result<String> {
-    create_named(&tap_name(lease), lease).await
+pub async fn create(lease: &Lease, is_multi_queue: bool) -> Result<String> {
+    create_named(&tap_name(lease), lease, is_multi_queue).await
 }
 
 /// Creates a tap under an explicit name, for interfaces that are not tied to
 /// a sandbox's lease.
 #[cfg(target_os = "linux")]
-pub async fn create_named(name: &str, lease: &Lease) -> Result<String> {
+pub async fn create_named(name: &str, lease: &Lease, is_multi_queue: bool) -> Result<String> {
     let (connection, handle, _) = rtnetlink::new_connection()?;
     let connection = tokio::spawn(connection);
-    let made = linux::configure(&handle, name, lease).await;
+    let made = linux::configure(&handle, name, lease, is_multi_queue).await;
     connection.abort();
     made?;
     tracing::debug!(tap = name, "tap device up");
@@ -37,7 +39,7 @@ pub async fn create_named(name: &str, lease: &Lease) -> Result<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn create_named(_: &str, _: &Lease) -> Result<String> {
+pub async fn create_named(_: &str, _: &Lease, _: bool) -> Result<String> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
 }
 
@@ -79,6 +81,7 @@ mod linux {
     const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
     const IFF_TAP: libc::c_short = 0x0002;
     const IFF_NO_PI: libc::c_short = 0x1000;
+    const IFF_MULTI_QUEUE: libc::c_short = 0x0100;
 
     /// `struct ifreq` with its union read as the flags.
     #[repr(C)]
@@ -113,7 +116,7 @@ mod linux {
     }
 
     /// A persistent tap called `name`, as `ip tuntap add mode tap` makes.
-    fn add_tap(name: &str) -> std::io::Result<()> {
+    fn add_tap(name: &str, is_multi_queue: bool) -> std::io::Result<()> {
         if name.len() >= libc::IFNAMSIZ {
             return Err(std::io::Error::other(format!(
                 "tap name {name} is too long"
@@ -125,7 +128,7 @@ mod linux {
             .open("/dev/net/tun")?;
         let mut request = IfReq {
             name: [0; libc::IFNAMSIZ],
-            flags: IFF_TAP | IFF_NO_PI,
+            flags: IFF_TAP | IFF_NO_PI | if is_multi_queue { IFF_MULTI_QUEUE } else { 0 },
             _union: [0; 22],
         };
         request.name[..name.len()].copy_from_slice(name.as_bytes());
@@ -152,7 +155,12 @@ mod linux {
         }
     }
 
-    pub(super) async fn configure(handle: &Handle, name: &str, lease: &Lease) -> Result<()> {
+    pub(super) async fn configure(
+        handle: &Handle,
+        name: &str,
+        lease: &Lease,
+        is_multi_queue: bool,
+    ) -> Result<()> {
         if let Some(stale) = link_index(handle, name).await {
             let _ = handle.link().del(stale).execute().await;
         }
@@ -160,7 +168,7 @@ mod linux {
         // making one, and a create stages its disk and VMM alongside.
         let owned = name.to_string();
         let index = tokio::task::spawn_blocking(move || {
-            add_tap(&owned)?;
+            add_tap(&owned, is_multi_queue)?;
             // Router advertisements are refused before the interface is up,
             // so the guest never learns an address from anything but us.
             // Burrow assigns both families itself, and a tap that

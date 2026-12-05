@@ -11,12 +11,14 @@
 //! `memory-ranges`), packed into the two files of its [`crate::Layout`]: the
 //! config and device state together as the state half, guest memory as the
 //! other. A restore unpacks them into a directory of their own, points the
-//! config at this sandbox's tap and starts a fresh VMM with `--restore`, which
-//! copies guest memory in from the memory file.
+//! config at this sandbox's tap and restores into a fresh VMM over the API,
+//! which copies guest memory in from the memory file.
 //!
-//! With a [`ChJail`] the VMM runs confined, as [`jail`] describes: it is
-//! handed its tap as a descriptor rather than opening it by name, and a
-//! jailed restore goes through the API for the same reason.
+//! The VMM is handed its tap as descriptors, one per queue pair, rather than
+//! opening it by name, at boot and on a restore alike: a jailed VMM lacks
+//! `CAP_NET_ADMIN`, and Cloud Hypervisor opening a multi-queue tap by name
+//! refuses it to a NIC of one queue pair. With a [`ChJail`] the VMM runs
+//! confined, as [`jail`] describes.
 
 mod config;
 pub mod jail;
@@ -59,7 +61,7 @@ const RESTORE_DIR: &str = "restore.ch";
 /// How long the VMM gets to open its API socket.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(2);
-/// How long a `--restore` gets to load the VM's state: device state and a
+/// How long a restore gets to load the VM's state: device state and a
 /// copy of guest memory, about a second for 512 MiB.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Reads guest memory into anonymous RAM rather than mapping the memory file
@@ -68,10 +70,8 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 /// few hundred MiB of I/O after a resume ended up reading corrupt memory: a
 /// soft lockup in the slab allocator freeing a vsock buffer, the agent gone,
 /// the guest spinning. Copied, guest memory is never reclaimed under it.
-const MEMORY_RESTORE_MODE: &str = "copy";
-/// The same, as the API's `vm.restore` spells it.
 #[cfg(target_os = "linux")]
-const MEMORY_RESTORE_MODE_API: &str = "Copy";
+const MEMORY_RESTORE_MODE: &str = "Copy";
 /// The host port Cloud Hypervisor gives the first host-initiated vsock
 /// connection, and the next one each after it. A fresh VMM starts here again.
 const FIRST_HOST_PORT: u32 = 1 << 30;
@@ -145,24 +145,18 @@ impl ChVm {
         let started = Instant::now();
         mount_scratch(&spec, &config)?;
         let mut vm_config = config::vm_config(&spec, &config, std::env::consts::ARCH)?;
-        // A jailed VMM cannot open a tap, so its NICs are added once it
-        // exists, each with the tap opened here.
-        let nics = match &config.jail {
-            Some(_) => {
-                jail::set_landlock(&mut vm_config, true);
-                vm_config
-                    .as_object_mut()
-                    .and_then(|vm| vm.remove("net"))
-                    .and_then(|nics| nics.as_array().cloned())
-                    .unwrap_or_default()
-            }
-            None => Vec::new(),
-        };
+        jail::set_landlock(&mut vm_config, config.jail.is_some());
+        // NICs are added once the VMM exists, each with its tap opened here.
+        let nics = vm_config
+            .as_object_mut()
+            .and_then(|vm| vm.remove("net"))
+            .and_then(|nics| nics.as_array().cloned())
+            .unwrap_or_default();
         let read_only = jail::absolute_paths(&vm_config);
         if let Some(tpm) = &spec.devices.tpm {
             crate::swtpm::start(tpm, true).await?;
         }
-        let spawned = Self::spawn(&spec, &config, &[], read_only).await;
+        let spawned = Self::spawn(&spec, &config, read_only).await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
         let booted = async {
             vm.api.put("/api/v1/vm.create", &vm_config).await?;
@@ -205,19 +199,10 @@ impl ChVm {
         }
         let source = jail::vmm_workdir(&spec.workdir, config.jail.as_ref())?.join(&restore_dir);
         let source_url = format!("file://{}", source.display());
-        let spawned = match &config.jail {
-            Some(_) => Self::spawn(&spec, &config, &[], read_only).await,
-            None => {
-                let source =
-                    format!("source_url={source_url},memory_restore_mode={MEMORY_RESTORE_MODE}");
-                Self::spawn(&spec, &config, &["--restore", &source], read_only).await
-            }
-        };
+        let spawned = Self::spawn(&spec, &config, read_only).await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
         let loaded = async {
-            if config.jail.is_some() {
-                vm.restore_jailed(&source_url, &vm_config).await?;
-            }
+            vm.restore_with_taps(&source_url, &vm_config).await?;
             vm.wait_until_loaded().await?;
             if spec.devices.console == crate::ConsoleSpec::Interactive {
                 vm.attach_console().await?;
@@ -259,7 +244,6 @@ impl ChVm {
     async fn spawn(
         spec: &MachineSpec,
         config: &CloudHypervisorConfig,
-        extra: &[&str],
         read_only: Vec<PathBuf>,
     ) -> Result<Self> {
         if !config.bin.exists() {
@@ -274,11 +258,7 @@ impl ChVm {
         crate::vsock::track_ports(&spec.workdir.join(VSOCK_UDS), 0);
 
         let api_socket = format!("path={API_SOCK}");
-        let vmm_args: Vec<String> = ["--api-socket", &api_socket]
-            .iter()
-            .chain(extra)
-            .map(|arg| arg.to_string())
-            .collect();
+        let vmm_args: Vec<String> = vec!["--api-socket".into(), api_socket];
         let (program, args): (&Path, Vec<std::ffi::OsString>) = match &config.jail {
             None => (&config.bin, vmm_args.into_iter().map(Into::into).collect()),
             Some(jail) => (
@@ -364,7 +344,7 @@ impl ChVm {
     }
 
     /// Adds a NIC to a VM that exists but has not booted, handing over its
-    /// tap already open.
+    /// tap already open, a descriptor per queue pair.
     #[cfg(target_os = "linux")]
     async fn add_net(&self, mut nic: Value) -> Result<()> {
         use std::os::fd::AsRawFd as _;
@@ -373,30 +353,34 @@ impl ChVm {
             .and_then(|nic| nic.remove("tap"))
             .and_then(|tap| tap.as_str().map(str::to_string))
             .unwrap_or_default();
-        let fd = jail::open_tap(&tap)?;
+        let fds = jail::open_tap(&tap, queue_pairs(&nic))?;
+        let raw: Vec<_> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
         self.api
-            .put_with_fds("/api/v1/vm.add-net", &nic, &[fd.as_raw_fd()])
+            .put_with_fds("/api/v1/vm.add-net", &nic, &raw)
             .await
     }
 
-    /// Restores into a VMM started without `--restore`, handing it the taps
-    /// the unpacked config's NICs name.
+    /// Restores into a fresh VMM, handing it the taps the unpacked config's
+    /// NICs name.
     #[cfg(target_os = "linux")]
-    async fn restore_jailed(&self, source_url: &str, vm_config: &Value) -> Result<()> {
+    async fn restore_with_taps(&self, source_url: &str, vm_config: &Value) -> Result<()> {
         use std::os::fd::AsRawFd as _;
-        let nics: Vec<(String, std::os::fd::OwnedFd)> = taps(vm_config)
+        let nics: Vec<(String, Vec<std::os::fd::OwnedFd>)> = taps(vm_config)
             .into_iter()
-            .map(|(id, tap)| jail::open_tap(&tap).map(|fd| (id, fd)))
+            .map(|(id, tap, pairs)| jail::open_tap(&tap, pairs).map(|fds| (id, fds)))
             .collect::<std::io::Result<_>>()?;
         let body = json!({
             "source_url": source_url,
-            "memory_restore_mode": MEMORY_RESTORE_MODE_API,
+            "memory_restore_mode": MEMORY_RESTORE_MODE,
             "net_fds": nics
                 .iter()
-                .map(|(id, _)| json!({ "id": id, "num_fds": 1 }))
+                .map(|(id, fds)| json!({ "id": id, "num_fds": fds.len() }))
                 .collect::<Vec<_>>(),
         });
-        let fds: Vec<_> = nics.iter().map(|(_, fd)| fd.as_raw_fd()).collect();
+        let fds: Vec<_> = nics
+            .iter()
+            .flat_map(|(_, fds)| fds.iter().map(|fd| fd.as_raw_fd()))
+            .collect();
         self.api
             .put_with_fds("/api/v1/vm.restore", &body, &fds)
             .await
@@ -406,16 +390,16 @@ impl ChVm {
     async fn add_net(&self, _nic: Value) -> Result<()> {
         Err(Error::Unsupported {
             hypervisor: crate::Hypervisor::CloudHypervisor,
-            what: "run jailed off Linux",
+            what: "attach a tap off Linux",
         })
     }
 
     #[cfg(not(target_os = "linux"))]
-    async fn restore_jailed(&self, _source_url: &str, _vm_config: &Value) -> Result<()> {
+    async fn restore_with_taps(&self, _source_url: &str, _vm_config: &Value) -> Result<()> {
         self.add_net(Value::Null).await
     }
 
-    /// Waits for a `--restore` to finish loading. The API answers once the
+    /// Waits for a restore to finish loading. The API answers once the
     /// VMM is up, and reports the VM paused once its state is in.
     async fn wait_until_loaded(&mut self) -> Result<()> {
         wait_until_loaded(&mut self.process, &self.api, RESTORE_TIMEOUT).await
@@ -742,7 +726,7 @@ async fn unpack(
     config::retarget(&mut vm_config, spec)?;
     jail::set_landlock(&mut vm_config, jail.is_some());
     let mut written = vm_config.clone();
-    jail::address_nics(&mut written, jail.is_some());
+    jail::address_nics(&mut written);
     let memory = spec.workdir.join(MEMORY_FILE);
     let is_sealed = crate::sealed::is_sealed(&memory)?;
     if is_sealed && spec.seal.is_none() {
@@ -917,9 +901,9 @@ fn vsock_connections(state: &Value) -> Vec<(u32, u32)> {
         .unwrap_or_default()
 }
 
-/// Each NIC's id and the tap it names.
+/// Each NIC's id, the tap it names and its queue pairs.
 #[cfg(target_os = "linux")]
-fn taps(vm_config: &Value) -> Vec<(String, String)> {
+fn taps(vm_config: &Value) -> Vec<(String, String, usize)> {
     vm_config["net"]
         .as_array()
         .into_iter()
@@ -928,9 +912,19 @@ fn taps(vm_config: &Value) -> Vec<(String, String)> {
             Some((
                 nic["id"].as_str()?.to_string(),
                 nic["tap"].as_str()?.to_string(),
+                queue_pairs(nic),
             ))
         })
         .collect()
+}
+
+/// The queue pairs a NIC's config asks for, each of which takes a descriptor
+/// of its tap.
+#[cfg(target_os = "linux")]
+fn queue_pairs(nic: &Value) -> usize {
+    nic["num_queues"]
+        .as_u64()
+        .map_or(1, |queues| (queues / 2).max(1) as usize)
 }
 
 /// The drives in `vm.counters`: every device that counts read requests.
@@ -1032,10 +1026,9 @@ mod tests {
     /// corrupt memory after a resume and heavy I/O. Both ways of restoring
     /// copy it in.
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_restore_copies_guest_memory_in() {
-        assert_eq!(MEMORY_RESTORE_MODE, "copy");
-        #[cfg(target_os = "linux")]
-        assert_eq!(MEMORY_RESTORE_MODE_API, "Copy");
+        assert_eq!(MEMORY_RESTORE_MODE, "Copy");
     }
 
     #[test]
