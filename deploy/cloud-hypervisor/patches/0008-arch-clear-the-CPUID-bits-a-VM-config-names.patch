@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pixec <noreply@pixec.net>
+Subject: [PATCH 8/8] arch: clear the CPUID bits a VM config names
+
+---
+diff --git a/arch/src/x86_64/mod.rs b/arch/src/x86_64/mod.rs
+--- a/arch/src/x86_64/mod.rs
++++ b/arch/src/x86_64/mod.rs
+@@ -110,8 +110,40 @@
+     pub tdx: bool,
+     pub amx: bool,
+     pub profile: CpuProfile,
++    pub masks: Vec<CpuidMask>,
+ }
+ 
++/// CPUID bits hidden from the guest: each register's set bits are cleared
++/// from the entry for `function` and `index`.
++#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct CpuidMask {
++    pub function: u32,
++    #[serde(default)]
++    pub index: u32,
++    #[serde(default)]
++    pub eax: u32,
++    #[serde(default)]
++    pub ebx: u32,
++    #[serde(default)]
++    pub ecx: u32,
++    #[serde(default)]
++    pub edx: u32,
++}
++
++fn apply_cpuid_masks(cpuid: &mut [CpuIdEntry], masks: &[CpuidMask]) {
++    for mask in masks {
++        for entry in cpuid
++            .iter_mut()
++            .filter(|e| e.function == mask.function && e.index == mask.index)
++        {
++            entry.eax &= !mask.eax;
++            entry.ebx &= !mask.ebx;
++            entry.ecx &= !mask.ecx;
++            entry.edx &= !mask.edx;
++        }
++    }
++}
++
+ #[derive(Debug, Error)]
+ pub enum Error {
+     /// Error writing MP table to memory.
+@@ -774,7 +806,7 @@
+     );
+ 
+     // If we want to apply a CPU profile we need to check that it remains compatible with `cpuid_host`
+-    if is_non_host_profile {
++    let mut cpuid = if is_non_host_profile {
+         CpuidFeatureEntry::check_cpuid_compatibility_with_descriptions(
+             &cpuid_profile,
+             "CPU Profile",
+@@ -782,10 +814,12 @@
+             "Host VM",
+         )
+         .map_err(|_| Error::CpuProfileCpuidIncompatibility)?;
+-        Ok(cpuid_profile)
++        cpuid_profile
+     } else {
+-        Ok(cpuid_host)
+-    }
++        cpuid_host
++    };
++    apply_cpuid_masks(&mut cpuid, &config.masks);
++    Ok(cpuid)
+ }
+ 
+ /// Generates the MSR related updates that are required in order to be compatible with the given CPU profile (if any).
+@@ -1771,6 +1805,34 @@
+     use linux_loader::loader::bootparam::boot_e820_entry;
+ 
+     use super::*;
++
++    #[test]
++    fn cpuid_masks_clear_only_their_entry() {
++        let entry = |function, index| CpuIdEntry {
++            function,
++            index,
++            eax: u32::MAX,
++            ebx: u32::MAX,
++            ecx: u32::MAX,
++            edx: u32::MAX,
++            ..Default::default()
++        };
++        let mut cpuid = vec![entry(7, 0), entry(7, 1), entry(1, 0)];
++        apply_cpuid_masks(
++            &mut cpuid,
++            &[CpuidMask {
++                function: 7,
++                ebx: 1 << 16,
++                edx: 1 << 24,
++                ..Default::default()
++            }],
++        );
++        assert_eq!(cpuid[0].ebx, !(1 << 16));
++        assert_eq!(cpuid[0].edx, !(1 << 24));
++        assert_eq!((cpuid[0].eax, cpuid[0].ecx), (u32::MAX, u32::MAX));
++        assert_eq!(cpuid[1], entry(7, 1));
++        assert_eq!(cpuid[2], entry(1, 0));
++    }
+ 
+     #[test]
+     fn regions_base_addr() {
+diff --git a/vmm/src/cpu.rs b/vmm/src/cpu.rs
+--- a/vmm/src/cpu.rs
++++ b/vmm/src/cpu.rs
+@@ -985,6 +985,7 @@
+                     tdx: tdx_enabled,
+                     amx: config.features.amx,
+                     profile: config.profile,
++                    masks: config.features.cpuid_masks.clone(),
+                 },
+             )
+             .map_err(Error::CommonCpuId)?
+diff --git a/vmm/src/lib.rs b/vmm/src/lib.rs
+--- a/vmm/src/lib.rs
++++ b/vmm/src/lib.rs
+@@ -1732,13 +1732,14 @@
+                 )));
+             }
+ 
+-            let (amx, max_phys_bits, profile, kvm_hyperv) = {
++            let (amx, max_phys_bits, profile, kvm_hyperv, masks) = {
+                 let guard = vm_config.lock().unwrap();
+                 (
+                     guard.cpus.features.amx,
+                     guard.cpus.max_phys_bits,
+                     guard.cpus.profile,
+                     guard.cpus.kvm_hyperv,
++                    guard.cpus.features.cpuid_masks.clone(),
+                 )
+             };
+ 
+@@ -1753,6 +1754,7 @@
+                     tdx: false,
+                     amx,
+                     profile,
++                    masks,
+                 },
+             )
+             .context("Error generating common cpuid")
+@@ -2068,6 +2070,7 @@
+                     tdx: false,
+                     amx: vm_config.cpus.features.amx,
+                     profile: vm_config.cpus.profile,
++                    masks: vm_config.cpus.features.cpuid_masks.clone(),
+                 },
+             )
+             .context("Error generating common cpuid")
+diff --git a/vmm/src/vm_config.rs b/vmm/src/vm_config.rs
+--- a/vmm/src/vm_config.rs
++++ b/vmm/src/vm_config.rs
+@@ -43,6 +43,9 @@
+     #[cfg(target_arch = "x86_64")]
+     #[serde(default)]
+     pub amx: bool,
++    #[cfg(target_arch = "x86_64")]
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub cpuid_masks: Vec<arch::x86_64::CpuidMask>,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
