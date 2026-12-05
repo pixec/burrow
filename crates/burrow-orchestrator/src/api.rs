@@ -2071,6 +2071,18 @@ impl ApiService {
             .sandboxes
             .move_to(&sandbox, from, generation, &target)
             .await?;
+        // Recorded before the target can resume anything, and kept until it
+        // records an upload: a node adopting the sandbox after this one is
+        // written off reads its manifest first, so state older than what it
+        // may have resumed is never restored.
+        let claims = self.0.sandboxes.store();
+        if let Err(err) = claims
+            .set_claim(Kind::Sandbox.as_str(), &sandbox.id, &target)
+            .await
+        {
+            self.0.sandboxes.unplace(sandbox, &target, next).await?;
+            return Err(Status::unavailable(format!("recording the adopt: {err}")));
+        }
         let _admitted = self.0.admission.admit(&target).await;
         let adopted = match client
             .adopt_sandbox(nodepb::NodeAdoptRequest {
@@ -2083,6 +2095,10 @@ impl ApiService {
             Ok(adopted) => adopted.into_inner(),
             Err(err) => {
                 if target_let_go(&err) {
+                    claims
+                        .clear_claim(Kind::Sandbox.as_str(), &sandbox.id, &target)
+                        .await
+                        .map_err(|err| Status::unavailable(format!("dropping the adopt: {err}")))?;
                     self.0.sandboxes.unplace(sandbox, &target, next).await?;
                 } else {
                     if let Some(placed) = placed {

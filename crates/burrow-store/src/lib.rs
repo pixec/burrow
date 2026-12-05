@@ -1418,7 +1418,8 @@ impl Store {
     ) -> Result<()> {
         on_pool!(self, pool => sqlx::query(
             "INSERT INTO stored_on (kind, id, node_id, record) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (kind, id) DO UPDATE SET node_id=excluded.node_id, record=excluded.record",
+             ON CONFLICT (kind, id) DO UPDATE SET node_id=excluded.node_id, record=excluded.record,
+                claim_nodes=''",
         )
         .bind(kind)
         .bind(id)
@@ -1462,6 +1463,54 @@ impl Store {
         .fetch_optional(pool)
         .await)?;
         Ok(row.map(|(node,)| node))
+    }
+
+    /// Adds `node_id` to the nodes `kind` `id` was handed to for an adopt.
+    pub async fn set_claim(&self, kind: &str, id: &str, node_id: &str) -> Result<()> {
+        let (_, mut claims) = self.stored_and_claims(kind, id).await?;
+        if !claims.iter().any(|claim| claim == node_id) {
+            claims.push(node_id.to_string());
+        }
+        self.write_claims(kind, id, &claims).await
+    }
+
+    /// Drops `node_id`'s claim on `kind` `id`, for an adopt it let go of.
+    pub async fn clear_claim(&self, kind: &str, id: &str, node_id: &str) -> Result<()> {
+        let (_, mut claims) = self.stored_and_claims(kind, id).await?;
+        claims.retain(|claim| claim != node_id);
+        self.write_claims(kind, id, &claims).await
+    }
+
+    async fn write_claims(&self, kind: &str, id: &str, claims: &[String]) -> Result<()> {
+        on_pool!(self, pool => sqlx::query(
+            "INSERT INTO stored_on (kind, id, node_id, record, claim_nodes) VALUES ($1, $2, '', $3, $4)
+             ON CONFLICT (kind, id) DO UPDATE SET claim_nodes=excluded.claim_nodes",
+        )
+        .bind(kind)
+        .bind(id)
+        .bind(Vec::<u8>::new())
+        .bind(claims.join(" "))
+        .execute(pool)
+        .await
+        .map(drop))?;
+        Ok(())
+    }
+
+    /// The node whose prefix holds `kind` `id`'s stored state, empty for
+    /// none, and the nodes it was handed to for an adopt since.
+    pub async fn stored_and_claims(&self, kind: &str, id: &str) -> Result<(String, Vec<String>)> {
+        let row: Option<(String, String)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT node_id, claim_nodes FROM stored_on WHERE kind=$1 AND id=$2",
+        )
+        .bind(kind)
+        .bind(id)
+        .fetch_optional(pool)
+        .await)?;
+        let (node, claims) = row.unwrap_or_default();
+        Ok((
+            node,
+            claims.split_whitespace().map(str::to_string).collect(),
+        ))
     }
 
     /// Every `kind` stored, as `(id, node, record)`.
@@ -4624,6 +4673,37 @@ mod tests {
         store.remove_placement("child").await.unwrap();
         assert_eq!(store.prune_key_lineage().await.unwrap(), 2);
         assert!(store.key_lineage("child").await.unwrap().is_empty());
+    }
+
+    /// Every claim outlives a write-off of the node that made it. A node
+    /// letting its adopt go drops its own, and an upload recorded drops
+    /// them all, being newer than anything a claimant could have run.
+    #[tokio::test]
+    async fn claims_last_until_an_upload_is_recorded() {
+        let store = Store::open_in_memory().await.unwrap();
+        store.record_stored("sandbox", "s", "a", &[]).await.unwrap();
+        store.set_claim("sandbox", "s", "b").await.unwrap();
+        store.set_claim("sandbox", "s", "c").await.unwrap();
+        store.set_claim("sandbox", "s", "b").await.unwrap();
+        assert_eq!(
+            store.stored_and_claims("sandbox", "s").await.unwrap(),
+            ("a".into(), vec!["b".into(), "c".into()])
+        );
+        store.clear_claim("sandbox", "s", "c").await.unwrap();
+        assert_eq!(
+            store.stored_and_claims("sandbox", "s").await.unwrap().1,
+            ["b"]
+        );
+        store.record_stored("sandbox", "s", "b", &[]).await.unwrap();
+        assert_eq!(
+            store.stored_and_claims("sandbox", "s").await.unwrap(),
+            ("b".into(), Vec::new())
+        );
+        store.set_claim("sandbox", "t", "c").await.unwrap();
+        assert_eq!(
+            store.stored_and_claims("sandbox", "t").await.unwrap(),
+            (String::new(), vec!["c".into()])
+        );
     }
 
     #[tokio::test]

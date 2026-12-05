@@ -735,30 +735,45 @@ impl NodeRegistry for NodeRegistryService {
                 kind.as_str()
             )));
         }
-        let owner = self
+        let (stored, claimants) = self
             .0
             .sandboxes
             .store()
-            .stored_on(kind.as_str(), &id)
+            .stored_and_claims(kind.as_str(), &id)
             .await
             .map_err(|err| Status::unavailable(format!("reading where it is stored: {err}")))?;
-        let owner = owner.filter(|owner| !owner.is_empty());
-        if owner.as_deref() == Some(node_id.as_str()) {
+        let owner = (!stored.is_empty()).then_some(stored);
+        let reading = match req.claimant.is_empty() {
+            true => owner.clone(),
+            false if claimants.contains(&req.claimant) => Some(req.claimant.clone()),
+            false => {
+                return Err(Status::permission_denied(format!(
+                    "node {} holds no claim on {} {id}",
+                    req.claimant,
+                    kind.as_str()
+                )));
+            }
+        };
+        if reading.as_deref() == Some(node_id.as_str()) {
             return Ok(Response::new(nodepb::GrantReadsResponse {
                 owner_node_id: node_id,
+                claimant_node_ids: claimants,
                 ..Default::default()
             }));
         }
         let mut urls = Vec::with_capacity(req.keys.len());
         for key in &req.keys {
-            if !objstore::grantable(kind, &id, key) {
+            let is_granted = (req.claimant.is_empty()
+                || key.starts_with(&objstore::object_dir(kind, &id)))
+                && objstore::grantable(kind, &id, key);
+            if !is_granted {
                 return Err(Status::permission_denied(format!(
                     "{key:?} is not part of {} {id}'s stored state",
                     kind.as_str()
                 )));
             }
-            let path = match &owner {
-                Some(owner) => format!("{}{key}", objstore::node_root(owner)),
+            let path = match &reading {
+                Some(node) => format!("{}{key}", objstore::node_root(node)),
                 None => migrate_0_1::legacy_key(key),
             };
             urls.push(fleet.presign(&path).await?);
@@ -767,14 +782,16 @@ impl NodeRegistry for NodeRegistryService {
             node_id,
             kind = kind.as_str(),
             id,
-            owner = owner.as_deref().unwrap_or_default(),
+            from = reading.as_deref().unwrap_or_default(),
+            claimants = claimants.join(" "),
             keys = urls.len(),
             "granted reads"
         );
         Ok(Response::new(nodepb::GrantReadsResponse {
-            owner_node_id: owner.unwrap_or_default(),
+            owner_node_id: reading.unwrap_or_default(),
             urls,
             expires_at_unix_ms: burrow_common::unix_now_ms() + fleet.ttl().as_millis() as i64,
+            claimant_node_ids: claimants,
         }))
     }
 

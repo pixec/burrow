@@ -290,16 +290,21 @@ impl DataKeys {
     }
 
     /// Signed reads of `keys` of `kind` `id`'s stored state from the node
-    /// holding it, or `None` when this node holds it.
+    /// holding it or, when `claimant` names one, from a node it was handed
+    /// to for an adopt.
     pub async fn grant_reads(
         &self,
         kind: Kind,
         id: &str,
         keys: &[String],
-    ) -> Result<Option<crate::objstore::Grant>, Status> {
+        claimant: &str,
+    ) -> Result<crate::objstore::Grant, Status> {
         #[cfg(test)]
         if let Source::Local(_) = &self.source {
-            return Ok(None);
+            return Ok(crate::objstore::Grant {
+                is_own: true,
+                ..Default::default()
+            });
         }
         use burrow_proto::node::v1 as nodepb;
         let (mut client, node_id) = self.client().await?;
@@ -311,6 +316,7 @@ impl DataKeys {
                     id: id.to_string(),
                 }),
                 keys: keys.to_vec(),
+                claimant: claimant.to_string(),
             })
             .await
             .map_err(|err| {
@@ -328,19 +334,19 @@ impl DataKeys {
                 )
             })?
             .into_inner();
-        if response.owner_node_id == node_id {
-            return Ok(None);
-        }
-        if response.urls.len() != keys.len() {
+        let is_own = response.owner_node_id == node_id;
+        if !is_own && response.urls.len() != keys.len() {
             return Err(Status::internal(
                 "the orchestrator signed other reads than were asked for",
             ));
         }
-        Ok(Some(crate::objstore::Grant {
+        Ok(crate::objstore::Grant {
+            is_own,
             owner: response.owner_node_id,
+            claimants: response.claimant_node_ids,
             urls: response.urls,
             expires_at_ms: response.expires_at_unix_ms,
-        }))
+        })
     }
 
     /// Tells the orchestrator this node's prefix holds `kind` `id`'s latest

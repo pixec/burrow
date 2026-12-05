@@ -712,6 +712,24 @@ pub async fn write_held(
     }
 }
 
+/// Refuses to restore `stored` when `claimant`, the manifest of a node the
+/// sandbox was handed to for an adopt since, was written at a newer
+/// placement: that node claimed the sandbox, so it may have resumed it, and
+/// the stored state is older than what the guest went on to do.
+pub fn refuse_superseded(stored: &Manifest, claimant: Option<&Manifest>) -> Result<(), Status> {
+    match claimant {
+        Some(claimed) if claimed.placement > stored.placement => {
+            Err(Status::failed_precondition(format!(
+                "sandbox {} was taken up by node {} at placement {} after its state was stored at \
+                 placement {}, and may have run there since; what the object store holds is from \
+                 before that, and is not resumed in its place",
+                stored.id, claimed.node_id, claimed.placement, stored.placement
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Claims a sandbox read from `source` as `claimed`, in this node's own
 /// manifest. Conditional on the version read when `source` is this node's
 /// own prefix; otherwise on whatever this node's prefix holds for it, which
@@ -1491,6 +1509,34 @@ pub async fn collect_garbage(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A node handed the sandbox for an adopt claims it and may resume it
+    /// before anything is recorded. Once it is written off, a node adopting
+    /// from the stored state must refuse: the claim is newer.
+    #[test]
+    fn a_claim_newer_than_the_stored_state_is_never_passed_over() {
+        let stored = Manifest {
+            placement: 3,
+            ..manifest("node-a", STATE_SUSPENDED)
+        };
+        let claimed = Manifest {
+            placement: 4,
+            ..manifest("node-b", STATE_RUNNING)
+        };
+        let refused = refuse_superseded(&stored, Some(&claimed)).unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refused.message().contains("node-b"),
+            "{}",
+            refused.message()
+        );
+        assert!(refuse_superseded(&stored, None).is_ok());
+        let released = Manifest {
+            placement: 3,
+            ..manifest("node-a", STATE_SUSPENDED)
+        };
+        assert!(refuse_superseded(&stored, Some(&released)).is_ok());
+    }
 
     pub(crate) fn manifest(node_id: &str, state: &str) -> Manifest {
         Manifest {

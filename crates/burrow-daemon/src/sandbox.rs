@@ -13677,6 +13677,16 @@ impl SandboxManager {
                 Status::not_found(format!("sandbox {id} has no state in the object store"))
             })?;
         let manifest = &held.manifest;
+        for claimant in store
+            .for_claimants(burrow_common::datakey::Kind::Sandbox, &id)
+            .await?
+        {
+            let claimed = crate::durable::read_manifest(&claimant, &id).await?;
+            crate::durable::refuse_superseded(
+                manifest,
+                claimed.as_ref().map(|held| &held.manifest),
+            )?;
+        }
         if manifest.placement > generation {
             return Err(Status::aborted(format!(
                 "sandbox {id} was placed again since, at generation {}; this adopt at {generation} \

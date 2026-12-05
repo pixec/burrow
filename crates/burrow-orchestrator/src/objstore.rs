@@ -68,11 +68,7 @@ pub fn node_root(node: &str) -> String {
 /// a chunk, blob or image, which are named by their content and so only by
 /// whoever has read an index or manifest naming them.
 pub fn grantable(kind: Kind, id: &str, key: &str) -> bool {
-    let dir = match kind {
-        Kind::Sandbox => format!("sandboxes/{id}/"),
-        Kind::Snapshot => format!("snapshots/{id}/"),
-        Kind::Volume => format!("volumes/{id}/"),
-    };
+    let dir = object_dir(kind, id);
     let is_clean = !id.is_empty()
         && !id.contains('/')
         && !key.starts_with('/')
@@ -84,6 +80,15 @@ pub fn grantable(kind: Kind, id: &str, key: &str) -> bool {
             || key.starts_with(burrow_common::caibx::CHUNK_STORE)
             || key.starts_with(BLOBS)
             || key.starts_with(IMAGES))
+}
+
+/// The directory `kind` `id`'s own objects are under in a node's prefix.
+pub fn object_dir(kind: Kind, id: &str) -> String {
+    match kind {
+        Kind::Sandbox => format!("sandboxes/{id}/"),
+        Kind::Snapshot => format!("snapshots/{id}/"),
+        Kind::Volume => format!("volumes/{id}/"),
+    }
 }
 
 impl FleetStore {

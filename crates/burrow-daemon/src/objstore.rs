@@ -103,6 +103,8 @@ pub struct Grants {
     /// The node whose prefix holds them, empty for the layout before node
     /// prefixes.
     owner: String,
+    /// Reads of this claimant's manifest rather than the owner's state.
+    claimant: String,
     urls: std::sync::Mutex<HashMap<String, (String, i64)>>,
 }
 
@@ -143,16 +145,9 @@ impl Grants {
 
     async fn fetch(&self, keys: Vec<String>) -> Result<(), Status> {
         let grant = crate::keys::installed()
-            .grant_reads(self.kind, &self.id, &keys)
-            .await?
-            .ok_or_else(|| {
-                Status::aborted(format!(
-                    "{} {} is now stored on this node",
-                    self.kind.as_str(),
-                    self.id
-                ))
-            })?;
-        if grant.owner != self.owner {
+            .grant_reads(self.kind, &self.id, &keys, &self.claimant)
+            .await?;
+        if grant.is_own || grant.owner != self.owner {
             return Err(Status::aborted(format!(
                 "{} {} is now stored on node {:?}, not {:?}",
                 self.kind.as_str(),
@@ -193,10 +188,14 @@ impl Grants {
     }
 }
 
-/// A grant the orchestrator gave: the node holding the object, a URL per
-/// key asked for, and when they lapse.
+/// A grant the orchestrator gave: whether this node itself holds what was
+/// asked about, the node that does, the nodes it was handed to for an adopt
+/// since, a URL per key asked for, and when they lapse.
+#[derive(Default)]
 pub struct Grant {
+    pub is_own: bool,
     pub owner: String,
+    pub claimants: Vec<String>,
     pub urls: Vec<String>,
     pub expires_at_ms: i64,
 }
@@ -461,19 +460,55 @@ impl ObjectStore {
         kind: burrow_common::datakey::Kind,
         id: &str,
     ) -> Result<Self, Status> {
-        let Some(grant) = crate::keys::installed().grant_reads(kind, id, &[]).await? else {
-            return Ok(self.clone());
-        };
-        Ok(Self {
+        let grant = crate::keys::installed()
+            .grant_reads(kind, id, &[], "")
+            .await?;
+        Ok(match grant.is_own {
+            true => self.clone(),
+            false => self.granted(kind, id, grant.owner, String::new()),
+        })
+    }
+
+    /// Handles reading the manifests of the nodes `kind` `id` was handed to
+    /// for an adopt since its stored state was last recorded, this node's
+    /// own prefix among them. Any of them may have resumed it, so what they
+    /// wrote outranks the stored state.
+    pub async fn for_claimants(
+        &self,
+        kind: burrow_common::datakey::Kind,
+        id: &str,
+    ) -> Result<Vec<Self>, Status> {
+        let grant = crate::keys::installed()
+            .grant_reads(kind, id, &[], "")
+            .await?;
+        Ok(grant
+            .claimants
+            .into_iter()
+            .map(|claimant| match claimant == self.node {
+                true => self.clone(),
+                false => self.granted(kind, id, claimant.clone(), claimant),
+            })
+            .collect())
+    }
+
+    fn granted(
+        &self,
+        kind: burrow_common::datakey::Kind,
+        id: &str,
+        owner: String,
+        claimant: String,
+    ) -> Self {
+        Self {
             grants: Some(Arc::new(Grants {
                 kind,
                 id: id.to_string(),
-                owner: grant.owner,
+                owner,
+                claimant,
                 urls: Default::default(),
             })),
             is_read_only: true,
             ..self.clone()
-        })
+        }
     }
 
     /// Readies reads of `keys` through another node's grant in batches, so

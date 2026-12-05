@@ -36,15 +36,25 @@ message GrantReadsRequest {
   // Object keys relative to the owner's prefix: under the object's own
   // directory, or chunks, blobs and images named by their content.
   repeated string keys = 3;
+  // Reads under this claimant's prefix rather than the owner's: its
+  // manifest, which says whether it took the sandbox up and ran it. One of
+  // `claimant_node_ids`; empty reads the owner's.
+  string claimant = 4;
 }
 
 message GrantReadsResponse {
-  // The node whose prefix holds the object's stored state. The caller's own
-  // id when that is the caller, and `urls` is then empty.
+  // The node whose prefix holds the object's stored state, or with
+  // `is_claimant` the claimant. The caller's own id when that is the
+  // caller, and `urls` is then empty.
   string owner_node_id = 1;
   // One presigned GET per key, in the order asked.
   repeated string urls = 2;
   int64 expires_at_unix_ms = 3;
+  // The nodes a sandbox was handed to for an adopt since its stored state
+  // was last recorded, the caller among them while it adopts. Any of them
+  // may have resumed it, so their manifests are read before the owner's
+  // state is restored.
+  repeated string claimant_node_ids = 4;
 }
 
 message RecordStoredRequest {
