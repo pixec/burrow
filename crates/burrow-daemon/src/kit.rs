@@ -179,6 +179,7 @@ impl KitTemplate {
             kernel_digest: String::new(),
             tpm: false,
             display: None,
+            host_cpu: false,
         }
     }
 }

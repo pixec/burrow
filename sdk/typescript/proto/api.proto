@@ -28,6 +28,11 @@ service Burrow {
   rpc ListLeases(ListLeasesRequest) returns (ListLeasesResponse);
   // Leases granted and released, and releases refused, newest first.
   rpc ListLeaseEvents(ListLeaseEventsRequest) returns (ListLeaseEventsResponse);
+  // Every pool's CPU baseline, with how each of its nodes compares.
+  rpc ListCpuBaselines(ListCpuBaselinesRequest) returns (ListCpuBaselinesResponse);
+  // Recomputes a pool's CPU baselines from the nodes reporting in it now,
+  // operators only. Guests already booted keep the CPU they were shown.
+  rpc SetCpuBaseline(SetCpuBaselineRequest) returns (ListCpuBaselinesResponse);
 
   // Sandboxes
   rpc CreateSandbox(CreateSandboxRequest) returns (burrow.common.v1.Sandbox);
@@ -712,6 +717,11 @@ message BuildTemplateRequest {
   // the template it makes is not bound to them, and every sandbox created
   // from it is placed by its own labels.
   map<string, string> node_labels = 19;
+  // Sandboxes of the build are shown their node's own CPU rather than the
+  // pool's CPU baseline, so their saved memory restores only under the
+  // rule for a node's own CPU (see `CpuFingerprint`). Recorded with the
+  // build, so everything built on it keeps it.
+  bool is_host_cpu = 20;
 }
 
 message BuildDone {
@@ -768,6 +778,9 @@ message TemplateInfo {
   // "building", "ready" or "failed".
   string status = 12;
   int64 created_at_unix_ms = 13;
+  // Its sandboxes are shown their node's CPU, not the CPU baseline
+  // (`BuildTemplateRequest.is_host_cpu`).
+  bool is_host_cpu = 14;
 }
 
 // One row per tag, pointing at the build it resolves to, plus the latest
@@ -1021,6 +1034,56 @@ message DrainNodeResponse {
   uint32 suspended = 1;
   // Sandboxes kept on the node by their public addresses.
   repeated string pinned_sandbox_ids = 2;
+}
+
+message ListCpuBaselinesRequest {}
+
+message ListCpuBaselinesResponse {
+  repeated CpuBaseline baselines = 1;
+  // Whether new guests boot under their pool's baseline
+  // (`burrow-orchestrator --cpu-baseline`).
+  bool is_enabled = 2;
+  // The node label that divides nodes into pools
+  // (`--cpu-baseline-pool`); empty when each vendor's nodes are one pool.
+  string pool_label = 3;
+}
+
+// The CPU every new guest in a pool is shown, so that its saved memory
+// restores on any node of the pool. Computed from the pool's nodes when the
+// pool is first seen and kept from then on: a node joining later does not
+// change it, and is given no sandbox under it unless its CPU has all of it.
+message CpuBaseline {
+  // The pool: nodes of this CPU vendor carrying this value of the pool
+  // label, or of this vendor alone without one.
+  string vendor = 1;
+  string pool = 2;
+  // The features every node had, the narrowest address width among them,
+  // and on Intel the IA32_ARCH_CAPABILITIES all of them can stand behind.
+  // `baseline` is its id.
+  burrow.common.v1.CpuFingerprint cpu = 3;
+  int64 pinned_at_unix_ms = 4;
+  repeated CpuBaselineNode nodes = 5;
+  // Features guest kernels rely on for speed (pcid, invpcid, x2apic) that a
+  // node of the pool has and the baseline does not. They are never added
+  // back: a guest booted without one keeps running without it.
+  repeated string missing_kernel_features = 6;
+}
+
+message CpuBaselineNode {
+  string node_id = 1;
+  // What the node's CPU lacks of the baseline. A node lacking anything is
+  // given no sandbox that boots under the baseline.
+  repeated string lacking = 2;
+  // What the node's CPU has that the baseline hides from guests.
+  repeated string hidden = 3;
+}
+
+message SetCpuBaselineRequest {
+  // The value of the pool label, empty for nodes without it or when nodes
+  // are not divided by a label.
+  string pool = 1;
+  // One vendor's baseline in the pool; empty recomputes every vendor's.
+  string vendor = 2;
 }
 
 // Names a sandbox, by its id or by the name it was created with. The id is

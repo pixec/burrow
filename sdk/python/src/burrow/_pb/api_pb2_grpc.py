@@ -77,6 +77,16 @@ class BurrowStub:
                 request_serializer=api__pb2.ListLeaseEventsRequest.SerializeToString,
                 response_deserializer=api__pb2.ListLeaseEventsResponse.FromString,
                 _registered_method=True)
+        self.ListCpuBaselines = channel.unary_unary(
+                '/burrow.api.v1.Burrow/ListCpuBaselines',
+                request_serializer=api__pb2.ListCpuBaselinesRequest.SerializeToString,
+                response_deserializer=api__pb2.ListCpuBaselinesResponse.FromString,
+                _registered_method=True)
+        self.SetCpuBaseline = channel.unary_unary(
+                '/burrow.api.v1.Burrow/SetCpuBaseline',
+                request_serializer=api__pb2.SetCpuBaselineRequest.SerializeToString,
+                response_deserializer=api__pb2.ListCpuBaselinesResponse.FromString,
+                _registered_method=True)
         self.CreateSandbox = channel.unary_unary(
                 '/burrow.api.v1.Burrow/CreateSandbox',
                 request_serializer=api__pb2.CreateSandboxRequest.SerializeToString,
@@ -504,6 +514,21 @@ class BurrowServicer:
 
     def ListLeaseEvents(self, request, context):
         """Leases granted and released, and releases refused, newest first.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListCpuBaselines(self, request, context):
+        """Every pool's CPU baseline, with how each of its nodes compares.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetCpuBaseline(self, request, context):
+        """Recomputes a pool's CPU baselines from the nodes reporting in it now,
+        operators only. Guests already booted keep the CPU they were shown.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -1069,6 +1094,16 @@ def add_BurrowServicer_to_server(servicer, server):
                     servicer.ListLeaseEvents,
                     request_deserializer=api__pb2.ListLeaseEventsRequest.FromString,
                     response_serializer=api__pb2.ListLeaseEventsResponse.SerializeToString,
+            ),
+            'ListCpuBaselines': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListCpuBaselines,
+                    request_deserializer=api__pb2.ListCpuBaselinesRequest.FromString,
+                    response_serializer=api__pb2.ListCpuBaselinesResponse.SerializeToString,
+            ),
+            'SetCpuBaseline': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetCpuBaseline,
+                    request_deserializer=api__pb2.SetCpuBaselineRequest.FromString,
+                    response_serializer=api__pb2.ListCpuBaselinesResponse.SerializeToString,
             ),
             'CreateSandbox': grpc.unary_unary_rpc_method_handler(
                     servicer.CreateSandbox,
@@ -1654,6 +1689,60 @@ class Burrow:
             '/burrow.api.v1.Burrow/ListLeaseEvents',
             api__pb2.ListLeaseEventsRequest.SerializeToString,
             api__pb2.ListLeaseEventsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListCpuBaselines(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/ListCpuBaselines',
+            api__pb2.ListCpuBaselinesRequest.SerializeToString,
+            api__pb2.ListCpuBaselinesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetCpuBaseline(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/SetCpuBaseline',
+            api__pb2.SetCpuBaselineRequest.SerializeToString,
+            api__pb2.ListCpuBaselinesResponse.FromString,
             options,
             channel_credentials,
             insecure,

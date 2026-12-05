@@ -698,6 +698,11 @@ message Sandbox {
   // once one frees; `state_reason` says which and why. A remove cancels it,
   // and so does a stop.
   bool is_placement_pending = 56;
+  // The CPU baseline its guest booted under, the CPU it is shown; unset for
+  // a guest shown its node's CPU. Chosen at each boot, and kept by a
+  // resume, a move, a fork and a restore of its snapshots, which all keep
+  // the guest's CPU.
+  CpuFingerprint guest_cpu = 57;
 }
 
 // A display's resolution in pixels, from 640x480 to 3840x2160.
@@ -1036,7 +1041,8 @@ message KernelCapabilities {
 // state restores where the vendor and address width are the same and every
 // feature it may use is offered, which Cloud Hypervisor checks itself.
 // Firecracker, which does not check, and aarch64 restore only on the same
-// CPU exactly.
+// CPU exactly. A guest booted under a CPU baseline (`baseline`) is shown
+// only the baseline's features, and restores by the baseline's rule.
 message CpuFingerprint {
   // The CPUID vendor, e.g. "GenuineIntel", or on aarch64 the MIDR
   // implementer, e.g. "0x41".
@@ -1052,6 +1058,19 @@ message CpuFingerprint {
   // largest IPA KVM offers on aarch64. Device memory is laid out under it,
   // so saved state restores only at the same width.
   uint32 physical_address_bits = 5;
+  // IA32_ARCH_CAPABILITIES as the guest is shown it, on Intel: KVM's value
+  // for a node, and for a guest booted under a CPU baseline the baseline's
+  // under Firecracker and its node's under Cloud Hypervisor. Its bits tell
+  // a guest kernel which vulnerabilities it may skip mitigating.
+  uint64 arch_capabilities = 6;
+  // The CPU baseline the guest booted under, `cb1-<hex>`, which names its
+  // vendor, features, address width and IA32_ARCH_CAPABILITIES. Empty for a
+  // node's own CPU and for a guest shown its node's. Memory saved under a
+  // baseline restores on any node of the same vendor whose CPU has every
+  // feature in it, an address width at least its own and every
+  // vulnerability-free bit of `arch_capabilities`; memory saved without one
+  // restores under the rule above.
+  string baseline = 7;
 }
 
 // Whether a sparse file's extents on a node's data directory are exactly the

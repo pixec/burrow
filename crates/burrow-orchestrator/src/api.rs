@@ -648,6 +648,11 @@ impl ApiService {
             arch: String::new(),
             hypervisor_version: String::new(),
             cpu: None,
+            is_cpu_baseline_wanted: !crate::builds::runs_on_host_cpu(
+                crate::builds::store(&self.0)?,
+                &build,
+            )
+            .await?,
             // The build decides.
             hypervisor: self.template_hypervisor(&build).await?,
             kernel: None,
@@ -2589,6 +2594,7 @@ impl ApiService {
                     && !is_booted
                     && sandbox.hypervisor != Hypervisor::Vz.as_str()
             }),
+            is_cpu_baseline_wanted: false,
             hypervisor: sandbox.hypervisor.clone(),
             policy_features: crate::registry::policy_features(sandbox.policy.as_ref()),
             lessee: sandbox.lessee.clone(),
@@ -2820,6 +2826,35 @@ impl Burrow for ApiService {
         req: Request<api::ListLeaseEventsRequest>,
     ) -> Result<Response<api::ListLeaseEventsResponse>, Status> {
         ApiService::list_lease_events(self, req).await
+    }
+
+    async fn list_cpu_baselines(
+        &self,
+        _req: Request<api::ListCpuBaselinesRequest>,
+    ) -> Result<Response<api::ListCpuBaselinesResponse>, Status> {
+        let pinned = crate::cpubase::pinned(&self.0).await;
+        let infos = self.0.nodes.infos();
+        Ok(Response::new(
+            self.0.cpu_baselines.report(&pinned, infos.iter()),
+        ))
+    }
+
+    async fn set_cpu_baseline(
+        &self,
+        req: Request<api::SetCpuBaselineRequest>,
+    ) -> Result<Response<api::ListCpuBaselinesResponse>, Status> {
+        if !ips::caller(req.metadata(), &self.0.ips).is_operator {
+            return Err(Status::permission_denied(
+                "setting a CPU baseline is for operators; this credential is not an operator's",
+            ));
+        }
+        let req = req.into_inner();
+        crate::cpubase::set(&self.0, &req.pool, &req.vendor).await?;
+        let pinned = crate::cpubase::pinned(&self.0).await;
+        let infos = self.0.nodes.infos();
+        Ok(Response::new(
+            self.0.cpu_baselines.report(&pinned, infos.iter()),
+        ))
     }
 
     #[tracing::instrument(skip_all, fields(template, node_id))]
@@ -3761,6 +3796,7 @@ impl Burrow for ApiService {
             arch: String::new(),
             hypervisor_version: String::new(),
             cpu: None,
+            is_cpu_baseline_wanted: false,
             hypervisor: String::new(),
             policy_features: Vec::new(),
             lessee: req.lessee.clone(),
@@ -5022,7 +5058,8 @@ pub(crate) fn placement_status(err: crate::registry::PlacementError) -> Status {
         | crate::registry::PlacementError::NoNodeForHostLimits(_)
         | crate::registry::PlacementError::NoNodeWithKernel(_)
         | crate::registry::PlacementError::NoCompatibleNode { .. }
-        | crate::registry::PlacementError::NoCompatibleCpu(_) => {
+        | crate::registry::PlacementError::NoCompatibleCpu(_)
+        | crate::registry::PlacementError::NoNodeShowingCpuBaseline(_) => {
             Status::failed_precondition(err.to_string())
         }
         other => Status::not_found(other.to_string()),
@@ -5481,6 +5518,7 @@ pub(crate) mod tests {
             byol_node_labels: Default::default(),
             tagged: Default::default(),
             relocating: Default::default(),
+            cpu_baselines: crate::cpubase::CpuBaselines::new(Default::default(), None),
         }
     }
 
@@ -5772,6 +5810,7 @@ pub(crate) mod tests {
             model: 0x55,
             features: features.iter().map(|f| f.to_string()).collect(),
             physical_address_bits: 46,
+            ..Default::default()
         };
         for (id, features) in [("node1", &["avx", "avx2"][..]), ("node2", &["avx"][..])] {
             let info = common::NodeInfo {

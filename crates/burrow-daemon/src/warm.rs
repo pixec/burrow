@@ -175,6 +175,11 @@ fn parse_sizes(text: &str) -> Option<std::collections::HashMap<&str, u64>> {
         .collect()
 }
 
+/// The CPU the snapshot's guest was shown: [`crate::cpuid::warm_tag`]. One
+/// that a create would no longer boot its guest with is stale, so a new
+/// CPU baseline rebuilds the node's warm snapshots under it.
+const CPU_FILE: &str = "cpu";
+
 /// The digest of the kernel the snapshot's guest booted. A restore boots the
 /// template's kernel, so a snapshot of any other is stale: rebuilding a
 /// template with another kernel rebuilds its warm snapshots.
@@ -416,6 +421,8 @@ pub struct Warm {
     pub dir: PathBuf,
     pub hypervisor: Hypervisor,
     pub shape: Shape,
+    /// The CPU its guest was shown, as [`CPU_FILE`] records it.
+    pub cpu: String,
     /// Disk its files take, counting blocks a clone shares with the image.
     pub bytes: u64,
     /// Unix seconds of the last restore from it, or of its build.
@@ -478,6 +485,10 @@ fn read_warm_now(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
     {
         return None;
     }
+    let cpu = read(CPU_FILE)?.trim().to_string();
+    if !crate::cpuid::is_warm_current(&cpu) {
+        return None;
+    }
     let shape = Shape::parse(&read(SHAPE_FILE)?)?;
     let sizes = read(SIZES_FILE)?;
     let sizes = parse_sizes(&sizes)?;
@@ -496,6 +507,7 @@ fn read_warm_now(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
         dir: dir.to_path_buf(),
         hypervisor,
         shape,
+        cpu,
         bytes,
         used_at,
     })
@@ -887,7 +899,16 @@ pub async fn build_warm_snapshot(
     if let Some(tpm) = &tpm {
         let _ = tokio::fs::remove_dir_all(&tpm.dir).await;
     }
-    let spec = crate::spec::warm(
+    let guest_cpu = match hypervisor {
+        Hypervisor::Vz => None,
+        _ => crate::cpuid::guest_cpu(environment.host_cpu),
+    };
+    let cpu_tag = crate::cpuid::warm_tag(environment.host_cpu, guest_cpu.as_ref());
+    let cpu_template = match &guest_cpu {
+        Some(baseline) => crate::cpuid::template(baseline).map_err(Status::failed_precondition)?,
+        None => Default::default(),
+    };
+    let mut spec = crate::spec::warm(
         config,
         &crate::spec::Guest {
             id: &vm_id,
@@ -902,6 +923,7 @@ pub async fn build_warm_snapshot(
         tpm.clone(),
         environment.display,
     );
+    spec.cpu.template = cpu_template;
 
     let outcome = match cold_boots.admit(&vm_id).await {
         Ok(cold_boot) => {
@@ -974,6 +996,9 @@ pub async fn build_warm_snapshot(
             tokio::fs::write(dir.join(KERNEL_FILE), &kernel)
                 .await
                 .map_err(|err| Status::internal(format!("recording warm kernel: {err}")))?;
+            tokio::fs::write(dir.join(CPU_FILE), &cpu_tag)
+                .await
+                .map_err(|err| Status::internal(format!("recording warm cpu: {err}")))?;
             tokio::fs::write(dir.join(USED_FILE), burrow_common::unix_now().to_string())
                 .await
                 .map_err(|err| Status::internal(format!("recording warm use: {err}")))?;
@@ -1567,6 +1592,7 @@ mod shape_tests {
                     max_mem_mib: 0,
                 }
                 .resolved(),
+                cpu: "none".into(),
                 bytes,
                 used_at,
             },
@@ -1697,6 +1723,7 @@ mod shape_tests {
         std::fs::write(dir.join(HYPERVISOR_FILE), "firecracker").unwrap();
         std::fs::write(dir.join(GUEST_OS_FILE), "linux").unwrap();
         std::fs::write(dir.join(BYTES_FILE), "1").unwrap();
+        std::fs::write(dir.join(CPU_FILE), "none").unwrap();
         std::fs::write(dir.join(SHAPE_FILE), shape).unwrap();
         let sizes: Vec<(&str, u64)> = Hypervisor::Firecracker
             .layout()
@@ -1706,6 +1733,19 @@ mod shape_tests {
             .collect();
         std::fs::write(dir.join(SIZES_FILE), render_sizes(&sizes)).unwrap();
         std::fs::write(dir.join("format"), format).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_of_a_guest_shown_another_cpu_is_stale() {
+        let dir = temp("cpu").join("firecracker-2x2048");
+        write_snapshot(&dir, WARM_FORMAT, "2 2048 1324 0");
+        assert_eq!(read_warm_now(&dir, None).unwrap().cpu, "none");
+        std::fs::write(dir.join(CPU_FILE), "cb1-0123456789abcdef").unwrap();
+        assert!(read_warm_now(&dir, None).is_none());
+        std::fs::write(dir.join(CPU_FILE), "host").unwrap();
+        assert_eq!(read_warm_now(&dir, None).unwrap().cpu, "host");
+        std::fs::remove_file(dir.join(CPU_FILE)).unwrap();
+        assert!(read_warm_now(&dir, None).is_none());
     }
 
     #[tokio::test]

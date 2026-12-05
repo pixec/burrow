@@ -335,6 +335,10 @@ enum Command {
         /// to one with virtio-gpu built in.
         #[arg(long, value_parser = parse_resolution)]
         display: Option<common::Display>,
+        /// The CPU the template's sandboxes are shown: `auto`, their pool's
+        /// CPU baseline, or `host`, their node's own CPU.
+        #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
+        cpu_baseline: CpuBaselineChoice,
     },
     /// Save a sandbox's state as a snapshot. The sandbox keeps running.
     Commit {
@@ -2126,6 +2130,10 @@ enum TemplatesCommand {
         /// to one with virtio-gpu built in.
         #[arg(long, value_parser = parse_resolution)]
         display: Option<common::Display>,
+        /// The CPU the template's sandboxes are shown: `auto`, their pool's
+        /// CPU baseline, or `host`, their node's own CPU.
+        #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
+        cpu_baseline: CpuBaselineChoice,
     },
     /// Build a template: steps run on another template, or macOS installed
     /// from a restore image on a Mac node.
@@ -2183,6 +2191,11 @@ enum TemplatesCommand {
         /// bound to them.
         #[arg(long = "node-label")]
         node_labels: Vec<String>,
+        /// The CPU the template's sandboxes are shown: `auto`, their pool's
+        /// CPU baseline, or `host`, their node's own CPU. A build on a
+        /// `host` template stays `host`.
+        #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
+        cpu_baseline: CpuBaselineChoice,
     },
     /// Import an installed Windows disk as a template: a raw disk made by
     /// scripts/windows, placed in the node's imports directory
@@ -2205,6 +2218,10 @@ enum TemplatesCommand {
         /// as WIDTHxHEIGHT, with a keyboard and a tablet.
         #[arg(long, value_parser = parse_resolution)]
         display: Option<common::Display>,
+        /// The CPU the template's sandboxes are shown: `auto`, their pool's
+        /// CPU baseline, or `host`, their node's own CPU.
+        #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
+        cpu_baseline: CpuBaselineChoice,
     },
     /// Remove a template, or one tag of it as `name:tag`. Builds no tag
     /// keeps are dropped once nothing uses them.
@@ -2707,6 +2724,36 @@ enum NodesCommand {
     /// with the join token, which `burrow-orchestrator --no-node-join`
     /// refuses. Operators only.
     Revoke { node_id: String },
+    /// Show or recompute the CPU baselines new guests boot under.
+    #[command(subcommand)]
+    Baseline(BaselineCommand),
+}
+
+#[derive(Subcommand)]
+enum BaselineCommand {
+    /// Show each pool's CPU baseline and how each of its nodes compares.
+    Show {
+        #[arg(long = "json")]
+        is_json_requested: bool,
+    },
+    /// Recompute a pool's CPU baseline from the nodes reporting in it now.
+    /// Guests already booted keep the CPU they were shown. Operators only.
+    Set {
+        /// The pool: the value of the orchestrator's --cpu-baseline-pool
+        /// label, empty for nodes without it or when there is no such label.
+        #[arg(long, default_value = "")]
+        pool: String,
+        /// Only this CPU vendor's baseline in the pool, e.g. GenuineIntel.
+        #[arg(long)]
+        vendor: Option<String>,
+    },
+}
+
+/// The CPU a template's sandboxes are shown.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CpuBaselineChoice {
+    Auto,
+    Host,
 }
 
 #[derive(Subcommand)]
@@ -2806,6 +2853,23 @@ async fn main() -> anyhow::Result<()> {
             println!("{node_id} accepting sandboxes again");
         }
         Command::Leases(command) => leases(&mut client, command).await?,
+        Command::Nodes(NodesCommand::Baseline(BaselineCommand::Show { is_json_requested })) => {
+            let resp = client
+                .list_cpu_baselines(api::ListCpuBaselinesRequest {})
+                .await?
+                .into_inner();
+            print_baselines(&resp, is_json_requested)?;
+        }
+        Command::Nodes(NodesCommand::Baseline(BaselineCommand::Set { pool, vendor })) => {
+            let resp = client
+                .set_cpu_baseline(api::SetCpuBaselineRequest {
+                    pool,
+                    vendor: vendor.unwrap_or_default(),
+                })
+                .await?
+                .into_inner();
+            print_baselines(&resp, false)?;
+        }
         Command::Nodes(NodesCommand::Revoke { node_id }) => {
             client
                 .revoke_node(api::RevokeNodeRequest {
@@ -2894,6 +2958,7 @@ async fn main() -> anyhow::Result<()> {
             hypervisor,
             kernel,
             display,
+            cpu_baseline,
         } => {
             import_template(
                 &mut client,
@@ -2903,6 +2968,7 @@ async fn main() -> anyhow::Result<()> {
                 hypervisor,
                 kernel,
                 display,
+                cpu_baseline == CpuBaselineChoice::Host,
             )
             .await?
         }
@@ -3785,6 +3851,7 @@ async fn main() -> anyhow::Result<()> {
             hypervisor,
             kernel,
             display,
+            cpu_baseline,
         }) => {
             import_template(
                 &mut client,
@@ -3794,6 +3861,7 @@ async fn main() -> anyhow::Result<()> {
                 hypervisor,
                 kernel,
                 display,
+                cpu_baseline == CpuBaselineChoice::Host,
             )
             .await?
         }
@@ -3811,9 +3879,11 @@ async fn main() -> anyhow::Result<()> {
             display,
             lessee,
             node_labels,
+            cpu_baseline,
         }) => {
             let request = api::BuildTemplateRequest {
                 name,
+                is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
                 lessee: lessee.unwrap_or_default(),
                 node_labels: parse_pairs("--node-label", &node_labels)?,
                 from: from.unwrap_or_default(),
@@ -3839,6 +3909,7 @@ async fn main() -> anyhow::Result<()> {
             node,
             tpm,
             display,
+            cpu_baseline,
         }) => {
             let request = api::BuildTemplateRequest {
                 name,
@@ -3846,6 +3917,7 @@ async fn main() -> anyhow::Result<()> {
                 node_id: node,
                 is_tpm: tpm,
                 display,
+                is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
                 ..Default::default()
             };
             build_template(&mut client, request).await?
@@ -6289,6 +6361,89 @@ fn template_name_for(image: &str) -> String {
     }
 }
 
+/// Prints CPU baselines as `burrow nodes baseline show` does.
+fn print_baselines(resp: &api::ListCpuBaselinesResponse, is_json: bool) -> anyhow::Result<()> {
+    if is_json {
+        let baselines: Vec<serde_json::Value> = resp
+            .baselines
+            .iter()
+            .map(|baseline| {
+                let cpu = baseline.cpu.clone().unwrap_or_default();
+                serde_json::json!({
+                    "vendor": baseline.vendor,
+                    "pool": baseline.pool,
+                    "id": cpu.baseline,
+                    "features": cpu.features,
+                    "physical_address_bits": cpu.physical_address_bits,
+                    "arch_capabilities": cpu.arch_capabilities,
+                    "pinned_at_unix_ms": baseline.pinned_at_unix_ms,
+                    "missing_kernel_features": baseline.missing_kernel_features,
+                    "nodes": baseline.nodes.iter().map(|node| serde_json::json!({
+                        "node_id": node.node_id,
+                        "lacking": node.lacking,
+                        "hidden": node.hidden,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "enabled": resp.is_enabled,
+                "pool_label": resp.pool_label,
+                "baselines": baselines,
+            }))?
+        );
+        return Ok(());
+    }
+    if !resp.is_enabled {
+        println!("CPU baselines are off: every guest is shown its node's own CPU");
+        return Ok(());
+    }
+    if resp.baselines.is_empty() {
+        println!("no CPU baselines yet: no x86_64 node has reported");
+        return Ok(());
+    }
+    for baseline in &resp.baselines {
+        let cpu = baseline.cpu.clone().unwrap_or_default();
+        let pool = match (resp.pool_label.as_str(), baseline.pool.as_str()) {
+            ("", _) => "all nodes".to_string(),
+            (label, "") => format!("nodes without {label}"),
+            (label, value) => format!("{label}={value}"),
+        };
+        println!("{} ({}, {pool})", cpu.baseline, baseline.vendor);
+        println!(
+            "  {} features, {}-bit physical addresses{}",
+            cpu.features.len(),
+            cpu.physical_address_bits,
+            match cpu.arch_capabilities {
+                0 => String::new(),
+                caps => format!(", IA32_ARCH_CAPABILITIES {caps:#x}"),
+            }
+        );
+        println!("  features: {}", cpu.features.join(" "));
+        if !baseline.missing_kernel_features.is_empty() {
+            println!(
+                "  lacks what guest kernels rely on for speed: {}",
+                baseline.missing_kernel_features.join(" ")
+            );
+        }
+        for node in &baseline.nodes {
+            match node.lacking.is_empty() {
+                true if node.hidden.is_empty() => println!("  {}: hides nothing", node.node_id),
+                true => println!("  {}: hides {}", node.node_id, node.hidden.join(" ")),
+                false => println!(
+                    "  {}: cannot show it ({}); given no sandbox under it",
+                    node.node_id,
+                    node.lacking.join(", ")
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn import_template(
     client: &mut Client,
     images: Vec<String>,
@@ -6297,6 +6452,7 @@ async fn import_template(
     hypervisor: Option<String>,
     kernel: Option<String>,
     display: Option<common::Display>,
+    is_host_cpu: bool,
 ) -> anyhow::Result<()> {
     let hypervisor = hypervisor.unwrap_or_default();
     let kernel = kernel.unwrap_or_default();
@@ -6311,6 +6467,7 @@ async fn import_template(
             hypervisor,
             kernel,
             display,
+            is_host_cpu,
             ..Default::default()
         },
         Err(kits) => api::BuildTemplateRequest {
@@ -6320,6 +6477,7 @@ async fn import_template(
             hypervisor,
             kernel,
             display,
+            is_host_cpu,
             ..Default::default()
         },
     };

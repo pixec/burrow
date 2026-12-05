@@ -73,6 +73,9 @@ pub struct Placement {
     /// The CPU saved memory was written on, when the sandbox restores some:
     /// a node must be [`cpu_mismatch`]-free with it.
     pub cpu: Option<common::CpuFingerprint>,
+    /// The sandbox boots under its pool's CPU baseline, so a node that cannot
+    /// show its pool's baseline is passed over.
+    pub is_cpu_baseline_wanted: bool,
     /// The hypervisor the sandbox runs under: its template's, or its state's
     /// when it restores. Empty means any. Hard, because a node without it
     /// can only refuse the create.
@@ -163,6 +166,11 @@ pub enum PlacementError {
     },
     #[error("no node can restore this state on its CPU: {0}")]
     NoCompatibleCpu(String),
+    #[error(
+        "no node can show the sandbox its pool's CPU baseline: {0}; recompute the baseline \
+         with `burrow nodes baseline set`, or build the template with --cpu-baseline host"
+    )]
+    NoNodeShowingCpuBaseline(String),
     #[error(
         "no healthy node offers {0}; start burrowd with --hypervisors including it on a node \
          that has its binary"
@@ -294,6 +302,10 @@ pub fn cpu_mismatch(
     have: Option<&common::CpuFingerprint>,
     hypervisor: &str,
 ) -> Option<String> {
+    if !want.baseline.is_empty() {
+        let lacking = crate::cpubase::lacking(want, have);
+        return (!lacking.is_empty()).then(|| lacking.join(", "));
+    }
     let Some(have) = have else {
         return Some("reports no CPU fingerprint".into());
     };
@@ -711,6 +723,8 @@ pub struct NodeRegistry {
     /// Each leased node's lessee, as the store last said or this replica
     /// last changed it. The store's slot claim checks the lease again.
     leases: Mutex<HashMap<String, String>>,
+    /// Why each node that cannot show its pool's CPU baseline cannot.
+    cpu_baseline_gaps: Mutex<HashMap<String, String>>,
     placement: PlacementConfig,
 }
 
@@ -1249,6 +1263,31 @@ impl NodeRegistry {
             .collect()
     }
 
+    /// What every node not yet taken to be gone said about itself.
+    pub fn infos(&self) -> Vec<NodeInfo> {
+        let mut out: Vec<NodeInfo> = self
+            .nodes
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|e| e.is_present())
+            .map(|e| e.info.clone())
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// Records why `node_id` cannot show its pool's CPU baseline, or that
+    /// it can, and says whether that changed.
+    pub fn set_cpu_baseline_gap(&self, node_id: &str, gap: Option<String>) -> bool {
+        let mut gaps = self.cpu_baseline_gaps.lock().unwrap();
+        let before = match gap.clone() {
+            Some(gap) => gaps.insert(node_id.to_string(), gap),
+            None => gaps.remove(node_id),
+        };
+        before != gap
+    }
+
     /// What a node said about itself, healthy or not.
     pub fn info(&self, node_id: &str) -> Option<NodeInfo> {
         self.nodes
@@ -1396,6 +1435,27 @@ impl NodeRegistry {
                 .zip(mismatches)
                 .filter_map(|(e, why)| why.is_none().then_some(e))
                 .collect();
+        }
+
+        if want.is_cpu_baseline_wanted {
+            let gaps = self.cpu_baseline_gaps.lock().unwrap();
+            let showing: Vec<_> = live
+                .iter()
+                .copied()
+                .filter(|e| !gaps.contains_key(&e.info.id))
+                .collect();
+            if showing.is_empty() {
+                let why = live
+                    .iter()
+                    .filter_map(|e| {
+                        gaps.get(&e.info.id)
+                            .map(|gap| format!("node {} {gap}", e.info.id))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(PlacementError::NoNodeShowingCpuBaseline(why));
+            }
+            live = showing;
         }
 
         let offering: Vec<_> = live
@@ -2229,7 +2289,69 @@ mod tests {
             model: 0x55,
             features: features.iter().map(|f| f.to_string()).collect(),
             physical_address_bits: address_bits,
+            ..Default::default()
         }
+    }
+
+    /// Memory saved under a baseline restores on any node of the vendor with
+    /// all of the baseline, whatever its model and under either hypervisor;
+    /// memory saved without one keeps the rule for a node's own CPU.
+    #[test]
+    fn memory_saved_under_a_baseline_restores_on_any_cpu_with_all_of_it() {
+        let skylake = cpu(&["avx", "avx2", "avx512f"], 46);
+        let sapphire = common::CpuFingerprint {
+            model: 0x8f,
+            ..cpu(&["amx_tile", "avx", "avx2", "avx512f"], 52)
+        };
+        let broadwell = common::CpuFingerprint {
+            model: 0x4f,
+            ..cpu(&["avx", "avx2"], 46)
+        };
+        let baseline = crate::cpubase::compute("GenuineIntel", &[&skylake, &sapphire]);
+        for hypervisor in ["firecracker", "cloud-hypervisor"] {
+            assert_eq!(cpu_mismatch(&baseline, Some(&skylake), hypervisor), None);
+            assert_eq!(cpu_mismatch(&baseline, Some(&sapphire), hypervisor), None);
+            assert_eq!(
+                cpu_mismatch(&baseline, Some(&broadwell), hypervisor).as_deref(),
+                Some("lacks avx512f")
+            );
+        }
+        assert!(cpu_mismatch(&skylake, Some(&sapphire), "firecracker").is_some());
+        let amd = common::CpuFingerprint {
+            vendor: "AuthenticAMD".into(),
+            ..sapphire
+        };
+        assert!(
+            cpu_mismatch(&baseline, Some(&amd), "firecracker")
+                .unwrap()
+                .contains("vendor")
+        );
+    }
+
+    #[test]
+    fn a_node_that_cannot_show_its_baseline_takes_no_sandbox_under_it() {
+        let registry = registry(&[("a", status(&[], &[], 9999)), ("b", status(&[], &[], 1000))]);
+        registry.set_cpu_baseline_gap("a", Some("cannot show guests CPU baseline cb1-x".into()));
+        let want = Placement {
+            vcpus: 1,
+            mem_mib: 1,
+            is_cpu_baseline_wanted: true,
+            ..Default::default()
+        };
+        assert_eq!(registry.place_for(&want).unwrap(), "b");
+        assert!(registry.set_cpu_baseline_gap("b", Some("lacks avx512f".into())));
+        assert!(!registry.set_cpu_baseline_gap("b", Some("lacks avx512f".into())));
+        let err = registry.place_for(&want).unwrap_err();
+        assert!(
+            matches!(err, PlacementError::NoNodeShowingCpuBaseline(_)),
+            "{err}"
+        );
+        assert!(err.to_string().contains("node b lacks avx512f"), "{err}");
+        let host = Placement {
+            is_cpu_baseline_wanted: false,
+            ..want
+        };
+        assert_eq!(registry.place_for(&host).unwrap(), "a");
     }
 
     /// Cloud Hypervisor restores where every feature the guest may use is

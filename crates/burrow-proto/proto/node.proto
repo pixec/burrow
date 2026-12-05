@@ -425,6 +425,9 @@ message RegisterResponse {
   // presented the current credential is given its replacement; the current
   // one stays good until the replacement is first presented.
   string credential = 7;
+  // The CPU baseline the node boots new guests under: its pool's, when
+  // its CPU has all of it. Unset, it shows guests its own CPU.
+  burrow.common.v1.CpuFingerprint cpu_baseline = 8;
 }
 
 // The fleet's sandbox addresses: one /30 per sandbox out of `v4`, one /64 per
@@ -567,6 +570,9 @@ message HeartbeatResponse {
   // enough to rotate. Empty otherwise. As at registration, the current one
   // stays good until the replacement is first presented.
   string credential = 21;
+  // As in RegisterResponse, on every beat, so a recomputed baseline reaches
+  // the node without a re-registration.
+  burrow.common.v1.CpuFingerprint cpu_baseline = 22;
 }
 
 message SandboxGeneration {

@@ -5,10 +5,15 @@
 //! (`KVM_GET_SUPPORTED_CPUID`), the set both Firecracker and Cloud Hypervisor
 //! build a guest's CPUID from, which also takes in what the host kernel
 //! hides. On aarch64 they are the host's hwcaps.
+//!
+//! A guest booted under the cluster's CPU baseline for this node's pool is
+//! shown only the baseline's features and address width ([`template`]),
+//! and what it saves records the baseline in place of the host.
 
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use burrow_proto::common::v1::CpuFingerprint;
+use burrow_vmm::{CpuTemplate, Hypervisor, Register};
 use serde::{Deserialize, Serialize};
 
 /// [`CpuFingerprint`] as a manifest stores it.
@@ -19,6 +24,14 @@ pub struct Cpu {
     pub model: u32,
     pub features: Vec<String>,
     pub physical_address_bits: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub arch_capabilities: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub baseline: String,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Cpu {
@@ -31,8 +44,172 @@ impl Cpu {
             model: self.model,
             features: self.features.clone(),
             physical_address_bits: self.physical_address_bits,
+            arch_capabilities: self.arch_capabilities,
+            baseline: self.baseline.clone(),
         })
     }
+
+    pub fn of(cpu: &CpuFingerprint) -> Self {
+        Self {
+            vendor: cpu.vendor.clone(),
+            family: cpu.family,
+            model: cpu.model,
+            features: cpu.features.clone(),
+            physical_address_bits: cpu.physical_address_bits,
+            arch_capabilities: cpu.arch_capabilities,
+            baseline: cpu.baseline.clone(),
+        }
+    }
+}
+
+/// The CPU baseline this node boots new guests under, as the orchestrator
+/// last said; `None` shows them the host's CPU.
+static BASELINE: RwLock<Option<CpuFingerprint>> = RwLock::new(None);
+
+/// Takes the baseline the orchestrator gives the node.
+pub fn set_baseline(baseline: Option<&CpuFingerprint>) {
+    let baseline = baseline.filter(|b| !b.baseline.is_empty());
+    let mut current = BASELINE.write().unwrap();
+    if current.as_ref() == baseline {
+        return;
+    }
+    match baseline {
+        Some(baseline) => tracing::info!(
+            baseline = baseline.baseline,
+            hidden = baseline_hides(baseline).join(" "),
+            "new guests boot under the cluster's CPU baseline"
+        ),
+        None => tracing::info!("new guests are shown this node's own CPU"),
+    }
+    *current = baseline.cloned();
+}
+
+fn baseline_hides(baseline: &CpuFingerprint) -> Vec<String> {
+    host()
+        .features
+        .iter()
+        .filter(|f| !baseline.features.contains(f) && !VIRTUALIZATION.contains(&f.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// The CPU a guest booted now is shown: the node's baseline, unless its
+/// build opts out with `host_cpu`. `None` is the host's.
+pub fn guest_cpu(is_host_cpu: bool) -> Option<CpuFingerprint> {
+    match is_host_cpu {
+        true => None,
+        false => BASELINE.read().unwrap().clone(),
+    }
+}
+
+/// What a warm snapshot records of the CPU its guest, booted as
+/// [`guest_cpu`] chose, is shown: `host` for a build that opts out, the
+/// baseline's id, or `none` for the host's CPU where the node has none.
+pub fn warm_tag(is_host_cpu: bool, guest: Option<&CpuFingerprint>) -> String {
+    match (is_host_cpu, guest) {
+        (true, _) => "host".into(),
+        (false, Some(baseline)) => baseline.baseline.clone(),
+        (false, None) => "none".into(),
+    }
+}
+
+/// Whether a warm snapshot tagged `tag` shows its guest the CPU a create
+/// would boot one with now.
+pub fn is_warm_current(tag: &str) -> bool {
+    tag == "host" || tag == warm_tag(false, guest_cpu(false).as_ref())
+}
+
+/// The baseline a guest whose memory recorded `cpu` booted under, if any.
+pub fn guest_of(cpu: &Cpu) -> Option<CpuFingerprint> {
+    cpu.fingerprint().filter(|cpu| !cpu.baseline.is_empty())
+}
+
+/// What memory a guest saves records of its CPU: the host's, or for a guest
+/// booted under `guest` the baseline, with the IA32_ARCH_CAPABILITIES it
+/// was in fact shown, which Cloud Hypervisor takes from the host.
+pub fn recorded(guest: Option<&CpuFingerprint>, hypervisor: Hypervisor) -> Cpu {
+    match guest {
+        None => host().clone(),
+        Some(guest) => {
+            let mut cpu = Cpu::of(guest);
+            if hypervisor == Hypervisor::CloudHypervisor {
+                cpu.arch_capabilities = host().arch_capabilities;
+            }
+            cpu
+        }
+    }
+}
+
+/// SVM and VMX: nested virtualization's to show or hide, never a baseline's.
+const VIRTUALIZATION: [&str; 2] = ["cpuid.0x1.0.ecx.5", "cpuid.0x80000001.0.ecx.2"];
+
+/// What a guest booted under `baseline` is to be shown differently from
+/// this host: every feature the host has that the baseline does not, hidden,
+/// the baseline's address width and, on Intel, its IA32_ARCH_CAPABILITIES.
+/// Refused when the host cannot show all of the baseline.
+pub fn template(baseline: &CpuFingerprint) -> Result<CpuTemplate, String> {
+    template_on(host(), baseline)
+}
+
+fn template_on(host: &Cpu, baseline: &CpuFingerprint) -> Result<CpuTemplate, String> {
+    if host.vendor != baseline.vendor {
+        return Err(format!(
+            "this node's CPU is {}, and CPU baseline {} is {}",
+            host.vendor, baseline.baseline, baseline.vendor
+        ));
+    }
+    let lacking: Vec<&str> = baseline
+        .features
+        .iter()
+        .filter(|f| !host.features.contains(f))
+        .map(String::as_str)
+        .collect();
+    if !lacking.is_empty() || host.physical_address_bits < baseline.physical_address_bits {
+        return Err(format!(
+            "this node's CPU cannot show CPU baseline {}: it lacks {} and has {}-bit physical \
+             addresses of {}",
+            baseline.baseline,
+            lacking.join(" "),
+            host.physical_address_bits,
+            baseline.physical_address_bits
+        ));
+    }
+    let mut template = CpuTemplate::default();
+    for feature in &host.features {
+        if baseline.features.contains(feature) || VIRTUALIZATION.contains(&feature.as_str()) {
+            continue;
+        }
+        let (leaf, subleaf, register, bit) = bit_of(feature)
+            .ok_or_else(|| format!("this node reports a feature it cannot place, {feature}"))?;
+        template.clear(leaf, subleaf, REGISTERS[register], 1 << bit);
+    }
+    template.set_physical_address_bits(baseline.physical_address_bits as u8);
+    if baseline.features.iter().any(|f| f == "arch_capabilities") {
+        template.set_arch_capabilities(baseline.arch_capabilities);
+    }
+    Ok(template)
+}
+
+const REGISTERS: [Register; 4] = [Register::Eax, Register::Ebx, Register::Ecx, Register::Edx];
+
+/// Where the feature a fingerprint names lives in CPUID, as `(leaf,
+/// subleaf, register, bit)`.
+fn bit_of(name: &str) -> Option<(u32, u32, usize, u32)> {
+    if let Some(&(leaf, subleaf, register, bit, _)) = NAMES.iter().find(|n| n.4 == name) {
+        return Some((leaf, subleaf, register, bit));
+    }
+    let mut parts = name.strip_prefix("cpuid.")?.split('.');
+    let leaf = u32::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok()?;
+    let subleaf = parts.next()?.parse().ok()?;
+    let register = parts.next()?;
+    let register = ["eax", "ebx", "ecx", "edx"]
+        .iter()
+        .position(|r| *r == register)?;
+    let bit = parts.next()?.parse().ok().filter(|bit| *bit < 32)?;
+    parts
+        .next()
+        .is_none()
+        .then_some((leaf, subleaf, register, bit))
 }
 
 /// This host's, read once. Empty where it cannot be read, which the
@@ -58,12 +235,16 @@ fn read() -> std::io::Result<Cpu> {
         true => __cpuid_count(0x8000_0008, 0).eax,
         false => 36,
     };
-    Ok(x86(
+    let mut cpu = x86(
         [leaf0.ebx, leaf0.edx, leaf0.ecx],
         leaf1.eax,
         address,
         &kvm::supported_cpuid()?,
-    ))
+    );
+    if cpu.features.iter().any(|f| f == "arch_capabilities") {
+        cpu.arch_capabilities = kvm::arch_capabilities()?;
+    }
+    Ok(cpu)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -133,6 +314,38 @@ mod kvm {
             .iter()
             .map(|e| (e.function, e.index, e.registers))
             .collect())
+    }
+
+    /// IA32_ARCH_CAPABILITIES as KVM gives a guest, read from its feature
+    /// MSRs (`KVM_GET_MSRS` on the system fd).
+    #[cfg(target_arch = "x86_64")]
+    pub fn arch_capabilities() -> std::io::Result<u64> {
+        const KVM_GET_MSRS: libc::Ioctl = 0xc008_ae88_u32 as libc::Ioctl;
+        #[repr(C)]
+        struct Msrs {
+            nmsrs: u32,
+            padding: u32,
+            index: u32,
+            reserved: u32,
+            data: u64,
+        }
+        let kvm = open()?;
+        let mut msrs = Msrs {
+            nmsrs: 1,
+            padding: 0,
+            index: burrow_vmm::ARCH_CAPABILITIES_MSR,
+            reserved: 0,
+            data: 0,
+        };
+        // SAFETY: the buffer holds the one entry `nmsrs` says it does.
+        let read = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_GET_MSRS, &mut msrs) };
+        match read {
+            1 => Ok(msrs.data),
+            ..0 => Err(std::io::Error::last_os_error()),
+            _ => Err(std::io::Error::other(
+                "KVM offers no IA32_ARCH_CAPABILITIES",
+            )),
+        }
     }
 
     /// The largest guest physical address width KVM offers.
@@ -334,6 +547,7 @@ fn x86(vendor: [u32; 3], signature: u32, address: u32, supported: &[(u32, u32, [
         model,
         features,
         physical_address_bits: address & 0xff,
+        ..Default::default()
     }
 }
 
@@ -360,6 +574,7 @@ fn aarch64(midr: u64, cpuinfo: &str, ipa_bits: u32) -> Cpu {
         model: ((midr >> 4) & 0xfff) as u32,
         features,
         physical_address_bits: ipa_bits,
+        ..Default::default()
     }
 }
 
@@ -381,6 +596,69 @@ mod tests {
             cpu.features,
             ["avx", "avx2", "avx512f", "cpuid.0x7.0.ebx.12", "sse2"]
         );
+    }
+
+    #[test]
+    fn a_baseline_hides_what_the_host_has_beyond_it() {
+        let host = super::Cpu {
+            vendor: "GenuineIntel".into(),
+            family: 6,
+            model: 0x8f,
+            features: [
+                "amx_tile",
+                "avx2",
+                "avx512f",
+                "cpuid.0x1.0.ecx.5",
+                "cpuid.0x7.0.ecx.13",
+                "arch_capabilities",
+            ]
+            .map(String::from)
+            .to_vec(),
+            physical_address_bits: 52,
+            arch_capabilities: 0xff,
+            baseline: String::new(),
+        };
+        let baseline = burrow_proto::common::v1::CpuFingerprint {
+            vendor: "GenuineIntel".into(),
+            features: ["arch_capabilities", "avx2"].map(String::from).to_vec(),
+            physical_address_bits: 46,
+            arch_capabilities: 0x0b,
+            baseline: "cb1-test".into(),
+            ..Default::default()
+        };
+        let template = super::template_on(&host, &baseline).unwrap();
+        use burrow_vmm::Register::*;
+        assert_eq!(
+            template.cleared().collect::<Vec<_>>(),
+            [
+                (0x7, 0, Ebx, 1 << 16),
+                (0x7, 0, Ecx, 1 << 13),
+                (0x7, 0, Edx, 1 << 24)
+            ]
+        );
+        assert_eq!(template.physical_address_bits(), Some(46));
+        assert_eq!(template.arch_capabilities(), Some(0x0b));
+
+        let wider = burrow_proto::common::v1::CpuFingerprint {
+            features: ["avx2", "avx512_fp16"].map(String::from).to_vec(),
+            ..baseline.clone()
+        };
+        assert!(
+            super::template_on(&host, &wider)
+                .unwrap_err()
+                .contains("lacks avx512_fp16")
+        );
+        let amd = burrow_proto::common::v1::CpuFingerprint {
+            vendor: "AuthenticAMD".into(),
+            ..baseline
+        };
+        assert!(super::template_on(&host, &amd).is_err());
+        assert_eq!(
+            super::bit_of("cpuid.0x80000001.0.ecx.2"),
+            Some((0x8000_0001, 0, 2, 2))
+        );
+        assert_eq!(super::bit_of("cpuid.0x7.0.ecx.32"), None);
+        assert_eq!(super::bit_of("avx512f"), Some((0x7, 0, 1, 16)));
     }
 
     #[test]

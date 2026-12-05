@@ -251,6 +251,10 @@ pub struct ImageEnvironment {
     /// a keyboard and a tablet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<Display>,
+    /// Every sandbox of this template is shown its node's own CPU rather
+    /// than the cluster's CPU baseline.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_cpu: bool,
 }
 
 /// A display's resolution in pixels.
@@ -990,6 +994,7 @@ pub async fn pull(
             kernel_digest: String::new(),
             tpm: false,
             display: None,
+            host_cpu: false,
         },
         digest,
         layer_digests,

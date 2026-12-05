@@ -374,6 +374,8 @@ pub struct Staged {
     pub inspection_root: String,
     /// See [`Manifest::is_disk_only`].
     pub is_disk_only: bool,
+    /// What the guest's saved memory records of its CPU.
+    pub cpu: crate::cpuid::Cpu,
 }
 
 impl SnapshotStore {
@@ -507,7 +509,7 @@ impl SnapshotStore {
                 .cloned()
                 .unwrap_or_default(),
             hypervisor: staged.hypervisor.to_string(),
-            cpu: crate::cpuid::host().clone(),
+            cpu: staged.cpu,
             is_durable: false,
             kernel: staged
                 .kernel
@@ -2063,6 +2065,7 @@ mod tests {
             chain: Vec::new(),
             inspection_root: String::new(),
             is_disk_only: true,
+            cpu: Default::default(),
         };
         taken.publish(&id, staged, 0).await.unwrap();
         let taken = SnapshotStore::new(
@@ -2178,6 +2181,7 @@ mod tests {
             chain: vec![memory.to_string()],
             inspection_root: String::new(),
             is_disk_only: false,
+            cpu: Default::default(),
         };
         store.publish(&id, staged, 0).await.unwrap();
 

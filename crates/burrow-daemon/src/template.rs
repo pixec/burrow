@@ -478,6 +478,7 @@ async fn scan(data_dir: &Path) -> Vec<(api::TemplateInfo, bool)> {
             is_warm: warm,
             is_kit: environment.kit.is_some(),
             is_systemd: environment.systemd,
+            is_host_cpu: environment.host_cpu,
             guest_os,
             hypervisor,
             kernel,
@@ -647,6 +648,7 @@ pub mod from_disk {
                 .as_ref()
                 .map(crate::oci::Display::from_proto)
                 .transpose()?,
+            host_cpu: request.is_host_cpu,
             ..Default::default()
         };
         let (hypervisor, guest_os) = environment.machine()?;
@@ -980,6 +982,7 @@ async fn run_build(
             &request.name,
             &request.kits,
             request.is_systemd,
+            request.is_host_cpu,
             &hypervisor,
             &kernel,
             guest_binary,
@@ -1009,6 +1012,7 @@ async fn run_build(
             data_dir,
             &request.from_image,
             request.is_systemd,
+            request.is_host_cpu,
             &hypervisor,
             display,
             &kernel,
@@ -1085,6 +1089,7 @@ async fn run_build(
     let config = crate::oci::ImageEnvironment {
         systemd: systemd.is_some(),
         systemd_boot: systemd.unwrap_or_default(),
+        host_cpu: request.is_host_cpu || base.host_cpu,
         hypervisor: hypervisor.to_string(),
         kernel: kernel.name.clone(),
         kernel_digest: crate::kernels::digest(&kernel.path)
@@ -1831,6 +1836,7 @@ pub mod from_image {
         data_dir: &Path,
         image: &str,
         is_systemd: bool,
+        is_host_cpu: bool,
         hypervisor: &str,
         display: Option<crate::oci::Display>,
         kernel: &KernelSource,
@@ -1863,6 +1869,7 @@ pub mod from_image {
                 Ok((template, layers)) => {
                     let mut environment = template.environment();
                     environment.systemd = is_systemd;
+                    environment.host_cpu = is_host_cpu;
                     environment.hypervisor = hypervisor.to_string();
                     return stage(data_dir, &layers, &environment, kernel, guest_binary, tx).await;
                 }
@@ -1876,6 +1883,7 @@ pub mod from_image {
             progress(format!("{image} runs systemd; booting it under the agent"));
         }
         environment.systemd |= is_systemd;
+        environment.host_cpu = is_host_cpu;
         environment.hypervisor = hypervisor.to_string();
         environment.display = display;
         stage(
@@ -1899,6 +1907,7 @@ pub mod from_image {
         name: &str,
         refs: &[String],
         is_systemd: bool,
+        is_host_cpu: bool,
         hypervisor: &str,
         kernel: &KernelSource,
         guest_binary: &Path,
@@ -1920,6 +1929,7 @@ pub mod from_image {
         burrow_common::build::validate_name(&name).map_err(Status::invalid_argument)?;
         let mut environment = template.environment();
         environment.systemd = is_systemd;
+        environment.host_cpu = is_host_cpu;
         environment.hypervisor = hypervisor.to_string();
         let (key, manifest) =
             stage(data_dir, &layers, &environment, kernel, guest_binary, tx).await?;

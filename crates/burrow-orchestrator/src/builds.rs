@@ -116,6 +116,20 @@ pub async fn runs_under(store: &Store, digest: &str) -> Result<String, Status> {
         .unwrap_or_default())
 }
 
+/// Whether a build's sandboxes are shown their node's CPU rather than their
+/// pool's CPU baseline (`--cpu-baseline host`); false for a build whose
+/// manifest says nothing.
+pub async fn runs_on_host_cpu(store: &Store, digest: &str) -> Result<bool, Status> {
+    let build = store.get_build(digest).await.map_err(store_error)?;
+    Ok(build
+        .and_then(|build| serde_json::from_str::<Manifest>(&build.manifest).ok())
+        .is_some_and(|manifest| is_host_cpu(&manifest)))
+}
+
+fn is_host_cpu(manifest: &Manifest) -> bool {
+    manifest.config["host_cpu"].as_bool().unwrap_or(false)
+}
+
 /// Whether a build boots its own kernel, rather than the node's firmware.
 pub fn boots_kernel(manifest: &Manifest) -> bool {
     !guest_os_of(manifest).profile().boots_firmware
@@ -395,6 +409,7 @@ fn info(build: &BuildRow, statuses: &[(String, common::NodeStatus)]) -> api::Tem
             .any(|shape| shape.state() == common::WarmState::Ready),
         is_kit: !manifest.config["kit"].is_null(),
         is_systemd: manifest.config["systemd"].as_bool().unwrap_or(false),
+        is_host_cpu: is_host_cpu(&manifest),
         guest_os: match build.digest.is_empty() {
             true => String::new(),
             false => guest_os_of(&manifest).as_str().to_string(),

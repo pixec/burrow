@@ -3,6 +3,7 @@ mod api;
 mod builds;
 mod cluster;
 mod collect;
+mod cpubase;
 mod events;
 mod leader;
 mod ledger;
@@ -220,6 +221,21 @@ struct Args {
         env = "BURROW_SANDBOX_POOL_NODE_BLOCKS"
     )]
     sandbox_pool_node_blocks: u32,
+    /// Whether new x86_64 guests boot under their pool's CPU baseline, the
+    /// features every node of the pool shares, so their saved memory
+    /// restores on any node of it: auto, or off to show every guest its
+    /// node's own CPU. Templates built with --cpu-baseline host opt out.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = cpubase::Mode::Auto,
+        env = "BURROW_CPU_BASELINE"
+    )]
+    cpu_baseline: cpubase::Mode,
+    /// A node label dividing each CPU vendor's nodes into pools with a CPU
+    /// baseline each, one per value. Unset, each vendor's nodes are one pool.
+    #[arg(long, env = "BURROW_CPU_BASELINE_POOL")]
+    cpu_baseline_pool: Option<String>,
 }
 
 pub struct OrchestratorState {
@@ -273,6 +289,8 @@ pub struct OrchestratorState {
     /// One gate per sandbox a refused resume or start is moving, so
     /// concurrent calls wait for one move instead of racing their own.
     pub relocating: api::Relocating,
+    /// Each pool's CPU baseline.
+    pub cpu_baselines: cpubase::CpuBaselines,
 }
 
 /// Makes `pool` the fleet's sandbox address pool, refusing when the store
@@ -392,7 +410,9 @@ impl NodeRegistry for NodeRegistryService {
         let state = Arc::clone(&self.0);
         let id = node_id.clone();
         tokio::spawn(async move { refresh_inventory(&state, &id).await });
+        let cpu_baseline = cpubase::for_node(&self.0, &node_id).await;
         Ok(Response::new(nodepb::RegisterResponse {
+            cpu_baseline,
             node_id,
             heartbeat_interval_secs: HEARTBEAT_INTERVAL.as_secs() as u32,
             node_index,
@@ -607,9 +627,14 @@ impl NodeRegistry for NodeRegistryService {
                 .unwrap_or_default(),
             false => String::new(),
         };
+        let cpu_baseline = match known {
+            true => cpubase::for_node(&self.0, &req.node_id).await,
+            false => None,
+        };
         // The peer list and cross-node membership ride on the heartbeat, so a
         // node converges on the current fleet without a separate subscription.
         Ok(Response::new(nodepb::HeartbeatResponse {
+            cpu_baseline,
             credential,
             warm_builds: builds::tagged(&self.0).await,
             is_reregistration_required: !known,
@@ -1375,6 +1400,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
         admission: admission::Admission::new(args.node_concurrency),
         tagged: Default::default(),
         relocating: Default::default(),
+        cpu_baselines: cpubase::CpuBaselines::new(
+            args.cpu_baseline,
+            args.cpu_baseline_pool.clone(),
+        ),
         byol_node_labels: args
             .byol_node_labels
             .iter()
@@ -1414,6 +1443,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     tokio::spawn(reap_dead_nodes(Arc::clone(&state), expiry));
     tokio::spawn(builds::retain_forever(Arc::clone(&state)));
     tokio::spawn(collect::run(Arc::clone(&state)));
+    tokio::spawn(cpubase::log_at_startup(Arc::clone(&state)));
     let advertise = match args.advertise.clone() {
         Some(address) => Some(address),
         None => own_address().await,

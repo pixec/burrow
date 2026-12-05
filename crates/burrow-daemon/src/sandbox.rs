@@ -133,6 +133,24 @@ pub(crate) fn volume_image(index: usize) -> String {
     }
 }
 
+/// The CPU a guest of `environment`'s build that boots now is shown, `None`
+/// for its node's, and the template that shows it.
+#[allow(clippy::result_large_err)]
+fn guest_cpu(
+    environment: &crate::oci::ImageEnvironment,
+    hypervisor: Hypervisor,
+) -> Result<(Option<common::CpuFingerprint>, burrow_vmm::CpuTemplate), Status> {
+    let cpu = match hypervisor {
+        Hypervisor::Vz => None,
+        _ => crate::cpuid::guest_cpu(environment.host_cpu),
+    };
+    let template = match &cpu {
+        Some(baseline) => crate::cpuid::template(baseline).map_err(Status::failed_precondition)?,
+        None => Default::default(),
+    };
+    Ok((cpu, template))
+}
+
 #[allow(clippy::result_large_err)]
 pub(crate) fn require_min_machine(
     template: &str,
@@ -3618,7 +3636,14 @@ impl RunningSandbox {
                 .inspection_root_fingerprint
                 .clone(),
             is_disk_only: false,
+            cpu: self.recorded_cpu(),
         })
+    }
+
+    /// What memory this sandbox's guest saves records of its CPU.
+    pub fn recorded_cpu(&self) -> crate::cpuid::Cpu {
+        let guest = self.base_record.lock().unwrap().guest_cpu.clone();
+        crate::cpuid::recorded(guest.as_ref(), self.hypervisor)
     }
 
     /// A macOS sandbox's disk snapshot, staged into `dest`: its machine as
@@ -3646,6 +3671,7 @@ impl RunningSandbox {
             chain: Vec::new(),
             inspection_root: String::new(),
             is_disk_only: true,
+            cpu: crate::cpuid::host().clone(),
         })
     }
 }
@@ -3695,6 +3721,8 @@ enum RestoreSource<'a> {
         hypervisor: Hypervisor,
         disk_mib: u32,
         kernel: Option<common::Kernel>,
+        /// The CPU baseline its guest booted under, if any.
+        guest_cpu: Option<common::CpuFingerprint>,
     },
     /// A sandbox's own state in the object store, being adopted here.
     Stored {
@@ -3704,6 +3732,16 @@ enum RestoreSource<'a> {
 }
 
 impl RestoreSource<'_> {
+    /// The CPU baseline the guest restored from it booted under, which it
+    /// keeps; `None` for one shown its node's CPU.
+    fn guest_cpu(&self) -> Option<common::CpuFingerprint> {
+        match self {
+            Self::Sandbox(source, _) => source.base_record.lock().unwrap().guest_cpu.clone(),
+            Self::Snapshot { guest_cpu, .. } => guest_cpu.clone(),
+            Self::Stored { manifest, .. } => crate::cpuid::guest_of(&manifest.cpu),
+        }
+    }
+
     /// Stages the state, returning the memory chain and, when the base is
     /// still arriving, what it is arriving from.
     async fn stage_into(
@@ -8707,6 +8745,7 @@ impl SandboxManager {
                     dir: PathBuf::new(),
                     hypervisor,
                     shape,
+                    cpu: String::new(),
                     bytes,
                     used_at: i64::MAX,
                 },
@@ -9817,6 +9856,7 @@ impl SandboxManager {
             hypervisor,
             policy.resources.as_ref().unwrap_or(&Default::default()),
         )?;
+        let (guest_cpu, cpu_template) = guest_cpu(&environment, hypervisor)?;
         let kernel =
             crate::kernels::in_dir(&templates_dir.join(&template), &environment.kernel).await?;
         require_nested_kernel(
@@ -9914,9 +9954,10 @@ impl SandboxManager {
             self.rebuild_in_background_if_broken(&template, hypervisor, wanted);
         }
         let warm = found.filter(|warm| {
-            warm.shape.disk_mib == wanted.disk_mib
+            (warm.shape.disk_mib == wanted.disk_mib
                 || (warm.shape.disk_mib < wanted.disk_mib
-                    && capabilities.is_live_disk_growth_supported)
+                    && capabilities.is_live_disk_growth_supported))
+                && warm.cpu == crate::cpuid::warm_tag(environment.host_cpu, guest_cpu.as_ref())
         });
         let from_warm = warm.is_some();
         phases.mark("warm_find");
@@ -9958,7 +9999,7 @@ impl SandboxManager {
             let is_hotplugged = is_warm || (capabilities.is_drive_hotplug_supported && !is_macos);
             let boot_volumes: &[common::VolumeMount] =
                 if is_hotplugged { &[] } else { &policy.volumes };
-            crate::spec::sandbox(
+            let mut spec = crate::spec::sandbox(
                 &self.config,
                 &crate::spec::Guest {
                     id: &id,
@@ -9978,7 +10019,9 @@ impl SandboxManager {
                     bandwidth: crate::bandwidth::of(Some(&policy)),
                     disk_io: crate::diskio::of(Some(&policy)),
                 },
-            )
+            );
+            spec.cpu.template = cpu_template.clone();
+            spec
         };
 
         // May come back false: a snapshot swapped out or evicted since it was
@@ -10475,6 +10518,7 @@ impl SandboxManager {
             kernel,
             is_tpm: environment.tpm,
             display: environment.display.map(crate::oci::Display::to_proto),
+            guest_cpu,
             // Tags and name are stamped a moment later by the caller's
             // create; usage, reachability and the handshake are filled in
             // from the live sandbox on every read.
@@ -10910,6 +10954,7 @@ impl SandboxManager {
                     hypervisor: manifest.hypervisor()?,
                     disk_mib: manifest.disk_mib,
                     kernel: manifest.kernel(),
+                    guest_cpu: crate::cpuid::guest_of(&manifest.cpu),
                 },
                 id.clone(),
                 policy,
@@ -11821,6 +11866,7 @@ impl SandboxManager {
             public_ips,
             is_tpm,
             display: environment.display.map(crate::oci::Display::to_proto),
+            guest_cpu: source.guest_cpu(),
             ..Default::default()
         };
         tracing::info!(
@@ -12300,6 +12346,13 @@ impl SandboxManager {
                 true => (&[], &policy.volumes),
                 false => (&policy.volumes, &[]),
             };
+        let (guest_cpu, cpu_template) = match guest_cpu(&environment, sandbox.hypervisor) {
+            Ok(chosen) => chosen,
+            Err(err) => {
+                self.volumes.release_all(id);
+                return Err(err);
+            }
+        };
         let mut spec = crate::spec::sandbox(
             &self.config,
             &crate::spec::Guest {
@@ -12321,6 +12374,8 @@ impl SandboxManager {
                 disk_io: crate::diskio::of(Some(&policy)),
             },
         );
+        spec.cpu.template = cpu_template;
+        sandbox.base_record.lock().unwrap().guest_cpu = guest_cpu;
         let from = self.boundary(&sandbox).await;
         if let Err(err) = self.usernets.attach(id, &sandbox.lease, &mut spec) {
             self.volumes.release_all(id);
@@ -12992,7 +13047,7 @@ impl SandboxManager {
             arch: std::env::consts::ARCH.to_string(),
             hypervisor_version: self.config.version(sandbox.hypervisor).to_string(),
             hypervisor: sandbox.hypervisor.to_string(),
-            cpu: crate::cpuid::host().clone(),
+            cpu: sandbox.recorded_cpu(),
             kernel: record
                 .kernel
                 .as_ref()
@@ -16479,6 +16534,7 @@ pub(crate) mod tests {
         for (file, text) in [
             ("hypervisor", "firecracker"),
             ("shape", "2 2048 1324 16384"),
+            ("cpu", "none"),
             ("format", "7"),
         ] {
             tokio::fs::write(dir.join(file), text).await.unwrap();
@@ -16538,6 +16594,7 @@ pub(crate) mod tests {
             dir: dir.clone(),
             hypervisor: Hypervisor::Firecracker,
             shape: crate::warm::Shape::wanted(&shape(2, 2048)),
+            cpu: "none".into(),
             bytes: 0,
             used_at: 0,
         };

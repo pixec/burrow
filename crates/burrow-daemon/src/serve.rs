@@ -1394,6 +1394,7 @@ async fn registration_loop(
         crate::migrate_0_1::after_registration(sandboxes.clone(), args.data_dir.clone());
         report_seq.at_least(resp.report_seq);
         crate::access::apply_keys(&access_keys, &resp.access_keys);
+        crate::cpuid::set_baseline(resp.cpu_baseline.as_ref());
         let interval = Duration::from_secs(resp.heartbeat_interval_secs.max(1) as u64);
         let heartbeat_timeout = heartbeat_timeout(interval);
         tracing::info!(
@@ -1469,6 +1470,7 @@ async fn registration_loop(
                             .destroy_unnamed(&resp.destroyed_snapshots, &resp.destroyed_volumes);
                     }
                     crate::access::apply_keys(&access_keys, &resp.access_keys);
+                    crate::cpuid::set_baseline(resp.cpu_baseline.as_ref());
                     sandboxes.set_warm_wanted(&resp.warm_builds);
                     apply_edge_denial(
                         &sandboxes,
