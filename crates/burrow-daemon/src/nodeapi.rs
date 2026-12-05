@@ -465,6 +465,7 @@ impl NodeApi {
                     name,
                     request_id,
                     template,
+                    String::new(),
                 )
                 .await?;
             let provisioned = async {
@@ -647,6 +648,7 @@ impl NodeService for NodeApi {
                     req.name,
                     req.request_id,
                     req.template,
+                    req.lessee.clone(),
                 )
                 .await?
         } else {

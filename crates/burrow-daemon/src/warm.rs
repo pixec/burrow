@@ -144,24 +144,47 @@ pub fn shipped_agent(guest_os: burrow_vmm::GuestOs) -> String {
 pub const PREFETCH_PLAN: &str = "prefetch.bin";
 
 /// What a create from a warm snapshot faulted on in its first moments, in
-/// the order it did, which [`learn`] folds into the snapshot's plan.
+/// the order it did, which [`learn`] keeps for later creates of its lessee.
 pub const EARLY_SET: &str = "early.bin";
 
-/// How many creates from a snapshot its plan learns from. The first few
+/// How many creates of one lessee a snapshot learns from. The first few
 /// show what its guests reach for on the way to their first commands; past
 /// them a plan would only collect what particular sandboxes went on to do.
 const LEARNED_CREATES: u32 = 8;
 
-/// How many creates a snapshot's plan has learned from.
-const LEARNED_FILE: &str = "learned";
-
-/// The most pages a plan grows to by learning: 64 MiB, which every create
-/// from the snapshot populates.
+/// The most pages a lessee's learned plan holds: 64 MiB, which every create
+/// of theirs from the snapshot populates.
 const LEARNED_PAGES_MAX: usize = 16 << 10;
 
 /// Serialises learning across the node: two creates folding into one plan
 /// at once would each drop what the other added.
 static LEARNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// What a snapshot learned from `lessee`'s creates, and how many it learned
+/// from, beside the snapshot. Kept apart per lessee, so which pages one
+/// lessee's guests touched never decides what another's are given.
+fn learned_files(dir: &Path, lessee: &str) -> (PathBuf, PathBuf) {
+    use sha2::Digest as _;
+    let key = match lessee.is_empty() {
+        true => "node".to_string(),
+        false => hex::encode(&sha2::Sha256::digest(lessee.as_bytes())[..8]),
+    };
+    (
+        dir.join(format!("learned-{key}.bin")),
+        dir.join(format!("learned-{key}.count")),
+    )
+}
+
+async fn read_offsets(path: &Path) -> Vec<u64> {
+    tokio::fs::read(path)
+        .await
+        .unwrap_or_default()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|chunk| u64::from_le_bytes(*chunk))
+        .collect()
+}
 
 /// The cpu, memory and disk the snapshot was taken with.
 ///
@@ -731,6 +754,7 @@ pub async fn link_warm(
     template: &str,
     snapshot: &Warm,
     workdir: &Path,
+    lessee: &str,
     phases: &mut burrow_vmm::Phases,
 ) -> std::io::Result<()> {
     let warm = &snapshot.dir;
@@ -764,39 +788,55 @@ pub async fn link_warm(
     }
 
     // Optional: profiling is best effort, and a warm snapshot whose profiling
-    // run failed simply has no plan.
+    // run failed simply has no plan. What it learned from `lessee`'s creates
+    // follows the profiled pages.
     let plan = warm.join(PREFETCH_PLAN);
-    if tokio::fs::try_exists(&plan).await.unwrap_or(false) {
-        let dest = workdir.join(PREFETCH_PLAN);
-        let _ = tokio::fs::remove_file(&dest).await;
+    let dest = workdir.join(PREFETCH_PLAN);
+    let _ = tokio::fs::remove_file(&dest).await;
+    let learned = read_offsets(&learned_files(warm, lessee).0).await;
+    if !learned.is_empty() {
+        let bytes: Vec<u8> = read_offsets(&plan)
+            .await
+            .into_iter()
+            .chain(learned)
+            .flat_map(|offset| offset.to_le_bytes())
+            .collect();
+        let _ = tokio::fs::write(&dest, bytes).await;
+    } else if tokio::fs::try_exists(&plan).await.unwrap_or(false) {
         let _ = crate::rootdisk::link_or_clone(&plan, &dest).await;
     }
     phases.mark("link");
     Ok(())
 }
 
-/// Whether a create from the snapshot in `dir` is one its plan learns from.
-pub async fn is_learning(dir: &Path) -> bool {
-    learned(dir).await < LEARNED_CREATES
+/// Whether a create of `lessee` from the snapshot in `dir` is one it learns
+/// from.
+pub async fn is_learning(dir: &Path, lessee: &str) -> bool {
+    learned(&learned_files(dir, lessee).1).await < LEARNED_CREATES
 }
 
-async fn learned(dir: &Path) -> u32 {
-    tokio::fs::read_to_string(dir.join(LEARNED_FILE))
+async fn learned(count: &Path) -> u32 {
+    tokio::fs::read_to_string(count)
         .await
         .ok()
         .and_then(|text| text.trim().parse().ok())
         .unwrap_or(0)
 }
 
-/// Folds what the guest in `workdir`, restored from the snapshot in `dir`,
-/// faulted on in its first moments into the snapshot's plan, after the pages
-/// the plan names already and in the order the guest reached for them, so
-/// every later create finds them prefetched. Returns how many it added.
+/// Keeps what the guest in `workdir`, restored from the snapshot in `dir`
+/// for `lessee`, faulted on in its first moments and the snapshot's plan
+/// does not name, in the order the guest reached for them, so later creates
+/// of that lessee find them prefetched. Returns how many it added.
 ///
-/// The plan is replaced by rename, since every sandbox restored from the
-/// snapshot links it. Nothing is learned once the snapshot has been rebuilt
-/// under the sandbox, whose memory file is then no longer the snapshot's.
-pub async fn learn(dir: &Path, workdir: &Path, hypervisor: Hypervisor) -> std::io::Result<usize> {
+/// The file is replaced by rename. Nothing is learned once the snapshot has
+/// been rebuilt under the sandbox, whose memory file is then no longer the
+/// snapshot's.
+pub async fn learn(
+    dir: &Path,
+    workdir: &Path,
+    hypervisor: Hypervisor,
+    lessee: &str,
+) -> std::io::Result<usize> {
     use std::os::unix::fs::MetadataExt as _;
     let _learning = LEARNING.lock().await;
     let Some(memory) = hypervisor.layout().memory else {
@@ -809,42 +849,37 @@ pub async fn learn(dir: &Path, workdir: &Path, hypervisor: Hypervisor) -> std::i
     if ours?.ino() != theirs?.ino() {
         return Ok(0);
     }
-    let learned = learned(dir).await;
-    if learned >= LEARNED_CREATES {
+    let (file, count) = learned_files(dir, lessee);
+    let creates = learned(&count).await;
+    if creates >= LEARNED_CREATES {
         return Ok(0);
     }
-    let read = |path: PathBuf| async move {
-        let bytes = tokio::fs::read(path).await.unwrap_or_default();
-        bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|chunk| u64::from_le_bytes(*chunk))
-            .collect::<Vec<u64>>()
-    };
-    let early = read(workdir.join(EARLY_SET)).await;
-    let mut plan = read(dir.join(PREFETCH_PLAN)).await;
-    let mut known: std::collections::HashSet<u64> = plan.iter().copied().collect();
-    let before = plan.len();
-    for offset in early {
-        if plan.len() >= LEARNED_PAGES_MAX {
+    let mut learned = read_offsets(&file).await;
+    let mut known: std::collections::HashSet<u64> = read_offsets(&dir.join(PREFETCH_PLAN))
+        .await
+        .into_iter()
+        .chain(learned.iter().copied())
+        .collect();
+    let before = learned.len();
+    for offset in read_offsets(&workdir.join(EARLY_SET)).await {
+        if learned.len() >= LEARNED_PAGES_MAX {
             break;
         }
         if known.insert(offset) {
-            plan.push(offset);
+            learned.push(offset);
         }
     }
-    let added = plan.len() - before;
+    let added = learned.len() - before;
     if added > 0 {
-        let bytes: Vec<u8> = plan
+        let bytes: Vec<u8> = learned
             .iter()
             .flat_map(|offset| offset.to_le_bytes())
             .collect();
-        let temp = dir.join(format!(".{PREFETCH_PLAN}.learning"));
+        let temp = file.with_extension("learning");
         tokio::fs::write(&temp, bytes).await?;
-        tokio::fs::rename(&temp, dir.join(PREFETCH_PLAN)).await?;
+        tokio::fs::rename(&temp, &file).await?;
     }
-    tokio::fs::write(dir.join(LEARNED_FILE), (learned + 1).to_string()).await?;
+    tokio::fs::write(&count, (creates + 1).to_string()).await?;
     Ok(added)
 }
 
@@ -1849,6 +1884,47 @@ mod shape_tests {
         assert!(read_warm_now(&dir, None).is_none());
     }
 
+    /// What one lessee's creates fault on is kept for that lessee's alone,
+    /// after the pages the profiled plan names.
+    #[tokio::test]
+    async fn a_plan_is_learned_per_lessee() {
+        let root = temp("learn");
+        let (dir, workdir) = (root.join("warm"), root.join("work"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        let memory = Hypervisor::Firecracker.layout().memory.unwrap();
+        std::fs::write(dir.join(memory), b"mem").unwrap();
+        std::fs::hard_link(dir.join(memory), workdir.join(memory)).unwrap();
+        let offsets = |pages: &[u64]| -> Vec<u8> {
+            pages
+                .iter()
+                .flat_map(|page| (page * 4096).to_le_bytes())
+                .collect()
+        };
+        std::fs::write(dir.join(PREFETCH_PLAN), offsets(&[1, 2])).unwrap();
+        std::fs::write(workdir.join(EARLY_SET), offsets(&[2, 9, 7])).unwrap();
+        assert!(is_learning(&dir, "acme").await);
+        let added = learn(&dir, &workdir, Hypervisor::Firecracker, "acme")
+            .await
+            .unwrap();
+        assert_eq!(added, 2);
+        assert_eq!(
+            read_offsets(&learned_files(&dir, "acme").0).await,
+            vec![9 * 4096, 7 * 4096]
+        );
+        assert!(read_offsets(&learned_files(&dir, "").0).await.is_empty());
+        assert!(
+            read_offsets(&learned_files(&dir, "other").0)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read(dir.join(PREFETCH_PLAN)).unwrap(),
+            offsets(&[1, 2])
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn a_create_finds_only_its_own_machine() {
         let templates = temp("find");
@@ -2076,6 +2152,7 @@ mod shape_tests {
             "win",
             &warm,
             &workdir,
+            "",
             &mut burrow_vmm::Phases::start(),
         )
         .await

@@ -9554,10 +9554,13 @@ impl SandboxManager {
         name: String,
         request_id: String,
         template: String,
+        lessee: String,
     ) -> Result<common::Sandbox, Status> {
         self.detached(move |manager| async move {
             manager
-                .create_now(id, build, policy, tags, node_id, name, request_id, template)
+                .create_now(
+                    id, build, policy, tags, node_id, name, request_id, template, lessee,
+                )
                 .await
         })
         .await
@@ -9575,6 +9578,7 @@ impl SandboxManager {
         name: String,
         request_id: String,
         template_ref: String,
+        lessee: String,
     ) -> Result<common::Sandbox, Status> {
         // A sandbox provisioned ahead of demand needs none of the work below:
         // its VM is already restored, its agent already handshaken, its
@@ -9621,6 +9625,7 @@ impl SandboxManager {
                 name,
                 request_id,
                 template_ref,
+                &lessee,
             )
             .await?;
         self.warn_if_root_untrusted(&record);
@@ -9672,6 +9677,7 @@ impl SandboxManager {
         name: String,
         request_id: String,
         template_ref: String,
+        lessee: &str,
     ) -> Result<common::Sandbox, Status> {
         let began = std::time::Instant::now();
         let mut phases = burrow_vmm::Phases::start();
@@ -9717,7 +9723,15 @@ impl SandboxManager {
 
         phases.mark("claim");
         let provisioned = self
-            .provision_with(id.clone(), template, policy, seed, node_id, &mut phases)
+            .provision_with(
+                id.clone(),
+                template,
+                policy,
+                seed,
+                node_id,
+                lessee,
+                &mut phases,
+            )
             .await;
         let (sandbox, disk, from_warm) = match provisioned {
             Ok(provisioned) => provisioned,
@@ -9845,6 +9859,7 @@ impl SandboxManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn provision_with(
         &self,
         id: String,
@@ -9852,6 +9867,7 @@ impl SandboxManager {
         mut policy: common::Policy,
         seed: Option<Seed<'_>>,
         node_id: String,
+        lessee: &str,
         phases: &mut burrow_vmm::Phases,
     ) -> Result<(Arc<RunningSandbox>, Admitted, bool), Status> {
         let began = std::time::Instant::now();
@@ -10085,8 +10101,15 @@ impl SandboxManager {
         let mut is_warm = from_warm;
         if let Some(snapshot) = warm.as_ref().filter(|_| standby.is_none()) {
             let mut linked = burrow_vmm::Phases::start();
-            match crate::warm::link_warm(&templates_dir, &template, snapshot, &workdir, &mut linked)
-                .await
+            match crate::warm::link_warm(
+                &templates_dir,
+                &template,
+                snapshot,
+                &workdir,
+                lessee,
+                &mut linked,
+            )
+            .await
             {
                 // A TPM template's snapshot brings the TPM every sandbox
                 // made from it starts with.
@@ -10216,7 +10239,7 @@ impl SandboxManager {
             record_working_set(&mut spec, self.config.object_store.is_some());
             let snapshot = warm.as_ref().expect("a warm create has its snapshot");
             is_learning = capabilities.is_lazy_memory_supported
-                && crate::warm::is_learning(&snapshot.dir).await;
+                && crate::warm::is_learning(&snapshot.dir, lessee).await;
             if is_learning {
                 spec.restore.memory.record_early = Some(crate::warm::EARLY_SET.to_string());
             }
@@ -10431,7 +10454,12 @@ impl SandboxManager {
                     self.restored_warm(&workdir, hypervisor);
                 }
                 if let Some(snapshot) = warm.as_ref().filter(|_| is_learning) {
-                    learn_behind(snapshot.dir.clone(), workdir.clone(), hypervisor);
+                    learn_behind(
+                        snapshot.dir.clone(),
+                        workdir.clone(),
+                        hypervisor,
+                        lessee.to_string(),
+                    );
                 }
                 if let Some(snapshot) = warm.as_ref().filter(|_| from_warm && is_standby_fit) {
                     self.standby_behind(&template, snapshot, &environment, guest_os);
@@ -10847,7 +10875,7 @@ impl SandboxManager {
         let lease = self.allocate_lease(&id).await?;
         let workdir = self.config.sandbox_dir(&id, hypervisor);
         let tap_name = tap::tap_name(&lease);
-        let is_learning = crate::warm::is_learning(&snapshot.dir).await;
+        let is_learning = crate::warm::is_learning(&snapshot.dir, "").await;
         let made = async {
             let memory = hypervisor
                 .layout()
@@ -10860,9 +10888,16 @@ impl SandboxManager {
             let io = |err: std::io::Error| Status::internal(format!("staging a standby: {err}"));
             let mut phases = burrow_vmm::Phases::start();
             let templates_dir = self.config.builds_dir();
-            crate::warm::link_warm(&templates_dir, template, snapshot, &workdir, &mut phases)
-                .await
-                .map_err(io)?;
+            crate::warm::link_warm(
+                &templates_dir,
+                template,
+                snapshot,
+                &workdir,
+                "",
+                &mut phases,
+            )
+            .await
+            .map_err(io)?;
             self.finish_workdir(&workdir, hypervisor, lease.block, true, &[], &[])
                 .await?;
             crate::warm::clone_warm_disk(snapshot, &workdir, &mut phases)
@@ -11388,6 +11423,7 @@ impl SandboxManager {
                 name,
                 request_id,
                 manifest.template.clone(),
+                "",
             )
             .await?;
         self.snapshots.touch(snapshot_id).await;
@@ -11559,6 +11595,7 @@ impl SandboxManager {
                 name,
                 String::new(),
                 source.template_ref(),
+                "",
             )
             .await
         }
@@ -14896,10 +14933,10 @@ impl SandboxManager {
 
 /// Folds what a warm-created guest faults on in its first moments into its
 /// snapshot's plan, once they are over.
-fn learn_behind(dir: PathBuf, workdir: PathBuf, hypervisor: Hypervisor) {
+fn learn_behind(dir: PathBuf, workdir: PathBuf, hypervisor: Hypervisor, lessee: String) {
     tokio::spawn(async move {
         tokio::time::sleep(burrow_vmm::EARLY_WINDOW + std::time::Duration::from_secs(1)).await;
-        match crate::warm::learn(&dir, &workdir, hypervisor).await {
+        match crate::warm::learn(&dir, &workdir, hypervisor, &lessee).await {
             Ok(added) => tracing::debug!(dir = %dir.display(), added, "prefetch plan learned"),
             Err(err) => tracing::debug!(dir = %dir.display(), %err, "prefetch plan not learned"),
         }
