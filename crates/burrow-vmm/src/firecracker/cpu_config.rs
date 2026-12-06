@@ -8,7 +8,7 @@
 
 use serde::Serialize;
 
-use crate::{ADDRESS_LEAF, ARCH_CAPABILITIES_MSR, CpuTemplate, Register};
+use crate::{ADDRESS_LEAF, ARCH_CAPABILITIES_BIT, ARCH_CAPABILITIES_MSR, CpuTemplate, Register};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CpuConfig {
@@ -83,17 +83,69 @@ pub fn of(template: &CpuTemplate) -> Option<CpuConfig> {
         }
     }
     let msr_modifiers = template
-        .arch_capabilities()
-        .map(|value| MsrModifier {
-            addr: hex(ARCH_CAPABILITIES_MSR),
+        .msrs()
+        .map(|(index, value)| MsrModifier {
+            addr: hex(index),
             bitmap: bitmap(64, !value, value),
         })
-        .into_iter()
         .collect();
     Some(CpuConfig {
         cpuid_modifiers,
         msr_modifiers,
     })
+}
+
+/// Refuses a template setting an MSR KVM would refuse to set at boot:
+/// IA32_ARCH_CAPABILITIES on a host `host_arch_capabilities` reads none
+/// on, or with the CPUID bit that tells the guest it exists hidden.
+pub fn check(template: &CpuTemplate, host_arch_capabilities: Option<u64>) -> crate::Result<()> {
+    let (leaf, subleaf, register, bit) = ARCH_CAPABILITIES_BIT;
+    for (index, _) in template.msrs() {
+        let reason = match index {
+            ARCH_CAPABILITIES_MSR if host_arch_capabilities.is_none() => {
+                "this host's KVM cannot set it in a Firecracker guest"
+            }
+            ARCH_CAPABILITIES_MSR
+                if template
+                    .cleared()
+                    .any(|c| (c.0, c.1, c.2) == (leaf, subleaf, register) && c.3 & bit != 0) =>
+            {
+                "the template hides CPUID 7.EDX[29], which KVM sets it under"
+            }
+            ARCH_CAPABILITIES_MSR => continue,
+            _ => "Burrow has no way to tell whether this host's KVM can set it",
+        };
+        return Err(crate::Error::CpuTemplate(format!(
+            "it sets MSR {index:#x} ({}), and {reason}",
+            msr_name(index)
+        )));
+    }
+    Ok(())
+}
+
+/// `err` from `InstanceStart`, naming the MSRs `template` sets where
+/// Firecracker says KVM refused MSRs.
+pub fn name_refused_msrs(err: crate::Error, template: &CpuTemplate) -> crate::Error {
+    let msrs: Vec<String> = template
+        .msrs()
+        .map(|(index, value)| format!("MSR {index:#x} ({}) = {value:#x}", msr_name(index)))
+        .collect();
+    match &err {
+        crate::Error::Api { body, .. } if body.contains("MSR") && !msrs.is_empty() => {
+            crate::Error::CpuTemplate(format!(
+                "KVM refused the MSRs the guest's CPU template sets, {}: {err}",
+                msrs.join(", ")
+            ))
+        }
+        _ => err,
+    }
+}
+
+fn msr_name(index: u32) -> &'static str {
+    match index {
+        ARCH_CAPABILITIES_MSR => "IA32_ARCH_CAPABILITIES",
+        _ => "unknown",
+    }
 }
 
 fn hex(value: u32) -> String {
@@ -199,5 +251,43 @@ mod tests {
             config.msr_modifiers[0].bitmap,
             format!("0b{}10100001", "0".repeat(56))
         );
+    }
+
+    #[test]
+    fn an_msr_the_host_cannot_set_is_refused_by_name() {
+        let mut template = CpuTemplate::default();
+        template.hide_virtualization();
+        assert!(check(&template, None).is_ok());
+        template.set_arch_capabilities(0x0b);
+        assert!(check(&template, Some(0xff)).is_ok());
+        let refused = check(&template, None).unwrap_err().to_string();
+        assert!(
+            refused.contains("MSR 0x10a (IA32_ARCH_CAPABILITIES)"),
+            "{refused}"
+        );
+        let (leaf, subleaf, register, bit) = ARCH_CAPABILITIES_BIT;
+        template.clear(leaf, subleaf, register, bit);
+        assert!(
+            check(&template, Some(0xff))
+                .unwrap_err()
+                .to_string()
+                .contains("7.EDX[29]")
+        );
+
+        let api = || crate::Error::Api {
+            method: "PUT".into(),
+            path: "/actions".into(),
+            status: 400,
+            body: "Failed to set MSRs: Not all given MSRs were set".into(),
+        };
+        let named = name_refused_msrs(api(), &template).to_string();
+        assert!(
+            named.contains("MSR 0x10a (IA32_ARCH_CAPABILITIES) = 0xb"),
+            "{named}"
+        );
+        assert!(matches!(
+            name_refused_msrs(api(), &CpuTemplate::default()),
+            crate::Error::Api { .. }
+        ));
     }
 }

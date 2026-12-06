@@ -296,9 +296,9 @@ fn memory(spec: &MachineSpec) -> Value {
 
 /// The CPU the guest is shown: the bits hidden from it as `cpuid_masks`, a
 /// patch of Burrow's (deploy/cloud-hypervisor), and the address width as
-/// `max_phys_bits`, which also bounds where devices are laid out. Cloud
-/// Hypervisor shows the guest the host's IA32_ARCH_CAPABILITIES whatever the
-/// template says.
+/// `max_phys_bits`, which also bounds where devices are laid out. No MSR is
+/// set: Cloud Hypervisor shows the guest the host's IA32_ARCH_CAPABILITIES
+/// whatever value the template gives, unless it hides CPUID 7.EDX[29].
 fn cpu_template(vm: &mut Value, template: &crate::CpuTemplate, arch: &str) -> Result<()> {
     if template.is_empty() {
         return Ok(());

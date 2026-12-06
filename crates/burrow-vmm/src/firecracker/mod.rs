@@ -242,7 +242,7 @@ impl MicroVm {
         }
         if let Err(err) = vm.api.start_instance().await {
             let _ = vm.process.kill().await;
-            return Err(err);
+            return Err(cpu_config::name_refused_msrs(err, &vm.spec.cpu.template));
         }
         vm.boot_latency = start.elapsed();
         tracing::info!(
@@ -269,6 +269,7 @@ impl MicroVm {
         if cfg!(target_arch = "x86_64") {
             let mut template = self.spec.cpu.template.clone();
             template.hide_virtualization();
+            cpu_config::check(&template, crate::host_arch_capabilities())?;
             if let Some(cpu_config) = cpu_config::of(&template) {
                 self.api.set_cpu_config(&cpu_config).await?;
             }

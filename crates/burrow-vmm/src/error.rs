@@ -25,6 +25,10 @@ pub enum Error {
         body: String,
     },
 
+    /// A CPU template the host cannot give a guest.
+    #[error("cpu template: {0}")]
+    CpuTemplate(String),
+
     /// A snapshot that cannot be restored as asked.
     #[error("snapshot: {0}")]
     Snapshot(String),
