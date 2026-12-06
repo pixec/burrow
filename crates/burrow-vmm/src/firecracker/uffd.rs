@@ -868,6 +868,8 @@ pub struct UffdBackend {
     socket_path: PathBuf,
     stop: Arc<Stop>,
     served: Arc<Served>,
+    /// Where the early working set is written, which moves with the VM.
+    early_to: Arc<Mutex<Option<PathBuf>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -920,15 +922,17 @@ impl UffdBackend {
             layers[0].pages.len / memfile::PAGE,
         )));
 
+        let early_to = Arc::new(Mutex::new(plan.record_early_to.clone()));
         let thread = {
             let stop = Arc::clone(&stop);
             let served = Arc::clone(&served);
+            let early_to = Arc::clone(&early_to);
             let memory_file = chain.last().cloned().unwrap_or_default();
             let plan = plan.clone();
             std::thread::Builder::new()
                 .name("burrow-uffd".into())
                 .spawn(move || {
-                    if let Err(err) = serve(&listener, layers, &served, &stop, &plan) {
+                    if let Err(err) = serve(&listener, layers, &served, &stop, &plan, early_to) {
                         // A guest whose faults go unanswered stalls silently,
                         // so this is the only warning anyone will get.
                         tracing::error!(
@@ -943,14 +947,19 @@ impl UffdBackend {
             socket_path,
             stop,
             served,
+            early_to,
             thread: Some(thread),
         })
     }
 
-    /// Removes the socket from `workdir` when the handler stops, the VM's
-    /// directory having moved there.
+    /// Removes the socket from `workdir` when the handler stops, and writes
+    /// the early working set there, the VM's directory having moved there.
     pub fn move_to(&mut self, workdir: &Path) {
         self.socket_path = workdir.join(UFFD_SOCK);
+        let mut early_to = self.early_to.lock().unwrap();
+        if let Some(name) = early_to.as_deref().and_then(Path::file_name) {
+            *early_to = Some(workdir.join(name));
+        }
     }
 
     /// Tells the handler the VM is restored, so it may fill blocks.
@@ -989,6 +998,7 @@ fn serve(
     served: &Served,
     stop: &Stop,
     plan: &MemoryPlan,
+    early_to: Arc<Mutex<Option<PathBuf>>>,
 ) -> io::Result<()> {
     let stream = accept(listener, stop)?;
     let Some(stream) = stream else { return Ok(()) };
@@ -1038,7 +1048,7 @@ fn serve(
     }
     let mut prefetch = Prefetch::new(offsets);
     let mut recorder = Recorder {
-        early_to: plan.record_early_to.clone(),
+        early_to,
         ..Default::default()
     };
     handle_faults(
@@ -1146,7 +1156,7 @@ fn receive_layout(stream: &UnixStream) -> io::Result<(Vec<RegionMapping>, OwnedF
 /// its faults cost.
 #[derive(Default)]
 struct Recorder {
-    early_to: Option<PathBuf>,
+    early_to: Arc<Mutex<Option<PathBuf>>>,
     order: Vec<u64>,
     seen: std::collections::HashSet<u64>,
     faults: u64,
@@ -1186,7 +1196,8 @@ impl Recorder {
             prefetch_ms = prefetch.took.map(|took| took.as_millis() as u64),
             "early working set"
         );
-        if let Some(path) = &self.early_to
+        let early_to = self.early_to.lock().unwrap().clone();
+        if let Some(path) = &early_to
             && let Err(err) = write_plan(path, &self.order)
         {
             tracing::warn!(path = %path.display(), %err, "could not write the early working set");
