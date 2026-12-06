@@ -823,12 +823,23 @@ async fn install_agent(image: &Path, agent: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Which version of a template's image a base copies: the file's inode and
-/// modification time.
+/// Which version of a template's image a base copies. Linux hands a freed
+/// inode to the next file at once, so an image replaced within a second keeps
+/// its inode and whole-second times; the change time in nanoseconds and the
+/// size tell the two apart.
 fn image_version(image: &Path) -> std::io::Result<String> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::metadata(image)?;
-    Ok(format!("{}-{}", meta.ino(), meta.mtime()))
+    Ok(format!(
+        "{}-{}-{}-{}.{}-{}.{}",
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    ))
 }
 
 /// An image a root disk was cloned from: the file, its digest, and the
