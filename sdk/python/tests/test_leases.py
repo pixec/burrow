@@ -110,6 +110,25 @@ def test_a_create_names_its_lessee_and_waits_for_a_slot():
     assert listed.lessee == "acme"
 
 
+def test_a_create_from_a_snapshot_can_require_its_memory():
+    burrow, transport = _burrow(
+        {
+            "CreateSandbox": common_pb2.Sandbox(
+                id="sbx_1",
+                state=common_pb2.SANDBOX_STATE_RUNNING,
+                is_memory_discarded=True,
+                memory_discarded_reason="no node's CPU can take it",
+            ),
+        }
+    )
+    sandbox = burrow.sandboxes.create(snapshot="snap_1")
+    assert not transport.requests["CreateSandbox"].is_memory_required
+    assert sandbox.memory_discarded
+    assert sandbox.memory_discarded_reason == "no node's CPU can take it"
+    burrow.sandboxes.create(snapshot="snap_1", require_memory=True)
+    assert transport.requests["CreateSandbox"].is_memory_required
+
+
 def test_usage_filters_and_groups_by_lessee():
     burrow, transport = _burrow(
         {

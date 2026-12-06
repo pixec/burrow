@@ -197,6 +197,8 @@ export function toSandboxInfo(raw: any): SandboxInfo {
     publicIps: (raw.publicIps ?? []).map(toPublicIp),
     checkpointAt: dateOrNull(raw.checkpointAtUnixMs),
     checkpointKind: Number(raw.checkpointAtUnixMs ?? 0) > 0 ? checkpointKindOf(raw.checkpointKind) : null,
+    memoryDiscarded: Boolean(raw.isMemoryDiscarded),
+    memoryDiscardedReason: raw.memoryDiscardedReason ?? "",
     remoteDesktop: raw.remoteDesktop
       ? {
           username: raw.remoteDesktop.username ?? "",
@@ -449,6 +451,7 @@ export class Sandbox {
       name: options.name ?? "",
       requestId: options.requestId ?? "",
       snapshot: options.snapshot ?? "",
+      isMemoryRequired: options.requireMemory ?? false,
       template,
       policy: {
         resources: toResourcePolicy(options.resources),
@@ -602,6 +605,19 @@ export class Sandbox {
    */
   get durable(): boolean {
     return this.info.durable;
+  }
+
+  /**
+   * The saved memory it was to start from could not be restored, so it was
+   * discarded and the guest booted cold on its disk; `memoryDiscardedReason`
+   * says why.
+   */
+  get memoryDiscarded(): boolean {
+    return this.info.memoryDiscarded;
+  }
+
+  get memoryDiscardedReason(): string {
+    return this.info.memoryDiscardedReason;
   }
 
   /**
@@ -2261,6 +2277,7 @@ export class Sandbox {
       name: options.name ?? "",
       policy,
       nodeLabels: options.nodeLabels ?? {},
+      isMemoryRequired: options.requireMemory ?? false,
     };
   }
 

@@ -729,6 +729,14 @@ export interface SandboxInfo {
    * saved disk, or resume the saved memory. `null` for none.
    */
   checkpointKind: CheckpointKind | null;
+  /**
+   * The saved memory it was to start from (a snapshot's, a fork source's, a
+   * suspend's or a memory checkpoint's) could not be restored, so it was
+   * discarded and the guest booted cold on the disk saved with it.
+   * `memoryDiscardedReason` says why.
+   */
+  memoryDiscarded: boolean;
+  memoryDiscardedReason: string;
 }
 
 /** A dedicated public address, as the orchestrator records it. */
@@ -891,9 +899,17 @@ export interface CreateOptions extends CallOptions, HandleOptions {
    * booting, so it arrives with the snapshot's processes and memory, and
    * `template` and `resources` may not disagree with what the snapshot
    * holds. Placed on the node holding it, or on a compatible node when it is
-   * durable and no node holds it.
+   * durable and no node holds it. Memory that cannot be restored (saved under
+   * another build of its hypervisor, or on a CPU no node can show) is
+   * discarded and the snapshot's disk boots cold, which `memoryDiscarded`
+   * records.
    */
   snapshot?: string;
+  /**
+   * With `snapshot`: fail with `failed_precondition` when the snapshot's
+   * memory cannot be restored, rather than booting its disk cold.
+   */
+  requireMemory?: boolean;
   /** Machine shape. */
   resources?: ResourceOptions;
   /** The clocks the sandbox is measured against. */
@@ -1087,6 +1103,11 @@ export interface ForkOptions extends CallOptions {
    * a source on a node without them fails with `failed_precondition`.
    */
   nodeLabels?: Record<string, string>;
+  /**
+   * Fail with `failed_precondition` when a suspended source's memory cannot
+   * be restored on its node, rather than booting the child cold on its disk.
+   */
+  requireMemory?: boolean;
 }
 
 /** Options for {@link Sandbox.getCommand}. */
@@ -1556,7 +1577,8 @@ export interface AuditQuery extends CallOptions {
 
 /**
  * What happened to a sandbox. `recovered` is one a node found on restart;
- * `ip_attached` and `ip_detached` carry the address as their detail.
+ * `ip_attached` and `ip_detached` carry the address as their detail, and
+ * `memory_discarded` why saved memory could not be restored.
  */
 export type EventKind =
   | "created"
@@ -1568,6 +1590,7 @@ export type EventKind =
   | "recovered"
   | "ip_attached"
   | "ip_detached"
+  | "memory_discarded"
   | "unknown";
 
 /**

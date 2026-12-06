@@ -189,6 +189,22 @@ test("a fork sends only the shape it changes", async () => {
   assert.equal(calls[1].request.policy, undefined);
 });
 
+test("a fork can require the memory and reports it discarded", async () => {
+  const { sandbox, calls } = sandboxAnswering({
+    id: "sbx_child",
+    state: "SANDBOX_STATE_RUNNING",
+    isMemoryDiscarded: true,
+    memoryDiscardedReason: "saved by firecracker v1.16.1",
+  });
+  sandbox.transport.retain = () => sandbox.transport;
+  const child = await sandbox.fork();
+  assert.equal(calls[0].request.isMemoryRequired, false);
+  assert.equal(child.memoryDiscarded, true);
+  assert.equal(child.memoryDiscardedReason, "saved by firecracker v1.16.1");
+  await sandbox.fork({ requireMemory: true });
+  assert.equal(calls[1].request.isMemoryRequired, true);
+});
+
 test("a bandwidth update sends only the direction it names", async () => {
   const { sandbox, calls } = sandboxAnswering({
     sandbox: {

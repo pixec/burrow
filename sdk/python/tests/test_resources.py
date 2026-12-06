@@ -217,6 +217,23 @@ def test_a_fork_sends_only_the_shape_it_changes(transport, sandbox):
     assert not calls[1][1].HasField("policy")
 
 
+def test_a_fork_can_require_the_memory_and_reports_it_discarded(transport, sandbox):
+    calls = answering(
+        transport,
+        common_pb2.Sandbox(
+            id="sbx_child",
+            is_memory_discarded=True,
+            memory_discarded_reason="saved by firecracker v1.16.1",
+        ),
+    )
+    child = sandbox.fork()
+    assert not calls[0][1].is_memory_required
+    assert child.memory_discarded
+    assert child.memory_discarded_reason == "saved by firecracker v1.16.1"
+    sandbox.fork(require_memory=True)
+    assert calls[1][1].is_memory_required
+
+
 def test_a_bandwidth_update_sends_only_the_direction_it_names(transport, sandbox):
     from burrow import BandwidthLimit, BandwidthUpdate
 

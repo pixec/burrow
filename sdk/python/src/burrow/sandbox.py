@@ -160,6 +160,8 @@ def _to_sandbox_info(raw: common_pb2.Sandbox) -> SandboxInfo:
             else None
         ),
         display=(raw.display.width, raw.display.height) if raw.HasField("display") else None,
+        memory_discarded=raw.is_memory_discarded,
+        memory_discarded_reason=raw.memory_discarded_reason,
     )
 
 
@@ -531,6 +533,17 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         """Suspended with its latest suspend in the object store, so it can
         resume on another node."""
         return self._info.durable
+
+    @property
+    def memory_discarded(self) -> bool:
+        """The saved memory it was to start from could not be restored, so it
+        was discarded and the guest booted cold on its disk;
+        `memory_discarded_reason` says why."""
+        return self._info.memory_discarded
+
+    @property
+    def memory_discarded_reason(self) -> str:
+        return self._info.memory_discarded_reason
 
     @property
     def tags(self) -> Dict[str, str]:
@@ -1711,6 +1724,7 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         disk_mib: Optional[int] = None,
         bandwidth: Any = None,
         disk_io: Any = None,
+        require_memory: bool = False,
     ) -> "Sandbox":
         """Creates a sandbox from this one's current state.
 
@@ -1727,6 +1741,11 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         x86_64. What cannot be done live fails before this sandbox is touched,
         as does any change for a Windows or macOS guest.
 
+        A suspended source whose memory its node cannot restore, saved under
+        another build of its hypervisor, forks by its disk: the child boots
+        cold and its `memory_discarded` is set. `require_memory` raises
+        `failed_precondition` instead.
+
         ```python
         child = sandbox.fork()
         branch = sandbox.fork(network_policy="none")
@@ -1735,7 +1754,10 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         """
         self._assert_live()
         request = api_pb2.ForkSandboxRequest(
-            sandbox_id=self.id, name=name, node_labels=node_labels or {}
+            sandbox_id=self.id,
+            name=name,
+            node_labels=node_labels or {},
+            is_memory_required=require_memory,
         )
         sections = (network_policy, networks, exec_policy, fs, volumes, bandwidth, disk_io)
         shape = (vcpus, memory_mib, disk_mib)

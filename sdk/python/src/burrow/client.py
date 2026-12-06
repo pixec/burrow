@@ -63,6 +63,7 @@ class Sandboxes:
         *,
         template: str = "",
         snapshot: str = "",
+        require_memory: bool = False,
         name: str = "",
         request_id: str = "",
         verbose_console: bool = False,
@@ -124,6 +125,12 @@ class Sandboxes:
         never on the shared pool; a macOS template requires one. When every
         node of the lessee is full the create fails with `resource_exhausted`,
         unless `wait_for_slot` gives the seconds to wait for a slot.
+
+        `snapshot` restores that snapshot's state. Memory that cannot be
+        restored (saved under another build of its hypervisor, or on a CPU no
+        node can show) is discarded and the snapshot's disk boots cold, which
+        the handle's `memory_discarded` records; `require_memory` raises
+        `failed_precondition` instead.
         """
         # A snapshot carries its own template, and one that disagrees is an
         # error, so nothing is sent as if the caller had asked for it. Without
@@ -140,6 +147,7 @@ class Sandboxes:
             name=name,
             request_id=request_id,
             snapshot=snapshot,
+            is_memory_required=require_memory,
             template=template,
             tags=tags or {},
             node_labels=node_labels or {},

@@ -394,6 +394,12 @@ class SandboxInfo:
     # Its display's resolution as (width, height), for a sandbox of a
     # template with a display.
     display: Optional[Tuple[int, int]] = None
+    # The saved memory it was to start from (a snapshot's, a fork source's,
+    # a suspend's or a memory checkpoint's) could not be restored, so it was
+    # discarded and the guest booted cold on the disk saved with it.
+    # `memory_discarded_reason` says why.
+    memory_discarded: bool = False
+    memory_discarded_reason: str = ""
 
 
 @dataclass
@@ -767,7 +773,8 @@ class LifecycleEvent:
     sandbox_id: str
     # "created", "started", "agent_ready", "stopped", "destroyed",
     # "snapshot_created", "recovered" for each sandbox a node found on
-    # restart, or "ip_attached" and "ip_detached" with the address as detail.
+    # restart, "ip_attached" and "ip_detached" with the address as detail,
+    # or "memory_discarded" with why saved memory could not be restored.
     kind: str
     state: str
     # How a VM started ("boot", "restore", "resume") or stopped ("suspended",
