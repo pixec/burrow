@@ -3681,7 +3681,14 @@ impl RunningSandbox {
                 capture,
             )
             .await?;
-        let kernel = self.base_record.lock().unwrap().kernel.clone();
+        let (kernel, inspection_root) = {
+            let record = self.base_record.lock().unwrap();
+            (
+                record.kernel.clone(),
+                record.inspection_root_fingerprint.clone(),
+            )
+        };
+        let cpu = self.recorded_cpu();
         Ok(crate::snapshot::Staged {
             sandbox_id: self.id.clone(),
             template: self.template_ref(),
@@ -3696,14 +3703,9 @@ impl RunningSandbox {
             disk_mib: size_mib(&dest.join(crate::rootdisk::ROOT_DISK)),
             kernel,
             chain,
-            inspection_root: self
-                .base_record
-                .lock()
-                .unwrap()
-                .inspection_root_fingerprint
-                .clone(),
+            inspection_root,
             is_disk_only: false,
-            cpu: self.recorded_cpu(),
+            cpu,
         })
     }
 
@@ -15861,6 +15863,37 @@ pub(crate) mod tests {
             "{}",
             record.memory_discarded_reason
         );
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    /// Staging a snapshot reads the record more than once; holding it across
+    /// those reads used to deadlock the node.
+    #[tokio::test]
+    async fn staging_a_snapshot_lets_go_of_the_record() {
+        let workdir =
+            std::env::temp_dir().join(format!("burrow-stage-{}", uuid::Uuid::new_v4().simple()));
+        let dest = workdir.join("staged");
+        std::fs::create_dir_all(&dest).unwrap();
+        let sandbox = sandbox_in(workdir.clone());
+        let layout = sandbox.layout();
+        for file in [
+            crate::boot::file(sandbox.guest_os()),
+            TEMPLATE_ROOTFS,
+            layout.state,
+            crate::rootdisk::ROOT_DISK,
+            "snapshot.mem",
+        ] {
+            std::fs::write(workdir.join(file), b"x").unwrap();
+        }
+        *sandbox.memory_chain.lock().await = vec!["snapshot.mem".into()];
+        let staged = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sandbox.stage_snapshot(&dest, None),
+        )
+        .await
+        .expect("staging finished")
+        .unwrap();
+        assert_eq!(staged.chain, vec!["snapshot.mem".to_string()]);
         let _ = std::fs::remove_dir_all(&workdir);
     }
 
