@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
+use tracing::Instrument as _;
 
 use burrow_common::datakey::Kind;
 use burrow_common::hypervisor::Hypervisor;
@@ -287,9 +288,10 @@ impl ApiService {
         metadata: tonic::metadata::MetadataMap,
         req: api::CreateSandboxRequest,
         reply: tokio::sync::oneshot::Sender<Result<common::Sandbox, Status>>,
+        phases: Phases,
     ) {
         let request_id = req.request_id.clone();
-        let Some(claim) = self.claimed(metadata, req, reply).await else {
+        let Some(claim) = self.claimed(metadata, req, reply, phases).await else {
             return;
         };
         let deadline = std::time::Instant::now() + REQUEST_WAIT;
@@ -308,10 +310,15 @@ impl ApiService {
         metadata: tonic::metadata::MetadataMap,
         req: api::CreateSandboxRequest,
         reply: tokio::sync::oneshot::Sender<Result<common::Sandbox, Status>>,
+        mut phases: Phases,
     ) -> Option<crate::sandboxes::RequestClaim> {
         let sandbox_id = burrow_common::SandboxId::generate().to_string();
         if req.request_id.is_empty() {
-            let _ = reply.send(self.create_new(metadata, req, sandbox_id).await);
+            let created = self
+                .create_new(metadata, req, sandbox_id, &mut phases)
+                .await;
+            phases.log(&created);
+            let _ = reply.send(created);
             return None;
         }
         let claim = match self.claim_request(&req.request_id, &sandbox_id).await {
@@ -325,7 +332,11 @@ impl ApiService {
                 return None;
             }
         };
-        let created = self.create_new(metadata, req, sandbox_id).await;
+        phases.mark("request");
+        let created = self
+            .create_new(metadata, req, sandbox_id, &mut phases)
+            .await;
+        phases.log(&created);
         let is_unknown = created.as_ref().is_err_and(is_outcome_unknown);
         let _ = reply.send(created);
         is_unknown.then_some(claim)
@@ -373,6 +384,7 @@ impl ApiService {
         metadata: tonic::metadata::MetadataMap,
         mut req: api::CreateSandboxRequest,
         sandbox_id: String,
+        phases: &mut Phases,
     ) -> Result<common::Sandbox, Status> {
         let (public_ips, ip_node, ip_labels) =
             self.ips_for_create(&metadata, &req.public_ips).await?;
@@ -426,6 +438,7 @@ impl ApiService {
         // Held until the sandbox exists, or may: a create that is still
         // building has to hold its name or a second create takes it.
         let mut reserved = self.0.sandboxes.reserve(&sandbox_id, &req.name).await?;
+        phases.mark("admit");
 
         // A create from a snapshot goes where the snapshot is, or, for one
         // the object store holds, to a node that can restore it; the template
@@ -704,6 +717,7 @@ impl ApiService {
         // took, out of capacity belonging to whatever create runs alongside it.
         let mut charged = true;
         let mut pinned_slot = None;
+        phases.mark("resolve");
         let node_id = match pinned {
             Some(node_id) => {
                 charged = false;
@@ -749,6 +763,7 @@ impl ApiService {
                     std::collections::HashSet::new(),
                     deadline,
                 )
+                .instrument(tracing::debug_span!("place"))
                 .await
             {
                 Ok(node_id) => node_id,
@@ -775,6 +790,7 @@ impl ApiService {
         };
         tracing::Span::current().record("template", template.as_str());
         tracing::Span::current().record("node_id", node_id.as_str());
+        phases.mark("place");
 
         // Placement charged the node for this sandbox; every failure from here
         // has to give that back, or a run of failed creates makes a healthy
@@ -797,6 +813,7 @@ impl ApiService {
         let credentials = self
             .kit_credentials(&mut client, &node_id, &build, subject)
             .await?;
+        phases.mark("prepare");
 
         self.0
             .sandboxes
@@ -816,7 +833,9 @@ impl ApiService {
                     )
                 },
             )
+            .instrument(tracing::debug_span!("write_ahead"))
             .await?;
+        phases.mark("write_ahead");
         let _admitted = self.0.admission.admit(&node_id).await;
         let created = client
             .create_sandbox(nodepb::NodeCreateRequest {
@@ -837,7 +856,9 @@ impl ApiService {
                 lessee,
                 ..Default::default()
             })
+            .instrument(tracing::debug_span!("node_create"))
             .await;
+        phases.mark("node");
         if created.as_ref().is_err_and(is_outcome_unknown) {
             if let Some(placed) = placed.as_mut() {
                 placed.keep_slot();
@@ -856,7 +877,10 @@ impl ApiService {
         if let Some(placed) = placed {
             placed.keep();
         }
-        self.settle_created(&sandbox, reserved).await?;
+        self.settle_created(&sandbox, reserved)
+            .instrument(tracing::debug_span!("settle"))
+            .await?;
+        phases.mark("settle");
         let mut sandbox = match public_ips.is_empty() {
             true => sandbox,
             false => {
@@ -2864,7 +2888,7 @@ impl Burrow for ApiService {
         &self,
         req: Request<api::CreateSandboxRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
-        use tracing::Instrument as _;
+        let phases = Phases::new();
         let metadata = req.metadata().clone();
         let req = req.into_inner();
         validate_request_id(&req.request_id)?;
@@ -2872,7 +2896,9 @@ impl Burrow for ApiService {
         // sandbox built on its node and missing from the registry.
         let api = self.clone();
         let (reply, created) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move { api.create_once(metadata, req, reply).await }.in_current_span());
+        tokio::spawn(
+            async move { api.create_once(metadata, req, reply, phases).await }.in_current_span(),
+        );
         created
             .await
             .map_err(|err| Status::internal(format!("the create did not finish: {err}")))?
@@ -5217,6 +5243,52 @@ fn answered(
             }
             Err(err)
         }
+    }
+}
+
+/// Where a create's time went, logged at debug level under
+/// `burrow::create`.
+struct Phases {
+    start: std::time::Instant,
+    last: std::time::Instant,
+    marks: Vec<(&'static str, std::time::Duration)>,
+}
+
+impl Phases {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            start: now,
+            last: now,
+            marks: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, phase: &'static str) {
+        let now = std::time::Instant::now();
+        self.marks.push((phase, now - self.last));
+        self.last = now;
+    }
+
+    fn log(&self, created: &Result<common::Sandbox, Status>) {
+        if !tracing::enabled!(target: "burrow::create", tracing::Level::DEBUG) {
+            return;
+        }
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        let phases = self
+            .marks
+            .iter()
+            .map(|(phase, took)| format!("{phase}={:.2}", ms(*took)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        tracing::debug!(
+            target: "burrow::create",
+            sandbox = created.as_ref().map(|s| s.id.as_str()).unwrap_or_default(),
+            is_created = created.is_ok(),
+            total_ms = format!("{:.2}", ms(self.start.elapsed())),
+            phases,
+            "create phases"
+        );
     }
 }
 

@@ -164,6 +164,10 @@ struct Args {
         env = "BURROW_ROUTE"
     )]
     route: String,
+    /// Print to stderr how long connecting to the orchestrator and the
+    /// command after it took.
+    #[arg(long = "timing", global = true, env = "BURROW_TIMING")]
+    is_timed: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -2816,7 +2820,10 @@ async fn main() -> anyhow::Result<()> {
     let api_key = load_api_key(args.api_key.as_deref(), args.api_key_file.as_deref())?;
     let _ = INSECURE.set(args.is_insecure);
     let _ = RELAYED.set(args.route == "orchestrator");
+    let begun = std::time::Instant::now();
     let channel = connect(&args.orchestrator, args.is_insecure).await?;
+    let connected = std::time::Instant::now();
+    let is_timed = args.is_timed;
     let mut client = BurrowClient::with_interceptor(channel, BearerAuth(api_key))
         .max_decoding_message_size(burrow_proto::MAX_MESSAGE_BYTES)
         .max_encoding_message_size(burrow_proto::MAX_MESSAGE_BYTES);
@@ -4402,6 +4409,14 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
+    }
+    if is_timed {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        eprintln!(
+            "connect {:.2} ms, command {:.2} ms",
+            ms(connected - begun),
+            ms(connected.elapsed())
+        );
     }
     Ok(())
 }
