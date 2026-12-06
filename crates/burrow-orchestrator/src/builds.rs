@@ -119,14 +119,7 @@ pub async fn runs_under(store: &Store, digest: &str) -> Result<String, Status> {
 /// Whether a build's sandboxes are shown their node's CPU rather than their
 /// pool's CPU baseline (`--cpu-baseline host`); false for a build whose
 /// manifest says nothing.
-pub async fn runs_on_host_cpu(store: &Store, digest: &str) -> Result<bool, Status> {
-    let build = store.get_build(digest).await.map_err(store_error)?;
-    Ok(build
-        .and_then(|build| serde_json::from_str::<Manifest>(&build.manifest).ok())
-        .is_some_and(|manifest| is_host_cpu(&manifest)))
-}
-
-fn is_host_cpu(manifest: &Manifest) -> bool {
+pub fn is_host_cpu(manifest: &Manifest) -> bool {
     manifest.config["host_cpu"].as_bool().unwrap_or(false)
 }
 

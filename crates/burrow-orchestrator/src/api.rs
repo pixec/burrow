@@ -615,6 +615,9 @@ impl ApiService {
         }
         let template = req.template;
         let build = crate::builds::resolve(crate::builds::store(&self.0)?, &template).await?;
+        // Read once; only what needs it refuses a build whose manifest
+        // cannot be read.
+        let manifest = crate::builds::manifest(crate::builds::store(&self.0)?, &build).await;
 
         // Placement is constrained by where the template lives and where any
         // private-network peers already are; both are node-local facts that a
@@ -657,9 +660,7 @@ impl ApiService {
             blkio_weight: resources.as_ref().map_or(0, |r| r.blkio_weight),
             is_nested_virt_enabled: is_nested,
             is_kvm_kernel_needed: is_nested
-                && crate::builds::boots_kernel(
-                    &crate::builds::manifest(crate::builds::store(&self.0)?, &build).await?,
-                ),
+                && crate::builds::boots_kernel(manifest.as_ref().map_err(Clone::clone)?),
             mem_mib: match resources.as_ref().map(|r| r.mem_mib).unwrap_or(0) {
                 0 => 512,
                 mem => mem as u64,
@@ -669,19 +670,18 @@ impl ApiService {
             arch: String::new(),
             hypervisor_version: String::new(),
             cpu: None,
-            is_cpu_baseline_wanted: !crate::builds::runs_on_host_cpu(
-                crate::builds::store(&self.0)?,
-                &build,
-            )
-            .await?,
+            is_cpu_baseline_wanted: !manifest.as_ref().is_ok_and(crate::builds::is_host_cpu),
             // The build decides.
-            hypervisor: self.template_hypervisor(&build).await?,
+            hypervisor: self.template_hypervisor(&manifest)?,
             kernel: None,
             policy_features: crate::registry::policy_features(req.policy.as_ref()),
             lessee: lessee.clone(),
         };
         self.require_lessee_for(
-            &crate::builds::runs_under(crate::builds::store(&self.0)?, &build).await?,
+            &manifest
+                .as_ref()
+                .map(crate::builds::hypervisor_of)
+                .unwrap_or_default(),
             &lessee,
         )?;
         self.require_volume_lessee(
@@ -1292,16 +1292,21 @@ impl ApiService {
         }))
     }
 
-    /// The hypervisor the build `template` runs under, from its manifest.
+    /// The hypervisor a build runs under, from its manifest.
     ///
     /// Empty, meaning any, when every healthy node offers the same ones: a
     /// node only holds a build it can boot.
-    async fn template_hypervisor(&self, template: &str) -> Result<String, Status> {
+    fn template_hypervisor(
+        &self,
+        manifest: &Result<burrow_common::build::Manifest, Status>,
+    ) -> Result<String, Status> {
         if self.0.nodes.is_uniform_in_hypervisors() {
             return Ok(String::new());
         }
-        let manifest = crate::builds::manifest(crate::builds::store(&self.0)?, template).await?;
-        Ok(crate::builds::hypervisor_of(&manifest))
+        manifest
+            .as_ref()
+            .map(crate::builds::hypervisor_of)
+            .map_err(Clone::clone)
     }
 
     /// The bound secrets for the credential services a Kit template's
