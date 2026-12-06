@@ -350,32 +350,25 @@ impl ApiService {
         request_id: &str,
         sandbox_id: &str,
     ) -> Result<Result<crate::sandboxes::RequestClaim, common::Sandbox>, Status> {
+        // A create that made a sandbox keeps the claim as long as the
+        // sandbox lives, so a claim taken here has no sandbox behind it.
         let deadline = std::time::Instant::now() + REQUEST_WAIT;
-        let claim = loop {
-            if let Some(sandbox) = self.0.sandboxes.by_request(request_id).await {
-                return Ok(Err(sandbox));
-            }
+        loop {
             match self.0.sandboxes.claim_request(request_id, sandbox_id).await {
-                Ok(claim) => break claim,
-                Err(err)
-                    if err.code() == tonic::Code::Aborted
-                        && std::time::Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(REQUEST_POLL).await
-                }
+                Ok(claim) => return Ok(Ok(claim)),
                 Err(err) if err.code() == tonic::Code::Aborted => {
-                    return Err(Status::aborted(format!(
-                        "a create with request id {request_id} is still running; retry it"
-                    )));
+                    if let Some(sandbox) = self.0.sandboxes.by_request(request_id).await {
+                        return Ok(Err(sandbox));
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Status::aborted(format!(
+                            "a create with request id {request_id} is still running; retry it"
+                        )));
+                    }
+                    tokio::time::sleep(REQUEST_POLL).await
                 }
                 Err(err) => return Err(err),
             }
-        };
-        // The create holding the claim may have finished between the lookup
-        // and the claim.
-        match self.0.sandboxes.by_request(request_id).await {
-            Some(sandbox) => Ok(Err(sandbox)),
-            None => Ok(Ok(claim)),
         }
     }
 
