@@ -717,6 +717,19 @@ impl ApiService {
         // took, out of capacity belonging to whatever create runs alongside it.
         let mut charged = true;
         let mut pinned_slot = None;
+        let ahead = common::Sandbox {
+            build_digest: build.clone(),
+            lessee: lessee.clone(),
+            ..stub(
+                &sandbox_id,
+                "",
+                &req.name,
+                &req.tags,
+                &template,
+                &req.request_id,
+                req.policy.as_ref(),
+            )
+        };
         phases.mark("resolve");
         let node_id = match pinned {
             Some(node_id) => {
@@ -762,6 +775,7 @@ impl ApiService {
                     &sandbox_id,
                     std::collections::HashSet::new(),
                     deadline,
+                    Some(&ahead),
                 )
                 .instrument(tracing::debug_span!("place"))
                 .await
@@ -790,6 +804,22 @@ impl ApiService {
         };
         tracing::Span::current().record("template", template.as_str());
         tracing::Span::current().record("node_id", node_id.as_str());
+        match charged {
+            // Written with the slot.
+            true => reserved.written_on(&node_id),
+            false => {
+                self.0
+                    .sandboxes
+                    .write_ahead(
+                        &mut reserved,
+                        common::Sandbox {
+                            node_id: node_id.clone(),
+                            ..ahead
+                        },
+                    )
+                    .await?
+            }
+        }
         phases.mark("place");
 
         // Placement charged the node for this sandbox; every failure from here
@@ -814,28 +844,6 @@ impl ApiService {
             .kit_credentials(&mut client, &node_id, &build, subject)
             .await?;
         phases.mark("prepare");
-
-        self.0
-            .sandboxes
-            .write_ahead(
-                &mut reserved,
-                common::Sandbox {
-                    build_digest: build.clone(),
-                    lessee: lessee.clone(),
-                    ..stub(
-                        &sandbox_id,
-                        &node_id,
-                        &req.name,
-                        &req.tags,
-                        &template,
-                        &req.request_id,
-                        req.policy.as_ref(),
-                    )
-                },
-            )
-            .instrument(tracing::debug_span!("write_ahead"))
-            .await?;
-        phases.mark("write_ahead");
         let _admitted = self.0.admission.admit(&node_id).await;
         let created = client
             .create_sandbox(nodepb::NodeCreateRequest {
@@ -1004,7 +1012,20 @@ impl ApiService {
         &self,
         want: &crate::registry::Placement,
         holder: Option<&str>,
+        excluded: std::collections::HashSet<String>,
+    ) -> Result<String, crate::registry::PlacementError> {
+        self.place_writing(want, holder, excluded, None).await
+    }
+
+    /// [`place_avoiding`](Self::place_avoiding), writing the row of `ahead`,
+    /// a sandbox about to be created, on the node chosen. A slot, the
+    /// capacity and that row are taken in one transaction.
+    async fn place_writing(
+        &self,
+        want: &crate::registry::Placement,
+        holder: Option<&str>,
         mut excluded: std::collections::HashSet<String>,
+        ahead: Option<&common::Sandbox>,
     ) -> Result<String, crate::registry::PlacementError> {
         let mut full = false;
         loop {
@@ -1024,34 +1045,39 @@ impl ApiService {
                 &want.template,
                 want.mem_mib,
             );
-            if let Some(store) = &self.0.store {
-                match store.reserve_capacity(&node_id, cpu_millis, mem_mib).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.0
-                            .nodes
-                            .release(&node_id, cpu_millis, mem_mib, want.disk_bytes);
-                        excluded.insert(node_id);
-                        continue;
-                    }
-                    Err(err) => {
-                        self.0
-                            .nodes
-                            .release(&node_id, cpu_millis, mem_mib, want.disk_bytes);
-                        return Err(crate::registry::PlacementError::Store(err.to_string()));
+            let Some(holder) = holder else {
+                if let Some(store) = &self.0.store {
+                    match store.reserve_capacity(&node_id, cpu_millis, mem_mib).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            self.0
+                                .nodes
+                                .release(&node_id, cpu_millis, mem_mib, want.disk_bytes);
+                            excluded.insert(node_id);
+                            continue;
+                        }
+                        Err(err) => {
+                            self.0
+                                .nodes
+                                .release(&node_id, cpu_millis, mem_mib, want.disk_bytes);
+                            return Err(crate::registry::PlacementError::Store(err.to_string()));
+                        }
                     }
                 }
-            }
-            let Some(holder) = holder else {
                 return Ok(node_id);
             };
+            let placing = burrow_store::Placing {
+                capacity: self.0.store.is_some().then_some((cpu_millis, mem_mib)),
+                ahead: ahead.map(|stub| crate::sandboxes::ahead_row(stub, &node_id)),
+            };
             let refused = match self
-                .claim_slot(
+                .claim_slot_placing(
                     &node_id,
                     holder,
                     &want.lessee,
                     &want.hypervisor,
                     &want.template,
+                    Some(&placing),
                 )
                 .await
             {
@@ -1061,20 +1087,14 @@ impl ApiService {
                 }
                 Err(refused) => refused,
             };
+            // Refused, nothing was taken in the store.
             self.0
                 .nodes
                 .release(&node_id, cpu_millis, mem_mib, want.disk_bytes);
-            release_in_store(
-                &self.0.nodes,
-                self.0.store.clone(),
-                &node_id,
-                cpu_millis,
-                mem_mib,
-            );
             match refused {
                 leases::SlotRefused::Full(_) => full = true,
-                leases::SlotRefused::NotLeased(_) => {}
-                leases::SlotRefused::Store(err) => {
+                leases::SlotRefused::NotLeased(_) | leases::SlotRefused::NoRoom(_) => {}
+                leases::SlotRefused::Exists(err) | leases::SlotRefused::Store(err) => {
                     return Err(crate::registry::PlacementError::Store(err));
                 }
             }
@@ -1631,7 +1651,11 @@ impl ApiService {
                         early = Some(slot);
                         Some(node_id)
                     }
-                    Err(leases::SlotRefused::Full(_) | leases::SlotRefused::NotLeased(_)) => None,
+                    Err(
+                        leases::SlotRefused::Full(_)
+                        | leases::SlotRefused::NotLeased(_)
+                        | leases::SlotRefused::NoRoom(_),
+                    ) => None,
                     Err(refused) => return Err(refused.into_status()),
                 }
             }
@@ -1713,7 +1737,7 @@ impl ApiService {
                     false => None,
                 };
                 let placed = match self
-                    .place_until(&want, sandbox_id, excluded.clone(), restoring)
+                    .place_until(&want, sandbox_id, excluded.clone(), restoring, None)
                     .await
                 {
                     Err(_) if !is_memory_required => {
@@ -1722,7 +1746,7 @@ impl ApiService {
                             cpu: None,
                             ..want.clone()
                         };
-                        self.place_until(&booting, sandbox_id, excluded, deadline)
+                        self.place_until(&booting, sandbox_id, excluded, deadline, None)
                             .await
                     }
                     placed => placed,

@@ -80,6 +80,10 @@ pub enum SlotRefused {
     NotLeased(String),
     /// A cap is reached, with the usage that reached it.
     Full(String),
+    /// The node lacks the capacity asked for with the slot.
+    NoRoom(String),
+    /// The row asked to be written with the slot exists.
+    Exists(String),
     Store(String),
 }
 
@@ -90,6 +94,8 @@ impl SlotRefused {
             SlotRefused::Full(usage) => {
                 Status::resource_exhausted(format!("no slot free: {usage}"))
             }
+            SlotRefused::NoRoom(why) => Status::resource_exhausted(why),
+            SlotRefused::Exists(why) => Status::already_exists(why),
             SlotRefused::Store(err) => Status::unavailable(format!("taking a slot: {err}")),
         }
     }
@@ -113,11 +119,26 @@ impl ApiService {
         hypervisor: &str,
         template: &str,
     ) -> Result<SlotGuard, SlotRefused> {
+        self.claim_slot_placing(node_id, holder, lessee, hypervisor, template, None)
+            .await
+    }
+
+    /// [`claim_slot`](Self::claim_slot), taking with the slot what `placing`
+    /// asks for, all or nothing.
+    pub(super) async fn claim_slot_placing(
+        &self,
+        node_id: &str,
+        holder: &str,
+        lessee: &str,
+        hypervisor: &str,
+        template: &str,
+        placing: Option<&burrow_store::Placing>,
+    ) -> Result<SlotGuard, SlotRefused> {
         let store = Arc::clone(self.0.sandboxes.store());
         let class = self.0.nodes.slot_class(node_id, hypervisor, template);
         let rules = self.0.nodes.rules(node_id);
         let claimed = store
-            .claim_slot(
+            .place_on_node(
                 &burrow_store::SlotClaim {
                     holder: holder.to_string(),
                     node_id: node_id.to_string(),
@@ -126,6 +147,7 @@ impl ApiService {
                     at_ms: burrow_common::unix_now_ms(),
                 },
                 &rules,
+                placing,
             )
             .await
             .map_err(|err| SlotRefused::Store(err.to_string()))?;
@@ -156,6 +178,12 @@ impl ApiService {
                 },
                 who(lessee)
             ))),
+            burrow_store::Claimed::NoRoom => Err(SlotRefused::NoRoom(format!(
+                "node {node_id} has no room for the sandbox"
+            ))),
+            burrow_store::Claimed::Exists => {
+                Err(SlotRefused::Exists(format!("sandbox {holder} exists")))
+            }
         }
     }
 
@@ -208,10 +236,11 @@ impl ApiService {
         holder: &str,
         excluded: std::collections::HashSet<String>,
         deadline: Option<std::time::Instant>,
+        ahead: Option<&burrow_proto::common::v1::Sandbox>,
     ) -> Result<String, crate::registry::PlacementError> {
         loop {
             match self
-                .place_avoiding(want, Some(holder), excluded.clone())
+                .place_writing(want, Some(holder), excluded.clone(), ahead)
                 .await
             {
                 Err(crate::registry::PlacementError::NoSlot { .. })

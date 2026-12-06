@@ -131,6 +131,19 @@ pub enum Claimed {
         used: u32,
         max: u32,
     },
+    /// The node lacks the capacity a placement asked for.
+    NoRoom,
+    /// The row a placement would write ahead exists already.
+    Exists,
+}
+
+/// What a placement takes on its node with its slot: capacity, in
+/// thousandths of a CPU and MiB, and the row written ahead of asking the
+/// node to build the sandbox, which is written on the slot's node.
+#[derive(Debug, Clone, Default)]
+pub struct Placing {
+    pub capacity: Option<(u64, u64)>,
+    pub ahead: Option<super::PlacementRow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,16 +402,51 @@ impl Store {
     /// caps allow it, checked and taken in one transaction. A holder that has
     /// the slot already keeps it.
     pub async fn claim_slot(&self, claim: &SlotClaim, rules: &NodeRules) -> Result<Claimed> {
+        self.place_on_node(claim, rules, None).await
+    }
+
+    /// [`claim_slot`](Self::claim_slot), taking with the slot, in the same
+    /// transaction, the capacity `placing` asks for and the placement row
+    /// written ahead of asking the node to build it. Nothing is taken unless
+    /// all of it is.
+    pub async fn place_on_node(
+        &self,
+        claim: &SlotClaim,
+        rules: &NodeRules,
+        placing: Option<&Placing>,
+    ) -> Result<Claimed> {
         let claimed = on_pool!(self, pool => {
             let mut tx = pool.begin_write().await?;
             lock_node!(self, tx, &claim.node_id);
-            let held: Option<(String,)> = sqlx::query_as(
-                "SELECT lessee FROM node_leases WHERE node_id=$1 AND released_at=0",
+            if let Some((cpu_millis, mem_mib)) = placing.and_then(|placing| placing.capacity) {
+                let reserved = sqlx::query(
+                    "UPDATE nodes SET reserved_cpu_millis = reserved_cpu_millis + $2,
+                                      reserved_mem_mib = reserved_mem_mib + $3
+                     WHERE id=$1
+                       AND (cpu_capacity_millis = 0
+                            OR committed_cpu_millis + reserved_cpu_millis + $2
+                               <= cpu_capacity_millis)
+                       AND (is_reported = 0 OR free_mem_mib - reserved_mem_mib >= $3)",
+                )
+                .bind(&claim.node_id)
+                .bind(cpu_millis as i64)
+                .bind(mem_mib as i64)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if reserved == 0 {
+                    tx.rollback().await?;
+                    return Ok(Claimed::NoRoom);
+                }
+            }
+            let (holder, has): (Option<String>, i64) = sqlx::query_as(
+                "SELECT (SELECT lessee FROM node_leases WHERE node_id=$1 AND released_at=0),
+                        (SELECT COUNT(*) FROM node_slots WHERE holder=$2 AND node_id=$1)",
             )
             .bind(&claim.node_id)
-            .fetch_optional(&mut *tx)
+            .bind(&claim.holder)
+            .fetch_one(&mut *tx)
             .await?;
-            let holder = held.map(|(lessee,)| lessee);
             let is_allowed = match &holder {
                 Some(lessee) => *lessee == claim.lessee,
                 None => claim.lessee.is_empty() && !rules.is_lease_required,
@@ -407,48 +455,65 @@ impl Store {
                 tx.rollback().await?;
                 return Ok(Claimed::NotLeased(holder));
             }
-            let (has,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM node_slots WHERE holder=$1 AND node_id=$2",
-            )
-            .bind(&claim.holder)
-            .bind(&claim.node_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            if has > 0 {
-                tx.commit().await?;
-                return Ok(Claimed::Taken);
+            if has == 0 {
+                // A sandbox no node holds, its own written off, takes its
+                // slot here with it. A row written ahead is for a sandbox
+                // with none.
+                if placing.is_none() {
+                    sqlx::query(
+                        "DELETE FROM node_slots WHERE holder=$1 AND node_id<>$2
+                           AND EXISTS (SELECT 1 FROM placements WHERE id=$1 AND node_id='')",
+                    )
+                    .bind(&claim.holder)
+                    .bind(&claim.node_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                if !rules.caps.is_empty() {
+                    let counts: Vec<(String, i64)> = sqlx::query_as(
+                        "SELECT class, COUNT(*) FROM node_slots WHERE node_id=$1 GROUP BY class",
+                    )
+                    .bind(&claim.node_id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    if let Some(full) = full(&counts, rules, &claim.class) {
+                        tx.rollback().await?;
+                        return Ok(full);
+                    }
+                }
+                sqlx::query(
+                    "INSERT INTO node_slots (holder, node_id, class, lessee, at_ms)
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(&claim.holder)
+                .bind(&claim.node_id)
+                .bind(&claim.class)
+                .bind(&claim.lessee)
+                .bind(claim.at_ms)
+                .execute(&mut *tx)
+                .await?;
             }
-            // A sandbox no node holds, its own written off, takes its slot
-            // here with it.
-            sqlx::query(
-                "DELETE FROM node_slots WHERE holder=$1 AND node_id<>$2
-                   AND EXISTS (SELECT 1 FROM placements WHERE id=$1 AND node_id='')",
-            )
-            .bind(&claim.holder)
-            .bind(&claim.node_id)
-            .execute(&mut *tx)
-            .await?;
-            let counts: Vec<(String, i64)> = sqlx::query_as(
-                "SELECT class, COUNT(*) FROM node_slots WHERE node_id=$1 GROUP BY class",
-            )
-            .bind(&claim.node_id)
-            .fetch_all(&mut *tx)
-            .await?;
-            if let Some(full) = full(&counts, rules, &claim.class) {
-                tx.rollback().await?;
-                return Ok(full);
+            if let Some(row) = placing.and_then(|placing| placing.ahead.as_ref()) {
+                let inserted = sqlx::query(
+                    "INSERT INTO placements
+                       (id, node_id, record, version, generation, pending_since_ms, missed,
+                        report_hash, usage_at_ms)
+                     VALUES ($1, $2, $3, 1, $4, $5, 0, 0, 0)
+                     ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(&row.id)
+                .bind(&claim.node_id)
+                .bind(&row.record)
+                .bind(row.generation)
+                .bind(row.pending_since_ms)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if inserted == 0 {
+                    tx.rollback().await?;
+                    return Ok(Claimed::Exists);
+                }
             }
-            sqlx::query(
-                "INSERT INTO node_slots (holder, node_id, class, lessee, at_ms)
-                 VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(&claim.holder)
-            .bind(&claim.node_id)
-            .bind(&claim.class)
-            .bind(&claim.lessee)
-            .bind(claim.at_ms)
-            .execute(&mut *tx)
-            .await?;
             tx.commit().await?;
             Claimed::Taken
         });
@@ -726,6 +791,114 @@ mod tests {
             caps: caps.iter().map(|(c, n)| (c.to_string(), *n)).collect(),
             ..Default::default()
         }
+    }
+
+    async fn node_with_room(store: &Store, id: &str, cpu_millis: u64, mem_mib: u64) {
+        let node = crate::NodeRow {
+            id: id.into(),
+            info: vec![1],
+            status: vec![1],
+            cpu_capacity_millis: cpu_millis,
+            ..Default::default()
+        };
+        store
+            .register_node(&node, None, 4096)
+            .await
+            .unwrap()
+            .unwrap();
+        let beat = crate::NodeReport {
+            node: crate::NodeRow {
+                free_mem_mib: mem_mib,
+                ..node
+            },
+            seq: 1,
+            ..Default::default()
+        };
+        store
+            .reconcile_node(&beat, |_| None, |_, _| None)
+            .await
+            .unwrap();
+    }
+
+    fn placing(id: &str) -> Placing {
+        Placing {
+            capacity: Some((1000, 512)),
+            ahead: Some(crate::PlacementRow {
+                id: id.into(),
+                record: vec![1],
+                generation: 1,
+                pending_since_ms: 1,
+                ..Default::default()
+            }),
+        }
+    }
+
+    async fn reserved(store: &Store, node: &str) -> (i64, i64) {
+        let row = store
+            .list_nodes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == node)
+            .unwrap();
+        (row.reserved_cpu_millis, row.reserved_mem_mib)
+    }
+
+    #[tokio::test]
+    async fn a_placement_takes_its_slot_capacity_and_row_or_nothing() {
+        let store = Store::open_in_memory().await.unwrap();
+        node_with_room(&store, "n", 2000, 4096).await;
+        let rules = capped(&[("", 2)]);
+        let place = |holder: &'static str| {
+            let store = &store;
+            let rules = &rules;
+            async move {
+                store
+                    .place_on_node(&claim(holder, "n", "fc", ""), rules, Some(&placing(holder)))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(place("a").await, Claimed::Taken);
+        let row = store.get_placement("a").await.unwrap().unwrap();
+        assert_eq!((row.node_id.as_str(), row.pending_since_ms), ("n", 1));
+        assert_eq!(reserved(&store, "n").await, (1000, 512));
+
+        // The row exists: neither the slot nor the capacity is taken.
+        let again = Placing {
+            ahead: Some(crate::PlacementRow {
+                id: "a".into(),
+                ..Default::default()
+            }),
+            ..placing("a")
+        };
+        assert_eq!(
+            store
+                .place_on_node(&claim("b", "n", "fc", ""), &rules, Some(&again))
+                .await
+                .unwrap(),
+            Claimed::Exists
+        );
+        assert_eq!(store.list_slots(Some("n")).await.unwrap().len(), 1);
+        assert_eq!(reserved(&store, "n").await, (1000, 512));
+
+        assert_eq!(place("b").await, Claimed::Taken);
+        // The cap is reached and the cpu is spent: refused for room first,
+        // and nothing is left behind.
+        assert_eq!(place("c").await, Claimed::NoRoom);
+        assert!(store.get_placement("c").await.unwrap().is_none());
+        store.release_capacity("n", 1000, 512).await.unwrap();
+        assert_eq!(
+            place("c").await,
+            Claimed::Full {
+                class: String::new(),
+                used: 2,
+                max: 2
+            }
+        );
+        assert!(store.get_placement("c").await.unwrap().is_none());
+        assert_eq!(reserved(&store, "n").await, (1000, 512));
+        assert_eq!(store.list_slots(Some("n")).await.unwrap().len(), 2);
     }
 
     #[tokio::test]

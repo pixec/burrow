@@ -1025,6 +1025,115 @@ async fn racing_slot_claims_never_pass_a_cap_on_postgres() {
     stores[0].release_lease(&node, "acme", 2, "").await.unwrap();
 }
 
+/// Replicas racing to place on one node take no more capacity or slots than
+/// it has, and every placement that won wrote its row with its slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn racing_placements_take_room_slots_and_rows_together_on_postgres() {
+    use burrow_store::{Claimed, NodeRules, Placing, SlotClaim};
+    let url = std::env::var("BURROW_TEST_DATABASE_URL").unwrap();
+    let run = format!("pl{}", std::process::id());
+    let mut stores = Vec::new();
+    for _ in 0..4 {
+        stores.push(Store::connect_postgres(&url).await.unwrap());
+    }
+    let node = NodeRow {
+        id: format!("{run}_node"),
+        info: vec![1],
+        status: vec![1],
+        cpu_capacity_millis: 5000,
+        ..Default::default()
+    };
+    stores[0]
+        .register_node(&node, None, 4096)
+        .await
+        .unwrap()
+        .unwrap();
+    stores[0]
+        .reconcile_node(
+            &NodeReport {
+                node: NodeRow {
+                    free_mem_mib: 8192,
+                    ..node.clone()
+                },
+                seq: 1,
+                ..Default::default()
+            },
+            |_| None,
+            |_, _| None,
+        )
+        .await
+        .unwrap();
+    // Room for five by cpu, a cap of three slots.
+    let rules = NodeRules {
+        caps: vec![(String::new(), 3)],
+        ..Default::default()
+    };
+    let placed = futures::future::join_all((0..24).map(|i| {
+        let store = &stores[i % stores.len()];
+        let (rules, node, run) = (&rules, &node, &run);
+        async move {
+            let holder = format!("{run}_s{i}");
+            store
+                .place_on_node(
+                    &SlotClaim {
+                        holder: holder.clone(),
+                        node_id: node.id.clone(),
+                        class: "fc".into(),
+                        lessee: String::new(),
+                        at_ms: 1,
+                    },
+                    rules,
+                    Some(&Placing {
+                        capacity: Some((1000, 512)),
+                        ahead: Some(PlacementRow {
+                            id: holder,
+                            record: vec![1],
+                            generation: 1,
+                            pending_since_ms: 1,
+                            ..Default::default()
+                        }),
+                    }),
+                )
+                .await
+                .unwrap()
+        }
+    }))
+    .await;
+    let won: Vec<usize> = (0..24).filter(|i| placed[*i] == Claimed::Taken).collect();
+    assert_eq!(won.len(), 3);
+    let row = stores[0]
+        .list_nodes()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == node.id)
+        .unwrap();
+    assert_eq!(
+        (row.reserved_cpu_millis, row.reserved_mem_mib),
+        (3000, 1536)
+    );
+    assert_eq!(stores[0].list_slots(Some(&node.id)).await.unwrap().len(), 3);
+    for i in 0..24 {
+        let placement = stores[0]
+            .get_placement(&format!("{run}_s{i}"))
+            .await
+            .unwrap();
+        assert_eq!(placement.is_some(), won.contains(&i));
+    }
+    for i in won {
+        stores[0]
+            .remove_placement_at(&format!("{run}_s{i}"), &node.id, 1)
+            .await
+            .unwrap();
+    }
+    let epoch = stores[0].leader_epoch().await.unwrap();
+    stores[0]
+        .write_off_node(&node.id, i64::MAX, epoch, |_| None)
+        .await
+        .unwrap();
+}
+
 /// The lease, slot and pending-placement statements on Postgres: a lease is
 /// refused on a node a sandbox occupies however many rows name it, a
 /// recovered sandbox moves its slot, and a pending placement round-trips.

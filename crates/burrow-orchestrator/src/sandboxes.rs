@@ -669,18 +669,7 @@ impl SandboxRegistry {
         reservation: &mut Reservation,
         stub: common::Sandbox,
     ) -> Result<(), Status> {
-        let stub = common::Sandbox {
-            state: common::SandboxState::Creating as i32,
-            ..stub
-        };
-        let row = burrow_store::PlacementRow {
-            id: stub.id.clone(),
-            node_id: stub.node_id.clone(),
-            record: encode(&stub),
-            generation: FIRST_GENERATION,
-            pending_since_ms: burrow_common::unix_now_ms(),
-            ..Default::default()
-        };
+        let row = ahead_row(&stub, &stub.node_id);
         if !self
             .store
             .insert_placement(&row)
@@ -692,7 +681,7 @@ impl SandboxRegistry {
                 stub.id
             )));
         }
-        reservation.written_on = Some(stub.node_id);
+        reservation.written_on(&stub.node_id);
         Ok(())
     }
 
@@ -1267,6 +1256,29 @@ pub struct Reservation {
 impl Reservation {
     pub fn keep(mut self) {
         self.is_kept = true;
+    }
+
+    /// Notes the row written ahead of the create on `node_id`, which is
+    /// given back with the name.
+    pub fn written_on(&mut self, node_id: &str) {
+        self.written_on = Some(node_id.to_string());
+    }
+}
+
+/// The row written ahead of asking `node_id` to build `stub`.
+pub fn ahead_row(stub: &common::Sandbox, node_id: &str) -> burrow_store::PlacementRow {
+    let stub = common::Sandbox {
+        node_id: node_id.to_string(),
+        state: common::SandboxState::Creating as i32,
+        ..stub.clone()
+    };
+    burrow_store::PlacementRow {
+        id: stub.id.clone(),
+        node_id: stub.node_id.clone(),
+        record: encode(&stub),
+        generation: FIRST_GENERATION,
+        pending_since_ms: burrow_common::unix_now_ms(),
+        ..Default::default()
     }
 }
 

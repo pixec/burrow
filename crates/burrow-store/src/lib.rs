@@ -542,7 +542,7 @@ pub use builds::{BUILDING, DROPPED, FAILED, READY};
 pub use builds::{BuildRow, Finished, TagRow, TemplateRow};
 pub use leases::{
     Claimed, GRANTED, Granted, LeaseEventFilter, LeaseEventRow, LeaseRow, NodeRules,
-    PendingPlacementRow, RELEASE_REFUSED, RELEASED, Released, SlotClaim, SlotRow,
+    PendingPlacementRow, Placing, RELEASE_REFUSED, RELEASED, Released, SlotClaim, SlotRow,
 };
 
 #[cfg(unix)]
