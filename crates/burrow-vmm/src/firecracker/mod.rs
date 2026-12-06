@@ -240,10 +240,12 @@ impl MicroVm {
             let _ = vm.process.kill().await;
             return Err(err);
         }
+        vm.phases.mark("configure");
         if let Err(err) = vm.api.start_instance().await {
             let _ = vm.process.kill().await;
             return Err(cpu_config::name_refused_msrs(err, &vm.spec.cpu.template));
         }
+        vm.phases.mark("start");
         vm.boot_latency = start.elapsed();
         tracing::info!(
             vm_id = vm.spec.vm_id,

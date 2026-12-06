@@ -131,6 +131,7 @@ pub struct ChVm {
     seal: Option<crate::sealed::Sealer>,
     /// The most memory a snapshot of it holds, in MiB.
     snapshot_mib: u32,
+    phases: crate::Phases,
 }
 
 impl Drop for ChVm {
@@ -145,6 +146,7 @@ impl Drop for ChVm {
 impl ChVm {
     pub(crate) async fn boot(spec: MachineSpec, config: CloudHypervisorConfig) -> Result<Self> {
         let started = Instant::now();
+        let mut phases = crate::Phases::start();
         mount_scratch(&spec, &config)?;
         let mut vm_config = config::vm_config(&spec, &config, std::env::consts::ARCH)?;
         jail::set_landlock(&mut vm_config, config.jail.is_some());
@@ -158,14 +160,17 @@ impl ChVm {
         if let Some(tpm) = &spec.devices.tpm {
             crate::swtpm::start(tpm, true).await?;
         }
-        let spawned = Self::spawn(&spec, &config, read_only).await;
+        let spawned = Self::spawn(&spec, &config, read_only, &mut phases).await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
         let booted = async {
             vm.api.put("/api/v1/vm.create", &vm_config).await?;
+            phases.mark("create");
             for nic in nics {
                 vm.add_net(nic).await?;
             }
+            phases.mark("net");
             vm.api.put_empty("/api/v1/vm.boot").await?;
+            phases.mark("boot");
             if spec.devices.console == crate::ConsoleSpec::Interactive {
                 vm.attach_console().await?;
             }
@@ -177,6 +182,7 @@ impl ChVm {
             return Err(vm.explain(err).await);
         }
         vm.boot_latency = started.elapsed();
+        vm.phases = phases;
         tracing::info!(
             vm_id = spec.vm_id,
             pid = vm.pid(),
@@ -192,6 +198,7 @@ impl ChVm {
         resume: bool,
     ) -> Result<Self> {
         let started = Instant::now();
+        let mut phases = crate::Phases::start();
         mount_scratch(&spec, &config)?;
         let (restore_dir, vm_config, last_host_port, grant) =
             unpack(&spec, config.jail.as_ref()).await?;
@@ -201,11 +208,12 @@ impl ChVm {
         }
         let source = jail::vmm_workdir(&spec.workdir, config.jail.as_ref())?.join(&restore_dir);
         let source_url = format!("file://{}", source.display());
-        let spawned = Self::spawn(&spec, &config, read_only).await;
+        let spawned = Self::spawn(&spec, &config, read_only, &mut phases).await;
         let mut vm = without_tpm_on_error(&spec, spawned).await?;
         let loaded = async {
             vm.restore_with_taps(&source_url, &vm_config).await?;
             vm.wait_until_loaded().await?;
+            phases.mark("load");
             if spec.devices.console == crate::ConsoleSpec::Interactive {
                 vm.attach_console().await?;
             }
@@ -230,6 +238,7 @@ impl ChVm {
             return Err(vm.explain(err).await);
         }
         vm.boot_latency = started.elapsed();
+        vm.phases = phases;
         tracing::info!(
             vm_id = spec.vm_id,
             latency_ms = vm.boot_latency.as_millis() as u64,
@@ -247,6 +256,7 @@ impl ChVm {
         spec: &MachineSpec,
         config: &CloudHypervisorConfig,
         read_only: Vec<PathBuf>,
+        phases: &mut crate::Phases,
     ) -> Result<Self> {
         if !config.bin.exists() {
             return Err(Error::BinaryNotFound(config.bin.clone()));
@@ -283,6 +293,7 @@ impl ChVm {
             spec.is_limits_required,
         )?;
         let log = spec.workdir.join(VMM_LOG);
+        phases.mark("prespawn");
         let spawned = crate::child::spawn_logged(
             program,
             &args,
@@ -310,11 +321,14 @@ impl ChVm {
             is_counting: Default::default(),
             seal: spec.seal.clone(),
             snapshot_mib: spec.memory.mib + spec.memory.hotplug_mib,
+            phases: crate::Phases::default(),
         };
+        phases.mark("spawn");
         if let Err(err) = vm.process.wait_for_socket(&socket).await {
             vm.stop().await;
             return Err(err);
         }
+        phases.mark("api_ready");
         Ok(vm)
     }
 
@@ -465,6 +479,10 @@ impl Machine for ChVm {
 
     fn boot_latency(&self) -> Duration {
         self.boot_latency
+    }
+
+    fn phases(&self) -> crate::Phases {
+        self.phases.clone()
     }
 
     async fn pause(&self) -> Result<()> {
