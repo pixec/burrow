@@ -11013,6 +11013,7 @@ impl SandboxManager {
                     disk_io: crate::diskio::of(None),
                 },
             );
+            spec.cpu.template = guest_cpu(environment, hypervisor)?.1;
             if tokio::fs::try_exists(workdir.join(crate::warm::PREFETCH_PLAN))
                 .await
                 .unwrap_or(false)
