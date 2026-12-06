@@ -71,7 +71,8 @@ pub struct Detected {
     pub version: String,
     pub capabilities: Capabilities,
     pub source: Source,
-    /// Burrow attaches every device over virtio-pci, under both hypervisors.
+    /// Burrow attaches devices over virtio-pci under both hypervisors, unless a
+    /// node puts Firecracker's on MMIO.
     pub is_virtio_pci_built_in: bool,
     /// The image carries a PVH entry point, which Cloud Hypervisor enters an
     /// x86_64 vmlinux through.

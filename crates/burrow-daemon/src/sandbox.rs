@@ -317,6 +317,8 @@ pub struct NodeConfig {
     pub firecracker_bin: PathBuf,
     pub firecracker_io_engine: burrow_vmm::IoEngine,
     pub is_firecracker_huge_page_fill_enabled: bool,
+    /// Firecracker's devices are on MMIO, so none can be hotplugged.
+    pub is_firecracker_mmio: bool,
     /// Appended to every guest kernel command line.
     pub extra_boot_args: String,
     /// Boots every guest with a verbose console, as a create can ask for one.
@@ -459,6 +461,15 @@ impl NodeConfig {
         crate::template::builds_dir(&self.data_dir)
     }
 
+    /// What `hypervisor` can do as this node runs it.
+    pub(crate) fn capabilities(&self, hypervisor: Hypervisor) -> burrow_vmm::Capabilities {
+        let mut capabilities = hypervisor.capabilities();
+        if hypervisor == Hypervisor::Firecracker && self.is_firecracker_mmio {
+            capabilities.is_drive_hotplug_supported = false;
+        }
+        capabilities
+    }
+
     pub(crate) fn vmm_overhead_mib(&self, hypervisor: Hypervisor) -> u32 {
         self.vmm_memory_overhead_mib
             .get(&hypervisor)
@@ -489,12 +500,10 @@ impl NodeConfig {
                     }),
                     io_engine: self.firecracker_io_engine,
                     is_huge_page_fill_enabled: self.is_firecracker_huge_page_fill_enabled,
-                    // Volumes are hotplugged onto sandboxes restored from a
-                    // warm snapshot, and hotplug needs PCI. Set for every VM
-                    // rather than only those with volumes, because a snapshot
-                    // cannot be restored under a different transport than it
-                    // was taken with, and warm snapshots are shared.
-                    is_pci_enabled: true,
+                    // Node-wide rather than per VM: a snapshot keeps the
+                    // transport it was taken with, and warm snapshots are
+                    // shared by sandboxes that may need a volume hotplugged.
+                    is_pci_enabled: !self.is_firecracker_mmio,
                 })
             }
             Hypervisor::CloudHypervisor => {
@@ -10039,7 +10048,7 @@ impl SandboxManager {
             kernel.as_ref(),
             policy.resources.as_ref().unwrap_or(&Default::default()),
         )?;
-        let capabilities = hypervisor.capabilities();
+        let capabilities = self.config.capabilities(hypervisor);
         if !capabilities.runs(guest_os) {
             return Err(Status::failed_precondition(format!(
                 "template {template} is a {} guest, which {hypervisor} cannot run",
@@ -12185,7 +12194,7 @@ impl SandboxManager {
         // source decides, whatever the template says now.
         let hypervisor = source.hypervisor()?;
         self.require_hypervisor(hypervisor)?;
-        let capabilities = hypervisor.capabilities();
+        let capabilities = self.config.capabilities(hypervisor);
         let workdir = self.config.sandbox_dir(&id, hypervisor);
         let mut resources = policy.resources.clone().unwrap_or_default();
         self.require_nested_virt(hypervisor, &resources)?;
@@ -13046,7 +13055,10 @@ impl SandboxManager {
             .resources = Some(resources.clone());
         let environment = self.environment_of(&sandbox).await;
         // Hotplugged once the agent is up, as a create does.
-        let is_hotplugged = sandbox.hypervisor.capabilities().is_drive_hotplug_supported
+        let is_hotplugged = self
+            .config
+            .capabilities(sandbox.hypervisor)
+            .is_drive_hotplug_supported
             && !crate::macnode::is_macos(guest_os);
         let (boot_volumes, hotplugged): (&[common::VolumeMount], &[common::VolumeMount]) =
             match is_hotplugged {
@@ -16684,6 +16696,7 @@ pub(crate) mod tests {
                 firecracker_bin: "/nonexistent/firecracker".into(),
                 firecracker_io_engine: Default::default(),
                 is_firecracker_huge_page_fill_enabled: true,
+                is_firecracker_mmio: false,
                 extra_boot_args: String::new(),
                 is_console_verbose: false,
                 min_agent_timeout: std::time::Duration::from_millis(1),

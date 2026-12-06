@@ -78,6 +78,15 @@ pub struct ServeArgs {
         env = "BURROWD_FIRECRACKER_HUGE_PAGES"
     )]
     pub is_firecracker_huge_page_fill_enabled: bool,
+    /// Attach Firecracker's virtio devices over MMIO rather than PCI. A guest
+    /// boots about 30 ms sooner without the PCI bus to enumerate, but no
+    /// drive can be attached to a running guest: a volume is attached at
+    /// boot, a create with volumes boots cold rather than from a warm
+    /// snapshot, and a fork or snapshot is restored without new volumes.
+    /// Saved state follows the transport, so state saved under the other
+    /// setting does not restore.
+    #[arg(long = "firecracker-mmio", env = "BURROWD_FIRECRACKER_MMIO")]
+    pub is_firecracker_mmio: bool,
     /// Hypervisors this node offers, comma-separated: `firecracker`,
     /// `cloud-hypervisor`, and `vz` on a Mac. A template records one when it
     /// is built, and its
@@ -2186,7 +2195,10 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             .map_err(|err| anyhow::anyhow!("cannot open node store: {err}"))?,
     );
 
-    let firecracker_version = vmm_version(&args.firecracker).await;
+    let firecracker_version = burrow_vmm::firecracker::transport_version(
+        &vmm_version(&args.firecracker).await,
+        !args.is_firecracker_mmio,
+    );
     let cloud_hypervisor_version = vmm_version(&args.cloud_hypervisor).await;
     crate::warm::set_vmm_versions(
         [
@@ -2398,6 +2410,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             firecracker_bin: args.firecracker.clone(),
             firecracker_io_engine: args.firecracker_io_engine,
             is_firecracker_huge_page_fill_enabled: args.is_firecracker_huge_page_fill_enabled,
+            is_firecracker_mmio: args.is_firecracker_mmio,
             extra_boot_args: args.guest_boot_args.clone(),
             is_console_verbose: args.guest_console_verbose,
             min_agent_timeout: Duration::from_secs(args.agent_timeout),
@@ -3070,6 +3083,24 @@ mod tests {
         assert!(huge(&[]));
         assert!(!huge(&["--firecracker-huge-pages", "false"]));
         assert!(huge(&["--firecracker-huge-pages", "true"]));
+    }
+
+    #[test]
+    fn firecracker_mmio_is_opted_into() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+        let mmio = |args: &[&str]| {
+            Cli::try_parse_from(["burrowd"].iter().chain(args))
+                .unwrap()
+                .serve
+                .is_firecracker_mmio
+        };
+        assert!(!mmio(&[]));
+        assert!(mmio(&["--firecracker-mmio"]));
     }
 
     /// Each VMM's uid is its own, from a range clear of the TPM emulators'.

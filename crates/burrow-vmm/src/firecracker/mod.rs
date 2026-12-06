@@ -45,10 +45,20 @@ pub struct FirecrackerConfig {
     /// Required for hotplug, which is the only way to attach a volume to a
     /// sandbox restored from a warm snapshot: a snapshot restores only into
     /// the drive set it was captured with, and the warm snapshot is shared by
-    /// every sandbox restored from it. Enabling it changes the transport for
-    /// every device, so a snapshot taken under one setting cannot be restored
-    /// under the other.
+    /// every sandbox restored from it. MMIO boots faster, with no bus to
+    /// enumerate. A snapshot keeps the transport it was taken with (see
+    /// [`transport_version`]).
     pub is_pci_enabled: bool,
+}
+
+/// What saved state written by Firecracker `version` with its devices on
+/// PCI or MMIO is recorded as. A snapshot keeps the transport it was taken
+/// with, so state from one does not restore where the other is expected.
+pub fn transport_version(version: &str, is_pci_enabled: bool) -> String {
+    match is_pci_enabled {
+        true => version.to_string(),
+        false => format!("{version}.mmio"),
+    }
 }
 
 /// Firecracker's block I/O engine.
@@ -1013,6 +1023,16 @@ impl Machine for MicroVm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mmio_state_is_recorded_apart_from_pci_state() {
+        let version = "v1.16.1-burrow.1+f99c85ae";
+        assert_eq!(transport_version(version, true), version);
+        assert_eq!(
+            transport_version(version, false),
+            "v1.16.1-burrow.1+f99c85ae.mmio"
+        );
+    }
 
     #[test]
     fn nested_virtualization_is_refused() {
