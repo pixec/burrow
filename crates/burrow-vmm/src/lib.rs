@@ -522,21 +522,26 @@ impl Vm {
         dispatch!(self, vm => vm.set_disk_io(disk_io).await)
     }
 
-    /// Hands a Firecracker VM loaded to wait paused to sandbox `vm_id`, whose
-    /// working directory its own was just renamed to. Returns false, and
-    /// leaves the VM as it is, under any other backend.
+    /// Hands a VM loaded to wait paused to sandbox `vm_id`, whose working
+    /// directory its own was just renamed to. Only where
+    /// [`Capabilities::is_standby_supported`].
     pub fn move_to(
         &mut self,
         workdir: std::path::PathBuf,
         vm_id: String,
         seal: Option<sealed::Sealer>,
-    ) -> bool {
+    ) -> Result<()> {
         match self {
             Vm::Firecracker(vm) => {
                 vm.move_to(workdir, vm_id, seal);
-                true
+                Ok(())
             }
-            _ => false,
+            Vm::CloudHypervisor(vm) => vm.move_to(workdir, seal),
+            #[cfg(target_os = "macos")]
+            Vm::Vz(_) => Err(Error::Unsupported {
+                hypervisor: Hypervisor::Vz,
+                what: "hand a paused machine to another sandbox",
+            }),
         }
     }
 

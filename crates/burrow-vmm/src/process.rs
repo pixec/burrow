@@ -40,10 +40,15 @@ impl VmmProcess {
         }
     }
 
-    /// Reads the console from `workdir` from now on.
+    /// Reads the VMM's output from `workdir` from now on.
     pub(crate) fn move_console(&mut self, workdir: &Path) {
-        if let Output::Console(dir) = &mut self.output {
-            *dir = workdir.to_path_buf();
+        match &mut self.output {
+            Output::Console(dir) => *dir = workdir.to_path_buf(),
+            Output::Log(path) => {
+                if let Some(name) = path.file_name() {
+                    *path = workdir.join(name);
+                }
+            }
         }
     }
 

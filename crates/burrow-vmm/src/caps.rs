@@ -45,6 +45,7 @@ impl HypervisorExt for Hypervisor {
                 is_jailable: true,
                 guest_oses: &[GuestOs::Linux],
                 is_warm_pool_supported: true,
+                is_standby_supported: true,
                 is_tap_networked: true,
                 is_tap_multi_queue: false,
                 is_disk_io_limited: true,
@@ -73,6 +74,7 @@ impl HypervisorExt for Hypervisor {
                     &[GuestOs::Linux]
                 },
                 is_warm_pool_supported: true,
+                is_standby_supported: true,
                 is_tap_networked: true,
                 is_tap_multi_queue: true,
                 // Every disk is given a limiter, whose buckets Burrow's build
@@ -99,6 +101,7 @@ impl HypervisorExt for Hypervisor {
                 // A restore takes longer than a cold boot, and a saved state
                 // restores into only one running machine at a time.
                 is_warm_pool_supported: false,
+                is_standby_supported: false,
                 is_tap_networked: false,
                 is_tap_multi_queue: false,
                 is_disk_io_limited: false,
@@ -158,6 +161,10 @@ pub struct Capabilities {
     /// Restoring a template's warm snapshot beats booting it, and one
     /// snapshot can be restored into many sandboxes at once.
     pub is_warm_pool_supported: bool,
+    /// A warm snapshot can be restored paused ahead of the create that takes
+    /// it, and the VM handed to that sandbox once its working directory is
+    /// renamed ([`crate::Vm::move_to`]).
+    pub is_standby_supported: bool,
     /// The guest's NIC is a host tap, which the node's firewall polices. A
     /// backend without one has no network until it is given its own.
     pub is_tap_networked: bool,

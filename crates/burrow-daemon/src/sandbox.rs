@@ -10144,7 +10144,7 @@ impl SandboxManager {
         });
         let from_warm = warm.is_some();
         phases.mark("warm_find");
-        let is_standby_fit = hypervisor == Hypervisor::Firecracker
+        let is_standby_fit = capabilities.is_standby_supported
             && lessee.is_empty()
             && !crate::macnode::is_macos(guest_os)
             && !environment.tpm
@@ -10294,28 +10294,30 @@ impl SandboxManager {
             }
             let boot_spec = spec.clone();
             guard.tap = Some(tap_name.clone());
-            let owner = self.config.jail_owner(hypervisor, lease.block);
             let bound = async {
                 crate::keys::installed().prepare(&id, &mut spec).await?;
-                if spec.seal.is_some() {
-                    let size_mib = u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64;
-                    burrow_vmm::scratch::mount(&workdir, owner, size_mib).map_err(|err| {
-                        Status::internal(format!("mounting the snapshot scratch: {err}"))
-                    })?;
-                }
-                vm.move_to(workdir.clone(), id.clone(), spec.seal.clone());
+                vm.move_to(workdir.clone(), id.clone(), spec.seal.clone())
+                    .map_err(|err| Status::internal(format!("taking over a standby: {err}")))?;
                 if spec.cgroup_root.is_some() {
                     vm.set_limits(&spec.limits.uncapped())
                         .map_err(|err| Status::internal(format!("limiting the vm: {err}")))?;
                 }
-                if let Some(net) = &spec.devices.net {
+                // The standby was restored with neither limited.
+                if let Some(net) = spec
+                    .devices
+                    .net
+                    .as_ref()
+                    .filter(|net| net.bandwidth != crate::bandwidth::of(None))
+                {
                     vm.set_bandwidth(&net.bandwidth)
                         .await
                         .map_err(|err| Status::internal(format!("limiting the nic: {err}")))?;
                 }
-                vm.set_disk_io(&spec.devices.disk_io)
-                    .await
-                    .map_err(|err| Status::internal(format!("limiting the drives: {err}")))?;
+                if spec.devices.disk_io != crate::diskio::of(None) {
+                    vm.set_disk_io(&spec.devices.disk_io)
+                        .await
+                        .map_err(|err| Status::internal(format!("limiting the drives: {err}")))?;
+                }
                 vm.resume()
                     .await
                     .map_err(|err| Status::internal(format!("resuming the standby: {err}")))
@@ -11043,7 +11045,8 @@ impl SandboxManager {
         let lease = self.allocate_lease(&id).await?;
         let workdir = self.config.sandbox_dir(&id, hypervisor);
         let tap_name = tap::tap_name(&lease);
-        let is_learning = crate::warm::is_learning(&snapshot.dir, "").await;
+        let is_lazy = hypervisor.capabilities().is_lazy_memory_supported;
+        let is_learning = is_lazy && crate::warm::is_learning(&snapshot.dir, "").await;
         let made = async {
             let memory = hypervisor
                 .layout()
@@ -11112,9 +11115,10 @@ impl SandboxManager {
                 },
             );
             spec.cpu.template = guest_cpu(environment, hypervisor)?.1;
-            if tokio::fs::try_exists(workdir.join(crate::warm::PREFETCH_PLAN))
-                .await
-                .unwrap_or(false)
+            if is_lazy
+                && tokio::fs::try_exists(workdir.join(crate::warm::PREFETCH_PLAN))
+                    .await
+                    .unwrap_or(false)
             {
                 spec.restore.memory.prefetch = Some(crate::warm::PREFETCH_PLAN.to_string());
             }
@@ -11122,6 +11126,15 @@ impl SandboxManager {
                 spec.restore.memory.record_early = Some(crate::warm::EARLY_SET.to_string());
             }
             crate::keys::installed().open_chain(&mut spec).await?;
+            // Mounted before the VMM starts, for the sandbox that takes it to
+            // seal its snapshots through: a jailed Cloud Hypervisor sees only
+            // what is mounted in its directory when it starts.
+            if spec.layout().memory.is_some() {
+                let size_mib = u64::from(spec.memory.mib + spec.memory.hotplug_mib) + 64;
+                burrow_vmm::scratch::mount(&workdir, owner, size_mib).map_err(|err| {
+                    Status::internal(format!("mounting the snapshot scratch: {err}"))
+                })?;
+            }
             let vm = Vm::launch(spec)
                 .await
                 .map_err(|err| Status::internal(format!("starting a standby: {err}")))?

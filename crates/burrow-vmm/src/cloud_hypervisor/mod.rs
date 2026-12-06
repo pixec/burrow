@@ -132,6 +132,9 @@ pub struct ChVm {
     /// The most memory a snapshot of it holds, in MiB.
     snapshot_mib: u32,
     phases: crate::Phases,
+    /// The highest host port the VMM it was restored from handed out, which
+    /// the first resume skips past.
+    stale_ports: std::sync::atomic::AtomicU32,
 }
 
 impl Drop for ChVm {
@@ -217,14 +220,10 @@ impl ChVm {
             if spec.devices.console == crate::ConsoleSpec::Interactive {
                 vm.attach_console().await?;
             }
+            vm.stale_ports
+                .store(last_host_port, std::sync::atomic::Ordering::Relaxed);
             if resume {
                 vm.resume().await?;
-                crate::vsock::skip_stale_ports(
-                    &spec.workdir.join(VSOCK_UDS),
-                    FIRST_HOST_PORT,
-                    last_host_port,
-                )
-                .await;
             }
             Ok::<_, Error>(())
         }
@@ -322,6 +321,7 @@ impl ChVm {
             seal: spec.seal.clone(),
             snapshot_mib: spec.memory.mib + spec.memory.hotplug_mib,
             phases: crate::Phases::default(),
+            stale_ports: Default::default(),
         };
         phases.mark("spawn");
         if let Err(err) = vm.process.wait_for_socket(&socket).await {
@@ -416,6 +416,27 @@ impl ChVm {
         self.add_net(Value::Null).await
     }
 
+    /// Hands this VM, restored to wait paused, to the sandbox whose working
+    /// directory its own was just renamed to, with its key for the snapshots
+    /// the VM writes. A jailed VMM sees the directory at the same
+    /// path whatever it is called, and an unjailed one by its working
+    /// directory, which moved with it.
+    pub fn move_to(&mut self, workdir: PathBuf, seal: Option<crate::sealed::Sealer>) -> Result<()> {
+        let uds = self.workdir.join(VSOCK_UDS);
+        let highest = crate::vsock::highest_port(&uds);
+        crate::vsock::untrack_ports(&uds);
+        crate::vsock::track_ports(&workdir.join(VSOCK_UDS), highest);
+        self.api = UnixHttp::new(workdir.join(API_SOCK));
+        self.process.move_console(&workdir);
+        if let Some(console) = &self.console {
+            console.move_to(&workdir);
+        }
+        self.vmm_workdir = jail::vmm_workdir(&workdir, self.jail.as_ref())?;
+        self.workdir = workdir;
+        self.seal = seal;
+        Ok(())
+    }
+
     /// Waits for a restore to finish loading. The API answers once the
     /// VMM is up, and reports the VM paused once its state is in.
     async fn wait_until_loaded(&mut self) -> Result<()> {
@@ -489,8 +510,15 @@ impl Machine for ChVm {
         self.api.put_empty("/api/v1/vm.pause").await
     }
 
+    /// Resumes the guest, which after a restore first takes up the host
+    /// ports the snapshotted VMM handed out.
     async fn resume(&self) -> Result<()> {
-        self.api.put_empty("/api/v1/vm.resume").await
+        self.api.put_empty("/api/v1/vm.resume").await?;
+        let stale = self
+            .stale_ports
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        crate::vsock::skip_stale_ports(&self.workdir.join(VSOCK_UDS), FIRST_HOST_PORT, stale).await;
+        Ok(())
     }
 
     /// Snapshots the **paused** VM into its layout.
