@@ -1052,16 +1052,19 @@ message CpuFingerprint {
   uint32 model = 3;
   // The features KVM can give a guest, sorted: names such as "avx2" where
   // there is one, and "cpuid.<leaf>.<subleaf>.<register>.<bit>" otherwise.
-  // On aarch64, the hwcaps in /proc/cpuinfo.
+  // "arch_capabilities" is listed only where the node can set
+  // IA32_ARCH_CAPABILITIES in a guest, which is never on AMD. On aarch64,
+  // the hwcaps in /proc/cpuinfo.
   repeated string features = 4;
   // The guest physical address width: CPUID 0x80000008 on x86_64, the
   // largest IPA KVM offers on aarch64. Device memory is laid out under it,
   // so saved state restores only at the same width.
   uint32 physical_address_bits = 5;
-  // IA32_ARCH_CAPABILITIES as the guest is shown it, on Intel: KVM's value
-  // for a node, and for a guest booted under a CPU baseline the baseline's
-  // under Firecracker and its node's under Cloud Hypervisor. Its bits tell
-  // a guest kernel which vulnerabilities it may skip mitigating.
+  // IA32_ARCH_CAPABILITIES as the guest is shown it, where `features` lists
+  // "arch_capabilities": KVM's value for a node, and for a guest booted
+  // under a CPU baseline the baseline's under Firecracker and its node's
+  // under Cloud Hypervisor. Zero otherwise. Its bits tell a guest kernel
+  // which vulnerabilities it may skip mitigating.
   uint64 arch_capabilities = 6;
   // The CPU baseline the guest booted under, `cb1-<hex>`, which names its
   // vendor, features, address width and IA32_ARCH_CAPABILITIES. Empty for a

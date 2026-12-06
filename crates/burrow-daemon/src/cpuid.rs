@@ -126,13 +126,14 @@ pub fn guest_of(cpu: &Cpu) -> Option<CpuFingerprint> {
 
 /// What memory a guest saves records of its CPU: the host's, or for a guest
 /// booted under `guest` the baseline, with the IA32_ARCH_CAPABILITIES it
-/// was in fact shown, which Cloud Hypervisor takes from the host.
+/// was in fact shown, which Cloud Hypervisor takes from the host where the
+/// baseline shows the MSR at all.
 pub fn recorded(guest: Option<&CpuFingerprint>, hypervisor: Hypervisor) -> Cpu {
     match guest {
         None => host().clone(),
         Some(guest) => {
             let mut cpu = Cpu::of(guest);
-            if hypervisor == Hypervisor::CloudHypervisor {
+            if hypervisor == Hypervisor::CloudHypervisor && has_arch_capabilities(&cpu.features) {
                 cpu.arch_capabilities = host().arch_capabilities;
             }
             cpu
@@ -145,7 +146,8 @@ const VIRTUALIZATION: [&str; 2] = ["cpuid.0x1.0.ecx.5", "cpuid.0x80000001.0.ecx.
 
 /// What a guest booted under `baseline` is to be shown differently from
 /// this host: every feature the host has that the baseline does not, hidden,
-/// the baseline's address width and, on Intel, its IA32_ARCH_CAPABILITIES.
+/// the baseline's address width and its IA32_ARCH_CAPABILITIES, or with
+/// CPUID 7.EDX[29] hidden where the baseline has none.
 /// Refused when the host cannot show all of the baseline.
 pub fn template(baseline: &CpuFingerprint) -> Result<CpuTemplate, String> {
     template_on(host(), baseline)
@@ -184,11 +186,24 @@ fn template_on(host: &Cpu, baseline: &CpuFingerprint) -> Result<CpuTemplate, Str
         template.clear(leaf, subleaf, REGISTERS[register], 1 << bit);
     }
     template.set_physical_address_bits(baseline.physical_address_bits as u8);
-    if baseline.features.iter().any(|f| f == "arch_capabilities") {
-        template.set_arch_capabilities(baseline.arch_capabilities);
-    }
+    match has_arch_capabilities(&baseline.features) {
+        true => template.set_arch_capabilities(baseline.arch_capabilities),
+        // KVM offers the bit even where the MSR cannot be set, as on AMD.
+        false => {
+            let (leaf, subleaf, register, bit) = burrow_vmm::ARCH_CAPABILITIES_BIT;
+            template.clear(leaf, subleaf, register, bit)
+        }
+    };
     Ok(template)
 }
+
+fn has_arch_capabilities(features: &[String]) -> bool {
+    features.iter().any(|f| f == ARCH_CAPABILITIES)
+}
+
+/// The feature naming CPUID 7.EDX[29], which a fingerprint lists only where
+/// guests can be set IA32_ARCH_CAPABILITIES ([`burrow_vmm::host_arch_capabilities`]).
+const ARCH_CAPABILITIES: &str = "arch_capabilities";
 
 const REGISTERS: [Register; 4] = [Register::Eax, Register::Ebx, Register::Ecx, Register::Edx];
 
@@ -235,16 +250,13 @@ fn read() -> std::io::Result<Cpu> {
         true => __cpuid_count(0x8000_0008, 0).eax,
         false => 36,
     };
-    let mut cpu = x86(
+    Ok(x86(
         [leaf0.ebx, leaf0.edx, leaf0.ecx],
         leaf1.eax,
         address,
         &kvm::supported_cpuid()?,
-    );
-    if cpu.features.iter().any(|f| f == "arch_capabilities") {
-        cpu.arch_capabilities = kvm::arch_capabilities()?;
-    }
-    Ok(cpu)
+        burrow_vmm::host_arch_capabilities(),
+    ))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -314,38 +326,6 @@ mod kvm {
             .iter()
             .map(|e| (e.function, e.index, e.registers))
             .collect())
-    }
-
-    /// IA32_ARCH_CAPABILITIES as KVM gives a guest, read from its feature
-    /// MSRs (`KVM_GET_MSRS` on the system fd).
-    #[cfg(target_arch = "x86_64")]
-    pub fn arch_capabilities() -> std::io::Result<u64> {
-        const KVM_GET_MSRS: libc::Ioctl = 0xc008_ae88_u32 as libc::Ioctl;
-        #[repr(C)]
-        struct Msrs {
-            nmsrs: u32,
-            padding: u32,
-            index: u32,
-            reserved: u32,
-            data: u64,
-        }
-        let kvm = open()?;
-        let mut msrs = Msrs {
-            nmsrs: 1,
-            padding: 0,
-            index: burrow_vmm::ARCH_CAPABILITIES_MSR,
-            reserved: 0,
-            data: 0,
-        };
-        // SAFETY: the buffer holds the one entry `nmsrs` says it does.
-        let read = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_GET_MSRS, &mut msrs) };
-        match read {
-            1 => Ok(msrs.data),
-            ..0 => Err(std::io::Error::last_os_error()),
-            _ => Err(std::io::Error::other(
-                "KVM offers no IA32_ARCH_CAPABILITIES",
-            )),
-        }
     }
 
     /// The largest guest physical address width KVM offers.
@@ -500,8 +480,16 @@ const NAMES: &[(u32, u32, usize, u32, &str)] = &[
     allow(dead_code)
 )]
 /// A fingerprint from the host's vendor registers (CPUID 0 EBX, EDX, ECX),
-/// its CPUID 1 EAX and 0x80000008 EAX, and what KVM supports.
-fn x86(vendor: [u32; 3], signature: u32, address: u32, supported: &[(u32, u32, [u32; 4])]) -> Cpu {
+/// its CPUID 1 EAX and 0x80000008 EAX, what KVM supports, and the
+/// IA32_ARCH_CAPABILITIES guests can be set, without which the fingerprint
+/// leaves out `arch_capabilities`.
+fn x86(
+    vendor: [u32; 3],
+    signature: u32,
+    address: u32,
+    supported: &[(u32, u32, [u32; 4])],
+    arch_capabilities: Option<u64>,
+) -> Cpu {
     let vendor: Vec<u8> = vendor.iter().flat_map(|r| r.to_le_bytes()).collect();
     let base_family = (signature >> 8) & 0xf;
     let family = match base_family {
@@ -541,12 +529,20 @@ fn x86(vendor: [u32; 3], signature: u32, address: u32, supported: &[(u32, u32, [
         }
     }
     features.sort();
+    let arch_capabilities = match arch_capabilities {
+        Some(value) if has_arch_capabilities(&features) => value,
+        _ => {
+            features.retain(|f| f != ARCH_CAPABILITIES);
+            0
+        }
+    };
     Cpu {
         vendor: String::from_utf8_lossy(&vendor).into_owned(),
         family,
         model,
         features,
         physical_address_bits: address & 0xff,
+        arch_capabilities,
         ..Default::default()
     }
 }
@@ -588,7 +584,7 @@ mod tests {
             (0x1, 0, [0, 0, (1 << 28) | (1 << 27) | (1 << 31), 1 << 26]),
             (0x7, 0, [0, (1 << 5) | (1 << 16) | (1 << 12), 0, 0]),
         ];
-        let cpu = super::x86(vendor, 0x0005_0654, 0x302e, &supported);
+        let cpu = super::x86(vendor, 0x0005_0654, 0x302e, &supported, None);
         assert_eq!(cpu.vendor, "GenuineIntel");
         assert_eq!((cpu.family, cpu.model), (6, 0x55));
         assert_eq!(cpu.physical_address_bits, 46);
@@ -659,6 +655,54 @@ mod tests {
         );
         assert_eq!(super::bit_of("cpuid.0x7.0.ecx.32"), None);
         assert_eq!(super::bit_of("avx512f"), Some((0x7, 0, 1, 16)));
+    }
+
+    fn baseline_of(cpu: &super::Cpu) -> burrow_proto::common::v1::CpuFingerprint {
+        burrow_proto::common::v1::CpuFingerprint {
+            baseline: "cb1-test".into(),
+            ..cpu.fingerprint().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_host_that_cannot_set_arch_capabilities_hides_the_bit_and_sets_no_msr() {
+        // "AuthenticAMD", family 0x19 model 0x61 (Zen 4), whose KVM offers
+        // CPUID 7.EDX[29] with no IA32_ARCH_CAPABILITIES a guest can be set.
+        let vendor = [0x6874_7541, 0x6974_6e65, 0x444d_4163];
+        let supported = [(0x7, 0, [0, 1 << 5, 0, (1 << 29) | (1 << 4)])];
+        let cpu = super::x86(vendor, 0x00a6_0f12, 0x3030, &supported, None);
+        assert_eq!((cpu.vendor.as_str(), cpu.family), ("AuthenticAMD", 0x19));
+        assert_eq!(cpu.features, ["avx2", "fsrm"]);
+        assert_eq!(cpu.arch_capabilities, 0);
+        let template = super::template_on(&cpu, &baseline_of(&cpu)).unwrap();
+        assert_eq!(template.msrs().count(), 0);
+        assert_eq!(
+            template.cleared().collect::<Vec<_>>(),
+            [(0x7, 0, burrow_vmm::Register::Edx, 1 << 29)]
+        );
+
+        let mut wants_msr = baseline_of(&cpu);
+        wants_msr.features.push("arch_capabilities".into());
+        assert!(
+            super::template_on(&cpu, &wants_msr)
+                .unwrap_err()
+                .contains("lacks arch_capabilities")
+        );
+    }
+
+    #[test]
+    fn an_intel_host_that_can_set_arch_capabilities_keeps_them() {
+        let vendor = [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
+        let supported = [(0x7, 0, [0, 1 << 5, 0, (1 << 29) | (1 << 4)])];
+        let cpu = super::x86(vendor, 0x0005_0654, 0x302e, &supported, Some(0x0b));
+        assert_eq!(cpu.features, ["arch_capabilities", "avx2", "fsrm"]);
+        assert_eq!(cpu.arch_capabilities, 0x0b);
+        let template = super::template_on(&cpu, &baseline_of(&cpu)).unwrap();
+        assert_eq!(
+            template.msrs().collect::<Vec<_>>(),
+            [(burrow_vmm::ARCH_CAPABILITIES_MSR, 0x0b)]
+        );
+        assert_eq!(template.cleared().count(), 0);
     }
 
     #[test]

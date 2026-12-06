@@ -3,8 +3,11 @@
 //!
 //! A pool is the nodes of one CPU vendor, divided further by the value of
 //! one label under `--cpu-baseline-pool`. Its baseline is the features every
-//! node had, the narrowest physical address width among them and, on Intel,
-//! the IA32_ARCH_CAPABILITIES all of them can stand behind. It is computed
+//! node had, the narrowest physical address width among them and the
+//! IA32_ARCH_CAPABILITIES all of them can stand behind. A node lists
+//! `arch_capabilities` only where it can set the MSR in a guest, which is
+//! never on AMD, so a baseline has the MSR only where every node of an
+//! Intel pool can set it, and otherwise hides it. It is computed
 //! when the pool is first seen and pinned in the store: a node joining
 //! later does not narrow it, since memory saved under it would then no
 //! longer restore where it did, and a node that cannot show all of it is
@@ -70,19 +73,28 @@ pub fn compute(vendor: &str, cpus: &[&CpuFingerprint]) -> CpuFingerprint {
         strong &= cpu.arch_capabilities;
         weak |= cpu.arch_capabilities;
     }
+    let features: Vec<String> = features
+        .unwrap_or_default()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let arch_capabilities = match has_arch_capabilities(&features) {
+        true => (strong & !ARCH_CAPABILITIES_WEAK) | (weak & ARCH_CAPABILITIES_WEAK),
+        false => 0,
+    };
     let mut baseline = CpuFingerprint {
         vendor: vendor.to_string(),
-        features: features
-            .unwrap_or_default()
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
+        features,
         physical_address_bits: if cpus.is_empty() { 0 } else { bits },
-        arch_capabilities: (strong & !ARCH_CAPABILITIES_WEAK) | (weak & ARCH_CAPABILITIES_WEAK),
+        arch_capabilities,
         ..Default::default()
     };
     baseline.baseline = id(&baseline);
     baseline
+}
+
+fn has_arch_capabilities(features: &[String]) -> bool {
+    features.iter().any(|f| f == "arch_capabilities")
 }
 
 /// `cb1-` and 16 hex digits of the SHA-256 of what the baseline shows, so
@@ -130,7 +142,7 @@ pub fn lacking(baseline: &CpuFingerprint, host: Option<&CpuFingerprint>) -> Vec<
     }
     let strong = baseline.arch_capabilities & !ARCH_CAPABILITIES_WEAK & !host.arch_capabilities;
     let weak = host.arch_capabilities & ARCH_CAPABILITIES_WEAK & !baseline.arch_capabilities;
-    if strong != 0 || weak != 0 {
+    if has_arch_capabilities(&baseline.features) && (strong != 0 || weak != 0) {
         out.push(format!(
             "differs from IA32_ARCH_CAPABILITIES {:#x} in bits {:#x}",
             baseline.arch_capabilities,
@@ -567,7 +579,13 @@ mod tests {
     fn a_baseline_is_what_every_node_shares() {
         let skylake = cpu(
             INTEL,
-            &["avx2", "avx512f", "invpcid", "cpuid.0x1.0.ecx.5"],
+            &[
+                "arch_capabilities",
+                "avx2",
+                "avx512f",
+                "invpcid",
+                "cpuid.0x1.0.ecx.5",
+            ],
             46,
             0b1110_1011,
         );
@@ -575,6 +593,7 @@ mod tests {
             INTEL,
             &[
                 "amx_tile",
+                "arch_capabilities",
                 "avx2",
                 "avx512f",
                 "invpcid",
@@ -585,7 +604,10 @@ mod tests {
             (1 << 19) | 0b1010_1001,
         );
         let baseline = compute(INTEL, &[&skylake, &sapphire]);
-        assert_eq!(baseline.features, ["avx2", "avx512f", "invpcid"]);
+        assert_eq!(
+            baseline.features,
+            ["arch_capabilities", "avx2", "avx512f", "invpcid"]
+        );
         assert_eq!(baseline.physical_address_bits, 46);
         assert_eq!(baseline.arch_capabilities, (1 << 19) | 0b1010_1001);
         assert!(baseline.baseline.starts_with("cb1-"));
@@ -618,15 +640,23 @@ mod tests {
 
     #[test]
     fn a_host_shows_a_baseline_it_has_all_of() {
-        let baseline = compute(INTEL, &[&cpu(INTEL, &["avx2", "avx512f"], 46, 0b1000)]);
+        let baseline = compute(
+            INTEL,
+            &[&cpu(
+                INTEL,
+                &["arch_capabilities", "avx2", "avx512f"],
+                46,
+                0b1000,
+            )],
+        );
         let wider = cpu(
             INTEL,
-            &["avx2", "avx512f", "amx_tile"],
+            &["arch_capabilities", "avx2", "avx512f", "amx_tile"],
             52,
             0b1000 | (1 << 3),
         );
         assert!(lacking(&baseline, Some(&wider)).is_empty());
-        let older = cpu(INTEL, &["avx2"], 39, 0);
+        let older = cpu(INTEL, &["arch_capabilities", "avx2"], 39, 0);
         assert_eq!(
             lacking(&baseline, Some(&older)),
             [
@@ -635,14 +665,44 @@ mod tests {
                 "differs from IA32_ARCH_CAPABILITIES 0x8 in bits 0x8",
             ]
         );
-        let weaker = cpu(INTEL, &["avx2", "avx512f"], 46, 0b1000 | (1 << 2));
+        let weaker = cpu(
+            INTEL,
+            &["arch_capabilities", "avx2", "avx512f"],
+            46,
+            0b1000 | (1 << 2),
+        );
         assert_eq!(lacking(&baseline, Some(&weaker)).len(), 1);
+        let unsettable = cpu(INTEL, &["avx2", "avx512f"], 46, 0);
+        assert_eq!(
+            lacking(&baseline, Some(&unsettable)),
+            [
+                "lacks arch_capabilities",
+                "differs from IA32_ARCH_CAPABILITIES 0x8 in bits 0x8",
+            ]
+        );
         let amd = cpu("AuthenticAMD", &["avx2", "avx512f"], 48, 0);
         assert_eq!(
             lacking(&baseline, Some(&amd)),
             ["has vendor AuthenticAMD, not GenuineIntel"]
         );
         assert_eq!(lacking(&baseline, None), ["reports no CPU fingerprint"]);
+    }
+
+    #[test]
+    fn a_node_that_cannot_set_arch_capabilities_keeps_them_out_of_its_pool() {
+        let settable = cpu(INTEL, &["arch_capabilities", "avx2"], 46, (1 << 2) | 0b1000);
+        let nested = cpu(INTEL, &["avx2"], 46, 0);
+        let baseline = compute(INTEL, &[&settable, &nested]);
+        assert_eq!(baseline.features, ["avx2"]);
+        assert_eq!(baseline.arch_capabilities, 0);
+        assert!(lacking(&baseline, Some(&settable)).is_empty());
+        assert!(lacking(&baseline, Some(&nested)).is_empty());
+        assert_eq!(hidden(&baseline, &settable), ["arch_capabilities"]);
+
+        let zen4 = cpu("AuthenticAMD", &["avx2", "avx512f"], 48, 0);
+        let amd = compute("AuthenticAMD", &[&zen4]);
+        assert_eq!(amd.arch_capabilities, 0);
+        assert!(lacking(&amd, Some(&zen4)).is_empty());
     }
 
     fn node(id: &str, cpu: CpuFingerprint, rack: Option<&str>) -> NodeInfo {
