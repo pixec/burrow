@@ -320,10 +320,14 @@ fn cpu_template(vm: &mut Value, template: &crate::CpuTemplate, arch: &str) -> Re
         vm["cpus"]["features"] = json!({ "cpuid_masks": masks.into_values().collect::<Vec<_>>() });
     }
     if let Some(bits) = template.physical_address_bits() {
-        vm["cpus"]["max_phys_bits"] = json!(bits);
+        vm["cpus"]["max_phys_bits"] = json!(bits.min(MAX_PHYS_BITS));
     }
     Ok(())
 }
+
+/// Cloud Hypervisor's own default width. Wider, it lays devices out just under
+/// the top of the address space, where a nested host may not back them.
+const MAX_PHYS_BITS: u8 = 46;
 
 /// Points a snapshot's recorded config at the sandbox restoring it.
 ///
@@ -652,6 +656,9 @@ mod tests {
             ])
         );
         assert_eq!(vm["cpus"]["max_phys_bits"], 40);
+        masked.cpu.template.set_physical_address_bits(48);
+        let wide = vm_config(&masked, &config(), "x86_64").unwrap();
+        assert_eq!(wide["cpus"]["max_phys_bits"], 46);
         assert!(vm_config(&masked, &config(), "aarch64").is_err());
         let plain = vm_config(&spec(), &config(), "x86_64").unwrap();
         assert!(plain["cpus"].get("features").is_none());
