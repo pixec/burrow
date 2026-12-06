@@ -496,7 +496,9 @@ pub struct ServeArgs {
     /// Run each firecracker under the jailer, chrooted into its own sandbox
     /// directory and dropped to a uid and gid of its own from
     /// `--jail-uid-base`. Turns on Cloud Hypervisor's confinement too, which
-    /// burrowd builds itself, the same way.
+    /// burrowd builds itself, the same way. Each VM's tap, standbys' and warm
+    /// builds' included, is owned by that uid and gid, so the jailed VMM can
+    /// open it without root.
     ///
     /// Off by default only because it needs a writable chroot base; it is
     /// what should be on wherever sandboxes share a host with anything that

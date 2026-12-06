@@ -10994,14 +10994,15 @@ impl SandboxManager {
             crate::warm::clone_warm_disk(snapshot, &workdir, &mut phases)
                 .await
                 .map_err(io)?;
-            if let Some((uid, gid)) = self.config.jail_owner(hypervisor, lease.block) {
+            let owner = self.config.jail_owner(hypervisor, lease.block);
+            if let Some((uid, gid)) = owner {
                 use std::os::unix::fs::PermissionsExt as _;
                 let disk = workdir.join(crate::rootdisk::ROOT_DISK);
                 std::os::unix::fs::chown(&disk, Some(uid), Some(gid)).map_err(io)?;
                 std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o600))
                     .map_err(io)?;
             }
-            tap::create(&lease, hypervisor.capabilities().is_tap_multi_queue)
+            tap::create(&lease, hypervisor.capabilities().is_tap_multi_queue, owner)
                 .await
                 .map_err(|err| Status::internal(format!("tap setup: {err}")))?;
             let mut resources = common::ResourcePolicy {
