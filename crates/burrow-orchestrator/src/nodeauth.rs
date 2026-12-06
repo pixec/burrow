@@ -152,7 +152,7 @@ pub async fn authenticate(
         )
     })?;
     let node_id = presented.node_id.to_string();
-    crate::migrate_0_1::key_unkeyed_credential(store, keys, &node_id, presented.secret).await?;
+    crate::migrate_0_2::key_unkeyed_credential(store, keys, &node_id, presented.secret).await?;
     let row = store
         .node_credential(&node_id)
         .await

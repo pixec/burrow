@@ -537,7 +537,7 @@ pub struct Store {
 
 mod builds;
 mod leases;
-mod migrate_0_1;
+mod migrate_0_2;
 pub use builds::{BUILDING, DROPPED, FAILED, READY};
 pub use builds::{BuildRow, Finished, TagRow, TemplateRow};
 pub use leases::{

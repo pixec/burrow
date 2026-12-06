@@ -86,7 +86,7 @@ pub struct ObjectStore {
     /// `shared/`, where the orchestrator publishes builds.
     shared: Option<Arc<ObjectStore>>,
     /// The store's prefix itself, where state was kept before node prefixes.
-    /// Read by [`crate::migrate_0_1::layout`] alone.
+    /// Read by [`crate::migrate_0_2::layout`] alone.
     legacy: Option<Arc<ObjectStore>>,
     /// A handle that only reads: `shared/`, or another node's objects.
     is_read_only: bool,

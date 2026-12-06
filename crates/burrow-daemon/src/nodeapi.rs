@@ -1148,7 +1148,7 @@ impl NodeService for NodeApi {
         _req: Request<nodepb::NodeListStoredRequest>,
     ) -> Result<Response<nodepb::NodeLegacyStoredResponse>, Status> {
         Ok(Response::new(
-            crate::migrate_0_1::layout::list(self.sandboxes.object_store()?).await?,
+            crate::migrate_0_2::layout::list(self.sandboxes.object_store()?).await?,
         ))
     }
 
