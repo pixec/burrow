@@ -1365,6 +1365,12 @@ message ForkSandboxRequest {
   // rather than nothing. The child keeps them, with its source's
   // `node_labels`, as its own.
   map<string, string> node_labels = 5;
+  // A suspended source whose memory its node cannot restore (saved under
+  // another build of its hypervisor, or by Burrow 0.1) forks by its disk: the
+  // child boots cold on a copy of it, records `is_memory_discarded`, and its
+  // disk is as a power cut leaves it. This refuses with FAILED_PRECONDITION
+  // instead, naming why.
+  bool is_memory_required = 6;
 }
 
 message MoveSandboxRequest {
@@ -1514,8 +1520,17 @@ message CreateSandboxRequest {
   // reached live once it runs, under the rules ForkSandboxRequest.policy
   // gives; what cannot be is refused up front. A macOS guest's snapshot is
   // its disk alone, and a sandbox from it boots cold.
-  // Placed on the node holding the snapshot, or on a compatible node when it
-  // is durable and no node holds it.
+  // Placed on the node holding the snapshot, or, when it is durable and no
+  // node holds it, on a node that can restore its memory, or failing one with
+  // room, on any node that can boot its disk.
+  // Memory the node cannot restore (saved under another build of its
+  // hypervisor, by Burrow 0.1, on a CPU the node cannot show, or in a form
+  // its VMM does not load) is discarded, and the snapshot's disk boots cold
+  // with the new sandbox's identity, network, policy and volumes; the sandbox
+  // records it in `is_memory_discarded`. The disk of a snapshot with memory
+  // is crash-consistent, not flushed: a cold boot from it is a power cut to
+  // the guest, whose filesystem replays its journal and may lack the writes
+  // of its last moments. `is_memory_required` refuses instead.
   string snapshot = 6;
   // Labels the hosting node must carry, all of them, matched exactly. This is
   // what burrow has instead of regions: operators label nodes, and a caller
@@ -1566,6 +1581,10 @@ message CreateSandboxRequest {
   // How long to wait, in seconds, for a slot on one of the lessee's nodes
   // when every one is full. 0 refuses at once with RESOURCE_EXHAUSTED.
   uint32 wait_for_slot_secs = 15;
+  // For a create from a snapshot: refuses with FAILED_PRECONDITION, naming
+  // why, when the snapshot's memory cannot be restored, rather than booting
+  // its disk cold. Placement then considers only nodes that can restore it.
+  bool is_memory_required = 16;
 }
 
 message ActivationRequest {

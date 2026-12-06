@@ -664,6 +664,10 @@ impl NodeService for NodeApi {
                     self.node_id(),
                     req.name,
                     req.request_id,
+                    crate::sandbox::SavedMemory {
+                        is_required: req.is_memory_required,
+                        unrestorable: req.memory_unrestorable,
+                    },
                 )
                 .await?
         };
@@ -1359,6 +1363,10 @@ impl NodeService for NodeApi {
                 req.policy,
                 self.node_id(),
                 req.name,
+                crate::sandbox::SavedMemory {
+                    is_required: req.is_memory_required,
+                    ..Default::default()
+                },
             )
             .await?;
         let mut node_labels = inherited;

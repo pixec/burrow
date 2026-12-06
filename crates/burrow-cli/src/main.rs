@@ -392,6 +392,10 @@ enum Command {
         /// inherits the source's.
         #[command(flatten)]
         disk_io: DiskIoFlags,
+        /// Refuse when a suspended source's memory cannot be restored on its
+        /// node, rather than booting the child cold on a copy of its disk.
+        #[arg(long = "require-memory")]
+        is_memory_required: bool,
     },
     /// Move a sandbox to another node through the object store. A running
     /// sandbox is suspended, carried over and resumed; it keeps its id, name
@@ -1193,6 +1197,11 @@ struct CreateFlags {
     /// take them, and refused up front where it cannot.
     #[arg(long)]
     snapshot: Option<String>,
+    /// With --snapshot: refuse when the snapshot's memory cannot be restored
+    /// (another hypervisor build wrote it, or no node's CPU can take it),
+    /// rather than discarding the memory and booting its disk cold.
+    #[arg(long = "require-memory", requires = "snapshot")]
+    is_memory_required: bool,
     /// vCPUs. Defaults to 1.
     #[arg(long)]
     vcpus: Option<u32>,
@@ -1337,6 +1346,7 @@ impl CreateFlags {
     fn is_stated(&self) -> bool {
         self.template.is_some()
             || self.snapshot.is_some()
+            || self.is_memory_required
             || self.vcpus.is_some()
             || self.mem_mib.is_some()
             || self.max_mem_mib.is_some()
@@ -2892,6 +2902,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 println!("{} ({})", sandbox.id, sandbox.name);
             }
+            warn_memory_discarded(&sandbox);
             print_remote_desktop(&sandbox, true);
             // The sandbox is already there, so a port that could not be
             // published is a partial result, not a failed create: say which
@@ -2987,6 +2998,7 @@ async fn main() -> anyhow::Result<()> {
             disk_mib,
             bandwidth,
             disk_io,
+            is_memory_required,
         } => {
             // Only an override the caller actually asked for: an unset flag
             // group means "inherit", not "no egress" and not "no access".
@@ -3023,10 +3035,12 @@ async fn main() -> anyhow::Result<()> {
                     name: name.unwrap_or_default(),
                     policy,
                     node_labels: parse_pairs("--node-label", &node_labels)?,
+                    is_memory_required,
                 })
                 .await?
                 .into_inner();
             println!("{} in {}ms", sandbox.id, started.elapsed().as_millis());
+            warn_memory_discarded(&sandbox);
         }
         Command::Move {
             id,
@@ -4561,6 +4575,7 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
         kit_env,
         reject_capabilities,
         snapshot,
+        is_memory_required,
         vcpus,
         mem_mib,
         max_mem_mib,
@@ -4606,6 +4621,7 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
         request_id: request_id.unwrap_or_default(),
         template,
         snapshot: snapshot.unwrap_or_default(),
+        is_memory_required,
         policy: Some(common::Policy {
             resources: Some(common::ResourcePolicy {
                 // 0 means "the server's default", which is what lets a create
@@ -4828,6 +4844,7 @@ async fn run_in_sandbox(
                         .into_inner();
                     // stderr, so piping the command's output stays clean.
                     eprintln!("sandbox {}", sandbox.id);
+                    warn_memory_discarded(&sandbox);
                     print_remote_desktop(&sandbox, false);
                     sandbox.id
                 }
@@ -4841,6 +4858,7 @@ async fn run_in_sandbox(
                 .into_inner();
             // stderr, so piping the command's output stays clean.
             eprintln!("sandbox {}", sandbox.id);
+            warn_memory_discarded(&sandbox);
             print_remote_desktop(&sandbox, false);
             sandbox.id
         }
@@ -5754,6 +5772,7 @@ async fn list_sandboxes(
         "{:<40} {:<20} {:<12} {:<38} {:<20} {:<24} CREATED",
         "SANDBOX", "NAME", "STATE", "NODE", "TEMPLATE", "TAGS"
     );
+    let is_any_discarded = sandboxes.iter().any(|sandbox| sandbox.is_memory_discarded);
     for sandbox in sandboxes {
         println!(
             "{:<40} {:<20} {:<12} {:<38} {:<20} {:<24} {}",
@@ -5765,14 +5784,34 @@ async fn list_sandboxes(
             } else {
                 &sandbox.name
             },
-            display_state(&sandbox),
+            match sandbox.is_memory_discarded {
+                true => format!("{}*", display_state(&sandbox)),
+                false => display_state(&sandbox).to_string(),
+            },
             display_node(&sandbox),
             sandbox.template,
             truncate(&format_tags(&sandbox.tags), 24),
             rfc3339_from_unix_ms(sandbox.created_at_unix_ms),
         );
     }
+    if is_any_discarded {
+        println!(
+            "* saved memory could not be restored, so it booted cold on its disk; `burrow inspect` \
+             says why"
+        );
+    }
     Ok(())
+}
+
+/// Tells the caller, on stderr, that a sandbox started cold on its disk
+/// because the saved memory it was to restore could not be.
+fn warn_memory_discarded(sandbox: &common::Sandbox) {
+    if sandbox.is_memory_discarded {
+        eprintln!(
+            "{}: saved memory discarded and its disk booted cold: {}",
+            sandbox.id, sandbox.memory_discarded_reason
+        );
+    }
 }
 
 /// Whether a sandbox is one a bare `ps` shows.
@@ -6601,6 +6640,15 @@ fn print_config(sandbox: &common::Sandbox) {
     field("state", display_state(sandbox));
     if !sandbox.state_reason.is_empty() {
         field("reason", &sandbox.state_reason);
+    }
+    if sandbox.is_memory_discarded {
+        field(
+            "memory",
+            &format!(
+                "discarded and its disk booted cold: {}",
+                sandbox.memory_discarded_reason
+            ),
+        );
     }
     field("node", &display_node(sandbox));
     if sandbox.is_unreachable {
@@ -7843,6 +7891,14 @@ fn sandbox_json(sandbox: &common::Sandbox) -> String {
             .collect::<Vec<_>>(),
     });
     let fields = doc.as_object_mut().expect("an object");
+    fields.insert(
+        "memory_discarded".into(),
+        sandbox.is_memory_discarded.into(),
+    );
+    fields.insert(
+        "memory_discarded_reason".into(),
+        sandbox.memory_discarded_reason.clone().into(),
+    );
     // Present only when the sandbox restricts something, exactly as the
     // readable form shows them: an absent section is no restriction, and
     // rendering a permissive one would make the two indistinguishable.
@@ -9122,6 +9178,7 @@ mod tests {
                 kit_env: Vec::new(),
                 reject_capabilities: Vec::new(),
                 snapshot: None,
+                is_memory_required: false,
                 vcpus: None,
                 mem_mib: None,
                 max_mem_mib: None,

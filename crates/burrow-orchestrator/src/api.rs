@@ -459,10 +459,15 @@ impl ApiService {
                     &placement,
                     is_inspected,
                     req.policy.is_none(),
+                    req.is_memory_required,
                     &sandbox_id,
                     deadline,
                 )
                 .await?;
+            let memory_unrestorable = match placed.is_some() {
+                true => self.cpu_gap(&node_id, &snapshot),
+                false => String::new(),
+            };
             // A durable snapshot was placed, which reserved the node; the
             // node holding a local one is held to having room for it here.
             let shape = snapshot.resources.clone().unwrap_or_default();
@@ -553,6 +558,8 @@ impl ApiService {
                     display_resolution: req.display_resolution,
                     node_labels: node_labels.clone(),
                     lessee: lessee.clone(),
+                    is_memory_required: req.is_memory_required,
+                    memory_unrestorable,
                 })
                 .await;
             if created.as_ref().is_err_and(is_outcome_unknown) {
@@ -577,6 +584,7 @@ impl ApiService {
                 snapshot = snapshot.id,
                 node = node_id,
                 is_fetched = node_id != snapshot.node_id,
+                is_memory_discarded = sandbox.is_memory_discarded,
                 "sandbox created from a snapshot"
             );
             sandbox.remote_desktop = remote_desktop;
@@ -827,6 +835,7 @@ impl ApiService {
                 display_resolution: req.display_resolution,
                 node_labels,
                 lessee,
+                ..Default::default()
             })
             .await;
         if created.as_ref().is_err_and(is_outcome_unknown) {
@@ -1538,8 +1547,10 @@ impl ApiService {
     /// The node holding it, when reachable: restoring a local copy costs
     /// nothing. Otherwise a durable snapshot is placed like a sandbox, among
     /// nodes that can restore it, and that node fetches it from the object
-    /// store. A snapshot that is neither is unusable right now, and placing it
-    /// elsewhere would boot a different image and call it a restore.
+    /// store. Unless `is_memory_required`, a node that can only boot its disk
+    /// is taken when no node that can restore its memory has room. A snapshot
+    /// that is neither is unusable right now, and placing it elsewhere would
+    /// boot a different image and call it a restore.
     #[allow(clippy::too_many_arguments)]
     async fn node_for_snapshot(
         &self,
@@ -1547,6 +1558,7 @@ impl ApiService {
         want: &crate::registry::Placement,
         is_inspected: bool,
         inherits_policy: bool,
+        is_memory_required: bool,
         sandbox_id: &str,
         deadline: Option<std::time::Instant>,
     ) -> Result<
@@ -1672,10 +1684,26 @@ impl ApiService {
                     false => "",
                 };
                 let excluded = self.other_roots(&format!("snapshot {id}"), root, None)?;
-                let node_id = self
-                    .place_until(&want, sandbox_id, excluded, deadline)
+                let restoring = match is_memory_required {
+                    true => deadline,
+                    false => None,
+                };
+                let placed = match self
+                    .place_until(&want, sandbox_id, excluded.clone(), restoring)
                     .await
-                    .map_err(placement_status)?;
+                {
+                    Err(_) if !is_memory_required => {
+                        let booting = crate::registry::Placement {
+                            hypervisor_version: String::new(),
+                            cpu: None,
+                            ..want.clone()
+                        };
+                        self.place_until(&booting, sandbox_id, excluded, deadline)
+                            .await
+                    }
+                    placed => placed,
+                };
+                let node_id = placed.map_err(placement_status)?;
                 let guard = self.place_guard(&node_id, &want, Some(sandbox_id));
                 (node_id, Some(guard))
             }
@@ -1846,6 +1874,28 @@ impl ApiService {
     /// `node_id` names the destination outright; otherwise it is placed like
     /// a create, on hardware carrying `node_labels` and able to restore what
     /// the sandbox's state was written on.
+    /// Why `node_id`'s CPU cannot restore `snapshot`'s memory, or empty when
+    /// it can: what the node cannot see for itself.
+    fn cpu_gap(&self, node_id: &str, snapshot: &common::Snapshot) -> String {
+        let Some(info) = self.0.nodes.info(node_id) else {
+            return String::new();
+        };
+        snapshot
+            .cpu
+            .as_ref()
+            .filter(|_| snapshot.hypervisor != Hypervisor::Vz.as_str())
+            .and_then(|cpu| {
+                crate::registry::cpu_mismatch(cpu, info.cpu.as_ref(), &snapshot.hypervisor)
+            })
+            .map(|why| {
+                format!(
+                    "node {node_id} cannot restore snapshot {}'s memory on its CPU: it {why}",
+                    snapshot.id
+                )
+            })
+            .unwrap_or_default()
+    }
+
     /// Refuses a node that cannot restore what `want` was written by.
     fn require_restorer(
         &self,
@@ -3473,6 +3523,7 @@ impl Burrow for ApiService {
                 policy: req.policy,
                 name: req.name,
                 node_labels: req.node_labels,
+                is_memory_required: req.is_memory_required,
             })
             .await;
         match &forked {

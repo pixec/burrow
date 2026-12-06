@@ -706,6 +706,8 @@ mod tests {
                     state: common::SandboxState::Running as i32,
                     lessee: req.lessee,
                     hypervisor: "firecracker".into(),
+                    is_memory_discarded: !req.memory_unrestorable.is_empty(),
+                    memory_discarded_reason: req.memory_unrestorable,
                     ..Default::default()
                 }))
             })
@@ -1730,5 +1732,143 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(restored.node_id, "acme-2");
+    }
+
+    fn running_fc(version: &str, cpu: Option<common::CpuFingerprint>) -> common::NodeInfo {
+        common::NodeInfo {
+            max_sandboxes: 1,
+            hypervisor_versions: [("firecracker".to_string(), version.to_string())].into(),
+            cpu,
+            ..Default::default()
+        }
+    }
+
+    fn intel(model: u32) -> common::CpuFingerprint {
+        common::CpuFingerprint {
+            vendor: "GenuineIntel".into(),
+            family: 6,
+            model,
+            physical_address_bits: 46,
+            ..Default::default()
+        }
+    }
+
+    /// A durable snapshot of memory from a node that is gone.
+    async fn stranded(
+        api: &ApiService,
+        id: &str,
+        version: &str,
+        cpu: Option<common::CpuFingerprint>,
+    ) {
+        api.0
+            .sandboxes
+            .store()
+            .insert_snapshot_of(id, "gone", "", 1)
+            .await
+            .unwrap();
+        api.0.snapshots.insert(
+            "gone",
+            common::Snapshot {
+                id: id.into(),
+                hypervisor: "firecracker".into(),
+                hypervisor_version: version.into(),
+                cpu,
+                build_digest: LINUX.into(),
+                is_durable: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn restore_requiring(
+        snapshot: &str,
+        is_memory_required: bool,
+    ) -> Request<api::CreateSandboxRequest> {
+        Request::new(api::CreateSandboxRequest {
+            is_memory_required,
+            ..restore(snapshot, "").into_inner()
+        })
+    }
+
+    /// A durable snapshot goes to a node that can restore its memory while
+    /// one has room, to a node that can only boot its disk once none has, and
+    /// nowhere when the caller requires the memory.
+    #[tokio::test]
+    async fn a_snapshot_prefers_a_node_that_restores_its_memory() {
+        let api = fleet(&[
+            ("older", &["firecracker"], running_fc("v1.16.1", None)),
+            ("same", &["firecracker"], running_fc("v1.16.2", None)),
+        ])
+        .await;
+        stranded(&api, "snap_mem", "v1.16.2", None).await;
+        let restored = api
+            .create_sandbox(restore_requiring("snap_mem", false))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(restored.node_id, "same");
+        assert!(!restored.is_memory_discarded);
+
+        let refused = api
+            .create_sandbox(restore_requiring("snap_mem", true))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+
+        let booted = api
+            .create_sandbox(restore_requiring("snap_mem", false))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(booted.node_id, "older");
+    }
+
+    /// No node whose CPU can take a snapshot's memory still restores its
+    /// disk, on a node the orchestrator tells why, unless the caller
+    /// requires the memory.
+    #[tokio::test]
+    async fn a_snapshot_no_cpu_can_restore_boots_its_disk() {
+        let api = fleet(&[(
+            "other",
+            &["firecracker"],
+            running_fc("v1.16.2", Some(intel(0x8f))),
+        )])
+        .await;
+        stranded(&api, "snap_cpu", "v1.16.2", Some(intel(0x55))).await;
+        let refused = api
+            .create_sandbox(restore_requiring("snap_cpu", true))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(refused.message().contains("CPU"), "{}", refused.message());
+
+        let booted = api
+            .create_sandbox(restore_requiring("snap_cpu", false))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(booted.node_id, "other");
+        assert!(booted.is_memory_discarded);
+        assert!(
+            booted
+                .memory_discarded_reason
+                .contains("node other cannot restore snapshot snap_cpu's memory on its CPU"),
+            "{}",
+            booted.memory_discarded_reason
+        );
+    }
+
+    /// A snapshot of memory saved by Burrow 0.1, with no version, is placed
+    /// like any other: the node finds it unrestorable and boots its disk.
+    #[tokio::test]
+    async fn a_snapshot_of_unversioned_memory_is_placed_to_boot_its_disk() {
+        let api = fleet(&[("node", &["firecracker"], running_fc("v1.16.2", None))]).await;
+        stranded(&api, "snap_old", "", None).await;
+        let placed = api
+            .create_sandbox(restore_requiring("snap_old", false))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(placed.node_id, "node");
     }
 }

@@ -703,6 +703,14 @@ message Sandbox {
   // resume, a move, a fork and a restore of its snapshots, which all keep
   // the guest's CPU.
   CpuFingerprint guest_cpu = 57;
+  // Saved memory it was to start from could not be restored, so the memory
+  // was discarded and its guest booted cold on the disk saved with it: a
+  // create or fork from a snapshot, a resume of a suspend, or a recovery
+  // from a memory checkpoint. What the guest held only in memory is gone, and
+  // the disk is as a power cut leaves it. Kept for its life.
+  bool is_memory_discarded = 58;
+  // Why the memory could not be restored, when `is_memory_discarded`.
+  string memory_discarded_reason = 59;
 }
 
 // A display's resolution in pixels, from 640x480 to 3840x2160.
@@ -1212,6 +1220,9 @@ enum EventKind {
   EVENT_KIND_IP_ATTACHED = 8;
   // A public IP was taken off the sandbox; the detail is the address.
   EVENT_KIND_IP_DETACHED = 9;
+  // Saved memory the sandbox was to start from could not be restored, so it
+  // was discarded and the guest booted cold on its disk; the detail is why.
+  EVENT_KIND_MEMORY_DISCARDED = 10;
 }
 
 // One thing that happened to a sandbox, as the node that did it recorded it.
@@ -1233,7 +1244,8 @@ message Event {
   EventKind kind = 6;
   SandboxState state = 7;
   // Why or from what: a session's started_by or ended_by, a snapshot id, a
-  // fork's source, or "lost" for a VM a node found gone on restart.
+  // fork's source, "lost" for a VM a node found gone on restart, or why
+  // saved memory was discarded.
   string detail = 8;
   string template = 9;
   map<string, string> tags = 10;

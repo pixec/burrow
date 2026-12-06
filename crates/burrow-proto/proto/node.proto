@@ -299,6 +299,14 @@ message NodeCreateRequest {
   map<string, string> node_labels = 15;
   // Recorded as the sandbox's `lessee`.
   string lessee = 16;
+  // Refuses a create from a snapshot whose memory cannot be restored here,
+  // rather than booting its disk cold.
+  bool is_memory_required = 17;
+  // Why this node cannot restore the snapshot's memory, as the orchestrator
+  // found it placing the create (its CPU); empty for no reason the node
+  // cannot see for itself. The node boots the snapshot's disk cold instead,
+  // or refuses when `is_memory_required`.
+  string memory_unrestorable = 18;
 }
 
 message NodeActivation {
@@ -420,6 +428,9 @@ message NodeForkRequest {
   string name = 4;
   // Labels the child carries on top of its source's `node_labels`.
   map<string, string> node_labels = 5;
+  // Refuses to fork a suspended source whose memory cannot be restored here,
+  // rather than booting the child cold on its disk.
+  bool is_memory_required = 6;
 }
 
 message NodeDeleteResponse {}
@@ -577,6 +588,9 @@ message SandboxStateReport {
   bool is_in_flight = 14;
   // The record's `display`, which a viewer's resize changes on the node.
   burrow.common.v1.Display display = 18;
+  // The record's `is_memory_discarded` and `memory_discarded_reason`.
+  bool is_memory_discarded = 19;
+  string memory_discarded_reason = 20;
 }
 
 message HeartbeatResponse {

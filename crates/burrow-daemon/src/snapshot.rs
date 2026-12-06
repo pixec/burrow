@@ -1671,10 +1671,20 @@ async fn directory_size(dir: &Path) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+impl SnapshotStore {
+    /// Holds `manifest` as a snapshot of this node's, with no files beside it.
+    pub(crate) async fn hold_for_tests(&self, manifest: &Manifest) {
+        let dir = self.dir(&manifest.id);
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        write_manifest(&dir, manifest).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
 
-    fn manifest(id: &str, sandbox: &str, created_at: &str) -> Manifest {
+    pub(crate) fn manifest(id: &str, sandbox: &str, created_at: &str) -> Manifest {
         Manifest {
             format: MANIFEST_FORMAT,
             id: id.into(),

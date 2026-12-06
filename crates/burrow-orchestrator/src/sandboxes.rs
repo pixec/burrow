@@ -144,6 +144,8 @@ pub fn report_hash(report: &nodepb::SandboxStateReport) -> i64 {
         checkpoint_kind: report.checkpoint_kind,
         activation: report.activation.clone(),
         display: report.display,
+        is_memory_discarded: report.is_memory_discarded,
+        memory_discarded_reason: report.memory_discarded_reason.clone(),
         ..Default::default()
     };
     // FNV-1a: stable across builds, unlike the standard library's hasher.
@@ -166,6 +168,8 @@ pub fn record_hash(sandbox: &common::Sandbox) -> i64 {
         checkpoint_kind: sandbox.checkpoint_kind,
         activation: sandbox.activation.clone(),
         display: sandbox.display,
+        is_memory_discarded: sandbox.is_memory_discarded,
+        memory_discarded_reason: sandbox.memory_discarded_reason.clone(),
         ..Default::default()
     })
 }
@@ -179,6 +183,8 @@ fn restated(mut sandbox: common::Sandbox, report: &nodepb::SandboxStateReport) -
     sandbox.activation = report.activation.clone();
     sandbox.display = report.display;
     sandbox.is_agent_unconfirmed = report.is_agent_unconfirmed;
+    sandbox.is_memory_discarded = report.is_memory_discarded;
+    sandbox.memory_discarded_reason = report.memory_discarded_reason.clone();
     sandbox
 }
 

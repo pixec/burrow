@@ -29,6 +29,38 @@ pub use recreate::Replacement;
 /// Conventional filenames inside a template directory.
 const TEMPLATE_KERNEL: &str = crate::boot::KERNEL;
 
+/// What a restore does with saved memory this node cannot restore: boots
+/// the disk saved with it cold, unless the caller requires the memory.
+#[derive(Debug, Clone, Default)]
+pub struct SavedMemory {
+    /// Refuse rather than boot the disk cold.
+    pub is_required: bool,
+    /// Why the orchestrator found the memory unrestorable on this node, for
+    /// what the node cannot see for itself (its CPU against the memory's).
+    pub unrestorable: String,
+}
+
+impl SavedMemory {
+    /// `reason` to discard the memory for, or the refusal naming it when the
+    /// caller requires the memory.
+    #[allow(clippy::result_large_err)]
+    fn discard(&self, reason: String) -> Result<Option<String>, Status> {
+        match self.is_required {
+            true => Err(Status::failed_precondition(reason)),
+            false => Ok(Some(reason)),
+        }
+    }
+}
+
+/// What a restore's VMM refusing its saved state answers with.
+const RESTORE_FAILED: &str = "restore failed";
+
+/// Whether `err` is a VMM refusing to load saved state, which a cold boot
+/// of the disk saved with it does without.
+fn is_unloadable(err: &Status) -> bool {
+    err.code() == tonic::Code::Internal && err.message().starts_with(RESTORE_FAILED)
+}
+
 /// The kernel a cold boot of a stopped sandbox runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootKernel {
@@ -723,6 +755,7 @@ const EVENT_SNAPSHOT_CREATED: common::EventKind = common::EventKind::SnapshotCre
 const EVENT_RECOVERED: common::EventKind = common::EventKind::Recovered;
 const EVENT_IP_ATTACHED: common::EventKind = common::EventKind::IpAttached;
 const EVENT_IP_DETACHED: common::EventKind = common::EventKind::IpDetached;
+const EVENT_MEMORY_DISCARDED: common::EventKind = common::EventKind::MemoryDiscarded;
 /// The detail of an event recovery logs for a VM that was gone when it
 /// looked: its figures are the last the node recorded, not a reading.
 const DETAIL_LOST: &str = "lost";
@@ -4941,6 +4974,37 @@ impl SandboxManager {
                  {running}; saved memory restores only under the build that wrote it"
             ))),
         }
+    }
+
+    /// Why the saved memory `what` names is discarded and its disk booted
+    /// cold rather than restored, or `None` when it restores here: what the
+    /// orchestrator found, or the build of `hypervisor` that wrote it.
+    #[allow(clippy::result_large_err)]
+    fn memory_to_discard(
+        &self,
+        what: &str,
+        hypervisor: Hypervisor,
+        written: &str,
+        memory: &SavedMemory,
+    ) -> Result<Option<String>, Status> {
+        if !memory.unrestorable.is_empty() {
+            return memory.discard(memory.unrestorable.clone());
+        }
+        match self.require_restorable(what, hypervisor, written) {
+            Ok(()) => Ok(None),
+            Err(err) => memory.discard(err.message().to_string()),
+        }
+    }
+
+    /// Records on `sandbox` and in its events that its saved memory was
+    /// discarded for `reason` and its disk booted cold.
+    fn note_memory_discarded(&self, sandbox: &RunningSandbox, reason: &str) {
+        {
+            let mut record = sandbox.base_record.lock().unwrap();
+            record.is_memory_discarded = true;
+            record.memory_discarded_reason = reason.to_string();
+        }
+        self.emit_behind(sandbox, EVENT_MEMORY_DISCARDED, reason);
     }
 
     /// Records that a VM has started for this sandbox.
@@ -9312,6 +9376,8 @@ impl SandboxManager {
                 checkpoint_kind: record.checkpoint_kind,
                 activation: record.activation,
                 display: record.display,
+                is_memory_discarded: record.is_memory_discarded,
+                memory_discarded_reason: record.memory_discarded_reason,
                 generation,
                 is_in_flight: false,
             };
@@ -11310,6 +11376,9 @@ impl SandboxManager {
     /// shape it was taken with: a different shape is reached once it runs, as
     /// a fork's is, and one it cannot reach that way is refused up front.
     ///
+    /// Memory this node cannot restore is discarded, as `memory` allows, and
+    /// the snapshot's disk boots cold.
+    ///
     /// Detached, as a create is.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_from_snapshot(
@@ -11321,10 +11390,20 @@ impl SandboxManager {
         node_id: String,
         name: String,
         request_id: String,
+        memory: SavedMemory,
     ) -> Result<common::Sandbox, Status> {
         self.detached(move |manager| async move {
             manager
-                .create_from_snapshot_now(id, &snapshot_id, policy, tags, node_id, name, request_id)
+                .create_from_snapshot_now(
+                    id,
+                    &snapshot_id,
+                    policy,
+                    tags,
+                    node_id,
+                    name,
+                    request_id,
+                    &memory,
+                )
                 .await
         })
         .await
@@ -11341,6 +11420,7 @@ impl SandboxManager {
         node_id: String,
         name: String,
         request_id: String,
+        memory: &SavedMemory,
     ) -> Result<common::Sandbox, Status> {
         let manifest = self.snapshots.manifest_for_restore(snapshot_id).await?;
         let mut policy = policy;
@@ -11356,10 +11436,11 @@ impl SandboxManager {
         }
         let wanted = policy.resources.clone().unwrap_or_default();
         let hypervisor = manifest.hypervisor()?;
-        self.require_restorable(
+        let mut discarded = self.memory_to_discard(
             &format!("snapshot {snapshot_id}"),
             hypervisor,
             &manifest.hypervisor_version,
+            memory,
         )?;
         // The vCPUs its VM booted able to take are in the snapshot's own
         // state, which says nothing of them here, so none are added.
@@ -11409,28 +11490,53 @@ impl SandboxManager {
             }
             creating.insert(id.clone(), FIRST_GENERATION);
         }
-        if !self.inspection_ca_for(&policy).is_empty() {
-            self.require_inspection_root(&id, &manifest.inspection_root)?;
+        if discarded.is_none()
+            && !self.inspection_ca_for(&policy).is_empty()
+            && let Err(err) = self.require_inspection_root(&id, &manifest.inspection_root)
+        {
+            self.creating.lock().await.remove(&id);
+            return Err(err);
         }
-        let provisioned = self
-            .provision_restored(
-                RestoreSource::Snapshot {
-                    id: snapshot_id,
-                    template: manifest.template.clone(),
-                    build_digest: manifest.build_digest.clone(),
-                    hypervisor: manifest.hypervisor()?,
-                    disk_mib: manifest.disk_mib,
-                    kernel: manifest.kernel(),
-                    guest_cpu: crate::cpuid::guest_of(&manifest.cpu),
-                },
-                id.clone(),
-                policy,
-                tags,
-                node_id,
-                name,
-                Vec::new(),
-            )
-            .await;
+        let source = || RestoreSource::Snapshot {
+            id: snapshot_id,
+            template: manifest.template.clone(),
+            build_digest: manifest.build_digest.clone(),
+            hypervisor,
+            disk_mib: manifest.disk_mib,
+            kernel: manifest.kernel(),
+            guest_cpu: crate::cpuid::guest_of(&manifest.cpu),
+        };
+        let provision = |discarded: Option<String>| {
+            let (id, policy, tags) = (id.clone(), policy.clone(), tags.clone());
+            let (node_id, name) = (node_id.clone(), name.clone());
+            async move {
+                self.provision_restored(
+                    source(),
+                    id,
+                    policy,
+                    tags,
+                    node_id,
+                    name,
+                    Vec::new(),
+                    discarded.as_deref(),
+                )
+                .await
+            }
+        };
+        let provisioned = match provision(discarded.clone()).await {
+            Err(err) if discarded.is_none() && is_unloadable(&err) => match memory.discard(format!(
+                "snapshot {snapshot_id}'s memory could not be loaded by {hypervisor} {}: {}",
+                self.config.version(hypervisor),
+                err.message()
+            )) {
+                Ok(reason) => {
+                    discarded = reason;
+                    provision(discarded.clone()).await
+                }
+                Err(refused) => Err(refused),
+            },
+            provisioned => provisioned,
+        };
         let registered = match provisioned {
             Ok((sandbox, disk)) => {
                 sandbox.base_record.lock().unwrap().create_request_id = request_id;
@@ -11442,20 +11548,39 @@ impl SandboxManager {
         };
         self.creating.lock().await.remove(&id);
         let sandbox = registered?;
+        if discarded.is_some() {
+            self.boot_discarded(&sandbox).await?;
+        }
         if let Err(err) = self.apply_reshape(&sandbox, reshape, growth).await {
             self.discard_restored(&sandbox).await;
             return Err(err);
         }
 
         self.emit_behind(&sandbox, EVENT_CREATED, &format!("snapshot:{snapshot_id}"));
-        self.open_session_behind(&sandbox, STARTED_RESTORE, None);
+        match &discarded {
+            Some(reason) => self.emit_behind(&sandbox, EVENT_MEMORY_DISCARDED, reason),
+            None => self.open_session_behind(&sandbox, STARTED_RESTORE, None),
+        }
         let record = sandbox.record();
         self.persist(&sandbox).await;
         // The snapshot has just proved itself worth keeping.
         self.snapshots.touch(snapshot_id).await;
         self.compact_behind(&sandbox, MAX_RESTORED_CHAIN);
-        tracing::info!("sandbox created from a snapshot");
+        tracing::info!(
+            is_memory_discarded = discarded.is_some(),
+            "sandbox created from a snapshot"
+        );
         Ok(record)
+    }
+
+    /// Boots a sandbox [`Self::provision_restored`] left stopped with its
+    /// memory discarded, and drops it when the boot fails.
+    async fn boot_discarded(&self, sandbox: &Arc<RunningSandbox>) -> Result<(), Status> {
+        if let Err(err) = self.start_now(sandbox.id(), BootKernel::Kept).await {
+            self.discard_restored(sandbox).await;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Creates a sandbox from a macOS machine's disk snapshot by booting it
@@ -11539,11 +11664,12 @@ impl SandboxManager {
         policy: Option<common::Policy>,
         node_id: String,
         name: String,
+        memory: SavedMemory,
     ) -> Result<common::Sandbox, Status> {
         let source_id = source_id.to_string();
         self.detached(move |manager| async move {
             manager
-                .fork_now(&source_id, child_id, policy, node_id, name)
+                .fork_now(&source_id, child_id, policy, node_id, name, &memory)
                 .await
         })
         .await
@@ -11557,6 +11683,7 @@ impl SandboxManager {
         policy: Option<common::Policy>,
         node_id: String,
         name: String,
+        memory: &SavedMemory,
     ) -> Result<common::Sandbox, Status> {
         let began = std::time::Instant::now();
         self.require_settled(source_id)?;
@@ -11584,7 +11711,7 @@ impl SandboxManager {
         }
 
         let forked = self
-            .fork_inner(&source, child_id.clone(), policy, node_id, name)
+            .fork_inner(&source, child_id.clone(), policy, node_id, name, memory)
             .await;
         // After the child has linked the chain it restores from, so a flatten
         // the capture made due stays off the fork's critical path.
@@ -11592,24 +11719,30 @@ impl SandboxManager {
         // The child has its own address and its own policy, neither of which
         // the ruleset knows about until now.
         let registered = match forked {
-            Ok((sandbox, disk, growth, reshape)) => {
+            Ok((sandbox, disk, growth, reshape, discarded)) => {
                 let chosen = source.base_record.lock().unwrap().chosen_kernel.clone();
                 sandbox.base_record.lock().unwrap().chosen_kernel = chosen;
                 self.register_or_discard(&sandbox, disk)
                     .await
-                    .map(|()| (sandbox, growth, reshape))
+                    .map(|()| (sandbox, growth, reshape, discarded))
             }
             Err(err) => Err(err),
         };
         self.creating.lock().await.remove(&child_id);
-        let (sandbox, growth, reshape) = registered?;
+        let (sandbox, growth, reshape, discarded) = registered?;
+        if discarded.is_some() {
+            self.boot_discarded(&sandbox).await?;
+        }
         if let Err(err) = self.apply_reshape(&sandbox, reshape, growth).await {
             self.discard_restored(&sandbox).await;
             return Err(err);
         }
 
         self.emit_behind(&sandbox, EVENT_CREATED, &format!("fork:{source_id}"));
-        self.open_session_behind(&sandbox, STARTED_RESTORE, None);
+        match &discarded {
+            Some(reason) => self.emit_behind(&sandbox, EVENT_MEMORY_DISCARDED, reason),
+            None => self.open_session_behind(&sandbox, STARTED_RESTORE, None),
+        }
         let record = sandbox.record();
         // The child's chain is its source's, flattened only once it suspends
         // or forks past [`MAX_MEMORY_CHAIN`]: most children are gone before
@@ -11868,6 +12001,7 @@ impl SandboxManager {
     }
 
     /// The part of a fork that runs with the child's id already claimed.
+    #[allow(clippy::type_complexity)]
     async fn fork_inner(
         &self,
         source: &Arc<RunningSandbox>,
@@ -11875,7 +12009,17 @@ impl SandboxManager {
         policy: Option<common::Policy>,
         node_id: String,
         name: String,
-    ) -> Result<(Arc<RunningSandbox>, Admitted, Admitted, Reshape), Status> {
+        memory: &SavedMemory,
+    ) -> Result<
+        (
+            Arc<RunningSandbox>,
+            Admitted,
+            Admitted,
+            Reshape,
+            Option<String>,
+        ),
+        Status,
+    > {
         let is_captured = source.is_running();
         if !is_captured
             && source.state.load(std::sync::atomic::Ordering::Relaxed)
@@ -11885,6 +12029,25 @@ impl SandboxManager {
                 "only a running or suspended sandbox can be forked",
             ));
         }
+        // A running source's memory is captured by this node's own VMM; a
+        // suspended one's is whatever build last suspended it.
+        let discarded = match is_captured {
+            true => None,
+            false => {
+                let written = source
+                    .base_record
+                    .lock()
+                    .unwrap()
+                    .hypervisor_version
+                    .clone();
+                self.memory_to_discard(
+                    &format!("sandbox {}'s memory", source.id()),
+                    source.hypervisor,
+                    &written,
+                    memory,
+                )?
+            }
+        };
         let (mut policy, wanted, tags) = Self::fork_policy(source, policy);
         policy.bandwidth = Some(self.config.bandwidth.resolve(policy.bandwidth.as_ref())?);
         policy.disk_io = self
@@ -11950,11 +12113,12 @@ impl SandboxManager {
                 node_id,
                 name,
                 Vec::new(),
+                discarded.as_deref(),
             )
             .await;
         source.discard_capture(&capture).await;
         let (sandbox, admitted) = restored?;
-        Ok((sandbox, admitted, growth, reshape))
+        Ok((sandbox, admitted, growth, reshape, discarded))
     }
 
     /// Builds a VM that starts by restoring state rather than booting: its own
@@ -11998,6 +12162,9 @@ impl SandboxManager {
         tokio::spawn(async move { sandbox.compact_past(depth).await });
     }
 
+    /// With `discarded`, why the source's memory cannot be restored: its
+    /// files are staged as for a restore, the memory is dropped, and the
+    /// sandbox is left stopped on the disk for [`Self::start_now`] to boot.
     #[allow(clippy::too_many_arguments)]
     async fn provision_restored(
         &self,
@@ -12008,6 +12175,7 @@ impl SandboxManager {
         node_id: String,
         name: String,
         public_ips: Vec<common::PublicIp>,
+        discarded: Option<&str>,
     ) -> Result<(Arc<RunningSandbox>, Admitted), Status> {
         let began = std::time::Instant::now();
         let mut phases = burrow_vmm::Phases::start();
@@ -12198,6 +12366,7 @@ impl SandboxManager {
         // Without the page-fault handler the guest cannot take memory as it
         // faults, so a base still arriving is waited for in full.
         if !capabilities.is_lazy_memory_supported
+            && discarded.is_none()
             && let Some(hydrator) = arriving.take()
         {
             hydrator.wait().await;
@@ -12244,6 +12413,65 @@ impl SandboxManager {
                 disk_io: crate::diskio::of(Some(&policy)),
             },
         );
+        if let Some(reason) = discarded {
+            guard.keep();
+            let record = common::Sandbox {
+                id: id.clone(),
+                node_id,
+                template: source.template_ref(),
+                build_digest: crate::template::record_digest(&source.build()),
+                state: common::SandboxState::Stopped as i32,
+                policy: Some(policy),
+                created_at_unix_ms: burrow_common::unix_now_ms(),
+                tags,
+                name,
+                guest_ip: lease.guest_ip.to_string(),
+                hypervisor: hypervisor.to_string(),
+                guest_os: guest_os.as_str().to_string(),
+                kernel,
+                public_ips,
+                is_tpm,
+                display: environment.display.map(crate::oci::Display::to_proto),
+                is_memory_discarded: true,
+                memory_discarded_reason: reason.to_string(),
+                ..Default::default()
+            };
+            let sandbox = Arc::new(RunningSandbox {
+                id: id.clone(),
+                build: build_key(&record),
+                hypervisor,
+                generation: std::sync::atomic::AtomicU64::new(FIRST_GENERATION),
+                base_record: std::sync::Mutex::new(record),
+                state: std::sync::atomic::AtomicI32::new(common::SandboxState::Stopped as i32),
+                vm: Mutex::new(None),
+                spec: std::sync::Mutex::new(spec),
+                last_activity: std::sync::atomic::AtomicI64::new(burrow_common::unix_now()),
+                suspended_at: std::sync::atomic::AtomicI64::new(0),
+                agent_channel: Mutex::new(None),
+                agent_features: Mutex::new(None),
+                agent_timeout: self.config.agent_timeout(guest_os),
+                handshake: settled(),
+                memory_chain: Mutex::new(chain),
+                usage: std::sync::Mutex::new(Usage::default()),
+                session: std::sync::Mutex::new(None),
+                durable: Default::default(),
+                logs: Arc::new(crate::cmdlogs::CommandLogs::new(
+                    &self.config.command_logs_dir(&id),
+                    self.config.command_log_rotation,
+                )),
+                workdir,
+                lease,
+                tap: tap_name,
+            });
+            *sandbox.durable.hydration.lock().unwrap() = arriving;
+            sandbox.discard_memory().await;
+            tracing::warn!(
+                sandbox = id,
+                reason,
+                "booting a restored sandbox on its disk; its memory cannot be restored here"
+            );
+            return Ok((sandbox, disk));
+        }
         // The template's plan names the pages its agent touches on the way to
         // a usable handshake, which is the same code whether the guest was
         // just warmed or has been running for an hour, and the offsets hold
@@ -12276,7 +12504,7 @@ impl SandboxManager {
             Ok(vm) => guard.vm = Some(vm),
             Err(err) => {
                 return Err(guard
-                    .fail(Status::internal(format!("restore failed: {err}")))
+                    .fail(Status::internal(format!("{RESTORE_FAILED}: {err}")))
                     .await);
             }
         }
@@ -12448,6 +12676,7 @@ impl SandboxManager {
         sandbox.discard_memory().await;
         sandbox.base_record.lock().unwrap().state_reason =
             format!("{REASON_MEMORY_UNRESTORABLE}: {}", why.message());
+        self.note_memory_discarded(sandbox, why.message());
         self.resync_public(sandbox).await;
         self.forget_stored(sandbox).await;
         self.volumes.release_all(id);
@@ -14186,6 +14415,7 @@ impl SandboxManager {
         let hypervisor = manifest.hypervisor()?;
         self.require_hypervisor(hypervisor)?;
         let mut boots = manifest.checkpoint == crate::durable::CHECKPOINT_DISK;
+        let mut discarded = None;
         if manifest.checkpoint == crate::durable::CHECKPOINT_MEMORY {
             for (name, generation) in &manifest.volumes {
                 if self.volumes.generation(name).await != Some(*generation) {
@@ -14195,6 +14425,9 @@ impl SandboxManager {
                         "volume moved on since the memory checkpoint; booting on its disk instead"
                     );
                     boots = true;
+                    discarded = Some(format!(
+                        "volume {name} moved on since sandbox {id}'s memory checkpoint"
+                    ));
                 }
             }
         }
@@ -14218,6 +14451,7 @@ impl SandboxManager {
                 "stored memory cannot be restored here; booting on its disk instead"
             );
             boots = true;
+            discarded = Some(err.message().to_string());
         }
         if !self
             .inspection_ca_for(&record.policy.clone().unwrap_or_default())
@@ -14239,7 +14473,15 @@ impl SandboxManager {
         let read = started.elapsed();
         if boots {
             let booted = self
-                .adopt_booting(store, source, &held, record, node_id, generation)
+                .adopt_booting(
+                    store,
+                    source,
+                    &held,
+                    record,
+                    node_id,
+                    generation,
+                    discarded.as_deref(),
+                )
                 .await;
             self.creating.lock().await.remove(&id);
             return booted;
@@ -14335,6 +14577,7 @@ impl SandboxManager {
                 node_id.clone(),
                 record.name.clone(),
                 record.public_ips.clone(),
+                None,
             )
             .await;
         let (sandbox, disk) = match provisioned {
@@ -14374,6 +14617,8 @@ impl SandboxManager {
     /// Takes over a sandbox from a disk checkpoint by booting on it: what
     /// its guest had in memory is gone, and its disk is as the checkpoint
     /// left it.
+    /// `discarded` is why a memory checkpoint's memory was dropped for it.
+    #[allow(clippy::too_many_arguments)]
     async fn adopt_booting(
         &self,
         store: &crate::objstore::ObjectStore,
@@ -14382,6 +14627,7 @@ impl SandboxManager {
         record: common::Sandbox,
         node_id: String,
         generation: u64,
+        discarded: Option<&str>,
     ) -> Result<common::Sandbox, Status> {
         let manifest = &held.manifest;
         let id = record.id.clone();
@@ -14413,6 +14659,10 @@ impl SandboxManager {
             self.hand_back(store, source, &node_id, manifest, generation)
                 .await;
             return Err(err);
+        }
+        if let Some(reason) = discarded {
+            self.note_memory_discarded(&sandbox, reason);
+            self.persist(&sandbox).await;
         }
         tracing::info!(
             sandbox = id,
@@ -15601,7 +15851,183 @@ pub(crate) mod tests {
         assert!(!workdir.join("snapshot.mem").exists());
         assert!(!workdir.join("snapshot.vmstate").exists());
         assert!(sandbox.memory_chain.lock().await.is_empty());
-        assert_eq!(sandbox.record().state, common::SandboxState::Stopped as i32);
+        let record = sandbox.record();
+        assert_eq!(record.state, common::SandboxState::Stopped as i32);
+        assert!(record.is_memory_discarded);
+        assert!(
+            record
+                .memory_discarded_reason
+                .contains("firecracker v1.16.1-burrow.1+0123abcd"),
+            "{}",
+            record.memory_discarded_reason
+        );
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    /// Memory saved under another build, by Burrow 0.1, or on a CPU the
+    /// orchestrator found this node cannot show is discarded for a cold boot
+    /// of its disk, and refused, naming why, when the caller requires it.
+    #[tokio::test]
+    async fn unrestorable_memory_is_discarded_unless_required() {
+        let mut manager = manager().await;
+        let fc = Hypervisor::Firecracker;
+        let running = "v1.16.2-burrow.1+4567cdef";
+        manager.config.firecracker_version = running.into();
+        let lenient = SavedMemory::default();
+        let strict = SavedMemory {
+            is_required: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            manager
+                .memory_to_discard("snapshot snap_a", fc, running, &strict)
+                .unwrap(),
+            None
+        );
+
+        let old = "v1.16.1-burrow.1+0123abcd";
+        let reason = manager
+            .memory_to_discard("snapshot snap_a", fc, old, &lenient)
+            .unwrap()
+            .expect("discarded");
+        assert!(reason.contains(old) && reason.contains(running), "{reason}");
+        let refused = manager
+            .memory_to_discard("snapshot snap_a", fc, old, &strict)
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(refused.message(), reason);
+
+        let reason = manager
+            .memory_to_discard("snapshot snap_a", fc, "", &lenient)
+            .unwrap()
+            .expect("discarded");
+        assert!(reason.contains("Burrow 0.1"), "{reason}");
+
+        let cpu = "node n2 cannot restore snapshot snap_a's memory on its CPU: it lacks avx512f";
+        let found = SavedMemory {
+            unrestorable: cpu.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            manager
+                .memory_to_discard("snapshot snap_a", fc, running, &found)
+                .unwrap()
+                .as_deref(),
+            Some(cpu)
+        );
+        let refused = manager
+            .memory_to_discard(
+                "snapshot snap_a",
+                fc,
+                running,
+                &SavedMemory {
+                    is_required: true,
+                    ..found
+                },
+            )
+            .unwrap_err();
+        assert_eq!(refused.message(), cpu);
+    }
+
+    /// A create from a snapshot of another build's memory goes on to a cold
+    /// boot of its disk rather than being refused, unless the caller requires
+    /// the memory; a disk-only snapshot never asks.
+    #[tokio::test]
+    async fn a_create_from_unrestorable_memory_boots_its_disk_unless_required() {
+        let mut manager = manager().await;
+        manager.config.firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
+        let old = "v1.16.1-burrow.1+0123abcd";
+        let mut manifest =
+            crate::snapshot::tests::manifest("snap_old", "sbx_src", "2026-11-01T00:00:00Z");
+        manifest.hypervisor_version = old.into();
+        manager.snapshots.hold_for_tests(&manifest).await;
+        let mut disk =
+            crate::snapshot::tests::manifest("snap_disk", "sbx_src", "2026-11-01T00:00:00Z");
+        disk.is_disk_only = true;
+        disk.hypervisor_version = old.into();
+        manager.snapshots.hold_for_tests(&disk).await;
+        let create = |snapshot: &str, memory: SavedMemory| {
+            manager.create_from_snapshot(
+                "sbx_new".into(),
+                snapshot.into(),
+                common::Policy::default(),
+                HashMap::new(),
+                "node1".into(),
+                String::new(),
+                String::new(),
+                memory,
+            )
+        };
+        let strict = SavedMemory {
+            is_required: true,
+            ..Default::default()
+        };
+        let refused = create("snap_old", strict.clone()).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refused.message().contains(&format!("firecracker {old}")),
+            "{}",
+            refused.message()
+        );
+        // The test has no VMM or tap, so the cold boot fails further on.
+        let booting = create("snap_old", SavedMemory::default())
+            .await
+            .unwrap_err();
+        assert!(!booting.message().contains(old), "{}", booting.message());
+        assert!(manager.creating.lock().await.is_empty());
+
+        let err = create("snap_disk", strict).await.unwrap_err();
+        assert!(!err.message().contains(old), "{}", err.message());
+    }
+
+    /// A suspended source whose memory another build saved forks by its
+    /// disk, unless the caller requires the memory.
+    #[tokio::test]
+    async fn a_fork_of_unrestorable_memory_boots_its_disk_unless_required() {
+        let mut manager = manager().await;
+        manager.config.firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
+        let workdir = std::env::temp_dir().join(format!(
+            "burrow-fork-unrestorable-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&workdir).unwrap();
+        let sandbox = Arc::new(sandbox_in(workdir.clone()));
+        sandbox.base_record.lock().unwrap().hypervisor_version = "v1.16.1-burrow.1+0123abcd".into();
+        sandbox.enter_suspended();
+        manager
+            .sandboxes
+            .lock()
+            .await
+            .insert(sandbox.id().to_string(), Arc::clone(&sandbox));
+        let fork = |memory: SavedMemory| {
+            manager.fork(
+                "sbx_a",
+                "sbx_child".into(),
+                None,
+                "node1".into(),
+                String::new(),
+                memory,
+            )
+        };
+        let refused = fork(SavedMemory {
+            is_required: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refused.message().contains("sandbox sbx_a's memory"),
+            "{}",
+            refused.message()
+        );
+        let booting = fork(SavedMemory::default()).await.unwrap_err();
+        assert!(
+            !booting.message().contains("v1.16.1-burrow.1+0123abcd"),
+            "{}",
+            booting.message()
+        );
+        assert!(manager.creating.lock().await.is_empty());
         let _ = std::fs::remove_dir_all(&workdir);
     }
 
@@ -16898,6 +17324,7 @@ pub(crate) mod tests {
                 None,
                 "node1".into(),
                 String::new(),
+                SavedMemory::default(),
             )
             .await
             .unwrap_err();
