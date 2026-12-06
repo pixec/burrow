@@ -1472,6 +1472,19 @@ struct Ruled {
     lease: Lease,
     hypervisor: Hypervisor,
     record: common::Sandbox,
+    rules: Rules,
+}
+
+/// Which of its rules a sandbox ruled ahead brings to the ruleset.
+#[derive(Clone, PartialEq, Eq)]
+enum Rules {
+    /// All of its own.
+    Own,
+    /// A standby's: those every policy shares, none of which accepts.
+    Standby,
+    /// The rest of its own, for a sandbox that took over the standby named,
+    /// whose rules are in place.
+    TakenOver(String),
 }
 
 impl Ruled {
@@ -1482,6 +1495,7 @@ impl Ruled {
             lease: sandbox.lease,
             hypervisor: sandbox.hypervisor,
             record: sandbox.record(),
+            rules: Rules::Own,
         }
     }
 
@@ -6021,10 +6035,13 @@ impl SandboxManager {
 
     async fn rule_ahead_now(&self, ruled: Ruled) -> Result<(), Status> {
         let _ordered = self.firewall.lock().await;
-        self.ruled_ahead
-            .lock()
-            .unwrap()
-            .insert(ruled.id.clone(), ruled.clone());
+        {
+            let mut ahead = self.ruled_ahead.lock().unwrap();
+            if let Rules::TakenOver(standby) = &ruled.rules {
+                ahead.remove(standby);
+            }
+            ahead.insert(ruled.id.clone(), ruled.clone());
+        }
         let rendered = self.render_firewall(Some(&ruled)).await;
         if rendered.is_err() {
             self.ruled_ahead.lock().unwrap().remove(&ruled.id);
@@ -6243,6 +6260,7 @@ impl SandboxManager {
                     // Filled in below, from the proxy's view of the policy.
                     inspected: None,
                     public: self.public_rules(sandbox, &record),
+                    is_bound: sandbox.rules != Rules::Standby,
                 }
             })
             .collect();
@@ -6406,31 +6424,37 @@ impl SandboxManager {
         if !is_ruleset_needed {
             return Ok(());
         }
-        let added = added.and_then(|added| rules.iter().find(|r| r.sandbox_id == added.id));
+        let added = added.and_then(|ruled| {
+            rules
+                .iter()
+                .find(|r| r.sandbox_id == ruled.id)
+                .map(|added| (added, &ruled.rules))
+        });
         // Added on its own to the ruleset this node last applied in full,
         // which holds everyone else already, when nothing else changes with
         // it. A failure falls back to the full render, which a half-known
         // state is no reason to skip.
         let is_current = self.applied_denied.lock().unwrap().as_ref() == Some(&denied);
-        let incremental = added
-            .filter(|_| is_current)
-            .and_then(|added| firewall::render_added(added, self.config.drop_log));
-        let is_added = match incremental {
-            Some(script) => match firewall::apply(&script).await {
-                Ok(()) => true,
-                Err(err) => {
+        let is_added = match added.filter(|_| is_current) {
+            Some((added, kind)) => match self.add_alone(added, kind).await {
+                Some(Ok(())) => true,
+                Some(Err(err)) => {
                     tracing::warn!(%err, "adding a sandbox's rules alone failed; rendering them all");
                     false
                 }
+                None => false,
             },
             None => false,
         };
         if !is_added {
             *self.applied_denied.lock().unwrap() = None;
             let ruleset = match added {
-                Some(added) => {
-                    firewall::render_adding(&rules, &denied, added, self.config.drop_log)
-                }
+                Some((added, kind)) => firewall::render_adding(
+                    &rules,
+                    &denied,
+                    (!matches!(kind, Rules::TakenOver(_))).then_some(added),
+                    self.config.drop_log,
+                ),
                 None => firewall::render_with(&rules, &denied, self.config.drop_log),
             };
             firewall::apply(&ruleset).await.map_err(|err| {
@@ -6442,6 +6466,28 @@ impl SandboxManager {
         self.cut_changed_peers(&rules).await;
         self.sync_public_routes(&rules, &publics).await;
         Ok(())
+    }
+
+    /// Adds one sandbox's rules to the ruleset this node applied, which holds
+    /// every other's: all of its own, a standby's, or, for a sandbox that
+    /// took over a standby's, its policy bound through set elements where it
+    /// can be and its remaining rules where it cannot. `None` when they
+    /// cannot be added alone.
+    async fn add_alone(
+        &self,
+        added: &firewall::SandboxRules,
+        kind: &Rules,
+    ) -> Option<burrow_net::Result<()>> {
+        let log = self.config.drop_log;
+        let script = match kind {
+            Rules::Own => firewall::render_added(added, log)?,
+            Rules::Standby => firewall::render_premade(added, log),
+            Rules::TakenOver(_) => match firewall::binding(added) {
+                Some(binding) => return Some(firewall::bind(&binding).await),
+                None => firewall::render_binding(added, log)?,
+            },
+        };
+        Some(firewall::apply(&script).await)
     }
 
     /// Cuts the tracked flows between each sandbox and the peers whose
@@ -10334,6 +10380,7 @@ impl SandboxManager {
                     guest_ip: lease.guest_ip.to_string(),
                     ..Default::default()
                 },
+                rules: Rules::TakenOver(standby.id.clone()),
             };
             let ((bound, bind_ms), (rules, rules_ms)) =
                 tokio::join!(timed(bound), timed(self.rule_ahead(ruled)));
@@ -10423,6 +10470,7 @@ impl SandboxManager {
                     guest_ip: lease.guest_ip.to_string(),
                     ..Default::default()
                 },
+                rules: Rules::Own,
             };
             // Recorded before anything is awaited, so a create dropped part
             // way still has its tap taken down; removing one never made is a
@@ -11085,6 +11133,19 @@ impl SandboxManager {
             tap::create(&lease, hypervisor.capabilities().is_tap_multi_queue, owner)
                 .await
                 .map_err(|err| Status::internal(format!("tap setup: {err}")))?;
+            self.rule_ahead(Ruled {
+                id: id.clone(),
+                tap: tap_name.clone(),
+                lease,
+                hypervisor,
+                record: common::Sandbox {
+                    id: id.clone(),
+                    guest_ip: lease.guest_ip.to_string(),
+                    ..Default::default()
+                },
+                rules: Rules::Standby,
+            })
+            .await?;
             let mut resources = common::ResourcePolicy {
                 vcpus: snapshot.shape.vcpus,
                 mem_mib: snapshot.shape.mem_mib,
@@ -11164,6 +11225,7 @@ impl SandboxManager {
                 })
             }
             Err(err) => {
+                self.unrule(&id).await;
                 tap::delete(&tap_name).await;
                 self.release_lease(&id).await;
                 let _ = self.config.remove_workdir(&workdir).await;
@@ -11175,6 +11237,7 @@ impl SandboxManager {
     /// Tears down a standby no create took.
     async fn discard_standby(&self, standby: crate::standby::Standby) {
         let _ = standby.vm.kill().await;
+        self.unrule(&standby.id).await;
         tap::delete(&standby.tap).await;
         self.release_lease(&standby.id).await;
         let _ = self.config.remove_workdir(&standby.workdir).await;
@@ -12361,6 +12424,7 @@ impl SandboxManager {
                 public_ips: public_ips.clone(),
                 ..Default::default()
             },
+            rules: Rules::Own,
         };
         guard.tap = Some(tap_name.clone()).filter(|name| !name.is_empty());
         let ((staged, stage_ms), (tap, tap_ms), (rules, rules_ms)) = tokio::join!(

@@ -120,6 +120,11 @@ pub struct SandboxRules {
     pub inspected: Option<Vec<(Ipv4Addr, u64)>>,
     /// The sandbox's public addresses and what may reach them.
     pub public: Public,
+    /// Whether the sandbox's own policy is in force. A standby's is not: it
+    /// is rendered with only the rules every policy shares, each of which
+    /// drops, returns, translates or counts, so nothing it sends is accepted
+    /// until a create binds a policy to it ([`binding`]).
+    pub is_bound: bool,
 }
 
 /// A sandbox's public side: the addresses routed to its tap and the ingress
@@ -213,6 +218,20 @@ fn src6(sandbox: &SandboxRules) -> String {
 
 /// The set of (sandbox, destination) pairs open mode redirects to the proxy.
 const INSPECTED_SET: &str = "inspected";
+
+/// The sets a sandbox ruled ahead as a standby is bound to its policy
+/// through, when its policy is a mode alone: the rules naming them grant
+/// each element what a sandbox's own rules of that mode would.
+const OPEN4_SET: &str = "open4";
+const OPEN6_SET: &str = "open6";
+const IPV6_DENIED_SET: &str = "ipv6_denied";
+/// Guest and gateway address pairs, so each sandbox reaches only its own
+/// gateway's resolver and proxy.
+const DNS4_SET: &str = "dns4";
+const PROXY4_SET: &str = "proxy4";
+const PROXY6_SET: &str = "proxy6";
+const REDIRECT4_SET: &str = "redirect4";
+const REDIRECT6_SET: &str = "redirect6";
 
 /// Ports on the host that sandboxes may always reach: the egress proxy and the
 /// logging DNS resolver. Both are burrow's own services.
@@ -346,6 +365,25 @@ impl Refusal {
                 (Mode::Open, _) => "no rule admits this traffic",
             },
         }
+    }
+}
+
+/// The sets [`binding`] fills, emptied on every full render: a sandbox
+/// rendered in full is held to its own rules alone, so a policy bound
+/// through them never outlives a change to it.
+fn declare_bound_sets(out: &mut String) {
+    for (family, table, set, kind) in [
+        ("inet", FILTER_TABLE, OPEN4_SET, "ipv4_addr"),
+        ("inet", FILTER_TABLE, OPEN6_SET, "ipv6_addr"),
+        ("inet", FILTER_TABLE, IPV6_DENIED_SET, "ipv6_addr"),
+        ("inet", FILTER_TABLE, DNS4_SET, "ipv4_addr . ipv4_addr"),
+        ("inet", FILTER_TABLE, PROXY4_SET, "ipv4_addr . ipv4_addr"),
+        ("inet", FILTER_TABLE, PROXY6_SET, "ipv6_addr . ipv6_addr"),
+        ("ip", NAT_TABLE, REDIRECT4_SET, "ipv4_addr"),
+        ("ip6", NAT6_TABLE, REDIRECT6_SET, "ipv6_addr"),
+    ] {
+        let _ = writeln!(out, "add set {family} {table} {set} {{ type {kind}; }}");
+        let _ = writeln!(out, "flush set {family} {table} {set}");
     }
 }
 
@@ -521,16 +559,21 @@ pub fn render_with(sandboxes: &[SandboxRules], control_plane: &[IpAddr], log: Dr
 /// The counter table is added to rather than rebuilt, so what it has counted
 /// for the others is kept: nothing has to be read back first, and the cost of
 /// the meter does not grow with the sandboxes already on the node.
+///
+/// `added` is `None` for a sandbox already counted, as one that took over a
+/// standby's counters is.
 pub fn render_adding(
     sandboxes: &[SandboxRules],
     control_plane: &[IpAddr],
-    added: &SandboxRules,
+    added: Option<&SandboxRules>,
     log: DropLog,
 ) -> String {
     let mut out = render_policy(sandboxes, control_plane, log);
     let _ = writeln!(out, "add table inet {METER_TABLE}");
     render_meter_chains(&mut out);
-    render_counted(&mut out, added);
+    if let Some(added) = added {
+        render_counted(&mut out, added);
+    }
     out
 }
 
@@ -548,11 +591,7 @@ pub fn render_adding(
 /// address, a published port or a selectively inspected host. Those take a
 /// full render.
 pub fn render_added(added: &SandboxRules, log: DropLog) -> Option<String> {
-    let is_alone = added.peers.is_empty()
-        && added.public.is_empty()
-        && added.ports.is_empty()
-        && !is_selectively_inspected(added);
-    if !is_alone {
+    if !is_alone(added) {
         return None;
     }
     let mut out = String::new();
@@ -560,10 +599,115 @@ pub fn render_added(added: &SandboxRules, log: DropLog) -> Option<String> {
     render_sandbox_denials(&mut out, "insert", added, log);
     render_sandbox_allowances(&mut out, added, log);
     tohost_rules(&mut out, added, "insert");
-    nat_rules(&mut out, added);
-    nat6_rules(&mut out, added);
+    nat_rules(&mut out, added, true);
+    nat6_rules(&mut out, added, true);
     render_counted(&mut out, added);
     Some(out)
+}
+
+/// The rules a standby (`is_bound` false) brings, for a ruleset this node
+/// rendered and applied: those every policy shares and nothing that
+/// accepts. Its drops go at the head of their chains, ahead of whatever
+/// accept a policy bound to it later adds.
+pub fn render_premade(standby: &SandboxRules, log: DropLog) -> String {
+    let mut out = String::new();
+    antispoof_rules(&mut out, standby, "insert");
+    render_sandbox_denials(&mut out, "insert", standby, log);
+    pool_drops(&mut out, "insert", standby, log);
+    nat_rules(&mut out, standby, true);
+    nat6_rules(&mut out, standby, true);
+    render_counted(&mut out, standby);
+    out
+}
+
+/// The rest of the rules of a sandbox that took over a standby's, for a
+/// ruleset that holds the standby's [`render_premade`]: its own denials,
+/// accepts and redirects. `None` where [`render_added`] would be.
+pub fn render_binding(sandbox: &SandboxRules, log: DropLog) -> Option<String> {
+    if !is_alone(sandbox) {
+        return None;
+    }
+    let mut out = String::new();
+    policy_denials(&mut out, "insert", sandbox, log);
+    allowances(&mut out, sandbox, log, false);
+    tohost_rules(&mut out, sandbox, "insert");
+    nat_rules(&mut out, sandbox, false);
+    nat6_rules(&mut out, sandbox, false);
+    Some(out)
+}
+
+/// The set elements that bind a sandbox which took over a standby's rules to
+/// its policy, applied with no nft process and no rule added: `None` unless
+/// that policy is a mode alone, with neither ranges nor ports of its own.
+pub fn binding(sandbox: &SandboxRules) -> Option<Binding> {
+    if !is_alone(sandbox)
+        || !sandbox.allow_cidrs.is_empty()
+        || !sandbox.deny_cidrs.is_empty()
+        || !sandbox.deny_ports.is_empty()
+    {
+        return None;
+    }
+    use crate::nfset::{Element, Family};
+    let v4 = |address: Ipv4Addr| address.octets().to_vec();
+    let v6 = |address: Ipv6Addr| address.octets().to_vec();
+    let pair4 = [v4(sandbox.guest_ip), v4(sandbox.host_ip)].concat();
+    let pair6 = [v6(sandbox.guest_ip6), v6(sandbox.host_ip6)].concat();
+    let filter = |set, key| Element {
+        family: Family::Inet,
+        table: FILTER_TABLE,
+        set,
+        key,
+    };
+    let mut elements = vec![filter(DNS4_SET, pair4.clone())];
+    if sandbox.is_ipv6_denied {
+        elements.push(filter(IPV6_DENIED_SET, v6(sandbox.guest_ip6)));
+    }
+    match sandbox.mode {
+        Mode::None | Mode::Unspecified => {}
+        Mode::Allowlist => {
+            elements.push(filter(PROXY4_SET, pair4));
+            elements.push(Element {
+                family: Family::Ip,
+                table: NAT_TABLE,
+                set: REDIRECT4_SET,
+                key: v4(sandbox.guest_ip),
+            });
+            if !sandbox.is_ipv6_denied {
+                elements.push(filter(PROXY6_SET, pair6));
+                elements.push(Element {
+                    family: Family::Ip6,
+                    table: NAT6_TABLE,
+                    set: REDIRECT6_SET,
+                    key: v6(sandbox.guest_ip6),
+                });
+            }
+        }
+        Mode::Open => {
+            elements.push(filter(OPEN4_SET, v4(sandbox.guest_ip)));
+            if !sandbox.is_ipv6_denied {
+                elements.push(filter(OPEN6_SET, v6(sandbox.guest_ip6)));
+            }
+        }
+    }
+    Some(Binding(elements))
+}
+
+/// What [`binding`] adds, as set elements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding(Vec<crate::nfset::Element>);
+
+/// Adds a [`binding`]'s elements in one transaction.
+pub async fn bind(binding: &Binding) -> Result<()> {
+    Ok(crate::nfset::add(&binding.0).await?)
+}
+
+/// Whether adding `sandbox` changes no rule but its own: it has no peer,
+/// public address, published port or selectively inspected host.
+fn is_alone(sandbox: &SandboxRules) -> bool {
+    sandbox.peers.is_empty()
+        && sandbox.public.is_empty()
+        && sandbox.ports.is_empty()
+        && !is_selectively_inspected(sandbox)
 }
 
 /// Everything but the counter table.
@@ -583,6 +727,7 @@ fn render_policy(sandboxes: &[SandboxRules], control_plane: &[IpAddr], log: Drop
     if log == DropLog::Nflog {
         declare_drop_log(&mut out, FILTER_TABLE);
     }
+    declare_bound_sets(&mut out);
 
     render_antispoof(&mut out, sandboxes, log);
 
@@ -649,6 +794,14 @@ fn render_policy(sandboxes: &[SandboxRules], control_plane: &[IpAddr], log: Drop
     for sandbox in sandboxes {
         render_sandbox_denials(&mut out, "add", sandbox, log);
     }
+    refuse(
+        &mut out,
+        log,
+        "add",
+        "sandbox",
+        &format!("ip6 saddr @{IPV6_DENIED_SET}"),
+        Refusal::Ipv6,
+    );
 
     // A peer flow the memberships no longer admit keeps its entry, marked,
     // so neither end can take it up again as a flow opened the other way.
@@ -706,6 +859,16 @@ fn render_policy(sandboxes: &[SandboxRules], control_plane: &[IpAddr], log: Drop
         render_sandbox_allowances(&mut out, sandbox, log);
         render_ingress(&mut out, sandbox);
     }
+    // After every sandbox's own rules, and so after the pool drops of the
+    // sandboxes these sets bind.
+    let _ = writeln!(
+        out,
+        "add rule inet {FILTER_TABLE} {ALLOW_CHAIN} ip saddr @{OPEN4_SET} accept"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {FILTER_TABLE} {ALLOW_CHAIN} ip6 saddr @{OPEN6_SET} accept"
+    );
 
     // Anything in the sandbox range that no rule above accepted.
     refuse_shared(&mut out, log, "sandbox", "", Refusal::Unmatched, true);
@@ -975,9 +1138,21 @@ fn render_host_input(out: &mut String, sandboxes: &[SandboxRules], log: DropLog)
          nd-neighbor-advert, nd-router-solicit, echo-request }} accept"
     );
 
-    for sandbox in sandboxes {
+    for sandbox in sandboxes.iter().filter(|sandbox| sandbox.is_bound) {
         tohost_rules(out, sandbox, "add");
     }
+    let _ = writeln!(
+        out,
+        "add rule inet {FILTER_TABLE} tohost ip saddr . ip daddr @{DNS4_SET} udp dport {DNS_PORT} accept"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {FILTER_TABLE} tohost ip saddr . ip daddr @{PROXY4_SET} tcp dport {PROXY_PORT} accept"
+    );
+    let _ = writeln!(
+        out,
+        "add rule inet {FILTER_TABLE} tohost ip6 saddr . ip6 daddr @{PROXY6_SET} tcp dport {PROXY_PORT} accept"
+    );
 
     refuse(out, log, "add", "tohost", "", Refusal::Host);
 }
@@ -1092,7 +1267,14 @@ fn render_sandbox_denials(out: &mut String, verb: &str, sandbox: &SandboxRules, 
         &format!("ip saddr {guest} ip daddr {METADATA_CIDR}"),
         Refusal::Internal,
     );
+    if sandbox.is_bound {
+        policy_denials(out, verb, sandbox, log);
+    }
+}
 
+/// The denials a sandbox's policy makes, beyond those every sandbox has.
+fn policy_denials(out: &mut String, verb: &str, sandbox: &SandboxRules, log: DropLog) {
+    let guest = src4(sandbox);
     let guest6 = src6(sandbox);
     render_public_denials(out, verb, sandbox, log);
     // Every v6 destination, when the policy says so. Nothing but the forward
@@ -1427,6 +1609,45 @@ fn peer_accepts(out: &mut String, from: Ipv4Addr, to: Ipv4Addr, reach: &Reach) {
 /// nothing here needs to outrank a conntrack entry, since an entry only exists
 /// for a connection one of these accepts already permitted.
 fn render_sandbox_allowances(out: &mut String, sandbox: &SandboxRules, log: DropLog) {
+    match sandbox.is_bound {
+        true => allowances(out, sandbox, log, true),
+        false => pool_drops(out, "add", sandbox, log),
+    }
+}
+
+/// A standby's pool drops in both families, which every policy has ahead of
+/// its accepts.
+fn pool_drops(out: &mut String, verb: &str, sandbox: &SandboxRules, log: DropLog) {
+    let _ = writeln!(out, "# standby {}", label(&sandbox.sandbox_id));
+    refuse(
+        out,
+        log,
+        verb,
+        ALLOW_CHAIN,
+        &format!(
+            "ip saddr {} ip daddr {}",
+            src4(sandbox),
+            sandbox.pool.cidr()
+        ),
+        Refusal::Neighbour,
+    );
+    refuse(
+        out,
+        log,
+        verb,
+        ALLOW_CHAIN,
+        &format!(
+            "ip6 saddr {} ip6 daddr {}",
+            src6(sandbox),
+            sandbox.pool.cidr6()
+        ),
+        Refusal::Neighbour,
+    );
+}
+
+/// A bound sandbox's accepts, after its pool drops unless a standby's are
+/// in place for it.
+fn allowances(out: &mut String, sandbox: &SandboxRules, log: DropLog, with_pool_drops: bool) {
     // A sandbox whose denials did not parse was blanket-dropped, and renders
     // no policy at all.
     if validated_denials(sandbox).is_none() {
@@ -1457,14 +1678,16 @@ fn render_sandbox_allowances(out: &mut String, sandbox: &SandboxRules, log: Drop
     // traffic is delivered locally and policed by `tohost` on the input
     // hook, which this forward-path rule never sees.
     let sources = src4(sandbox);
-    refuse(
-        out,
-        log,
-        "add",
-        ALLOW_CHAIN,
-        &format!("ip saddr {sources} ip daddr {}", sandbox.pool.cidr()),
-        Refusal::Neighbour,
-    );
+    if with_pool_drops {
+        refuse(
+            out,
+            log,
+            "add",
+            ALLOW_CHAIN,
+            &format!("ip saddr {sources} ip daddr {}", sandbox.pool.cidr()),
+            Refusal::Neighbour,
+        );
+    }
 
     match sandbox.mode {
         Mode::None | Mode::Unspecified => {}
@@ -1482,18 +1705,20 @@ fn render_sandbox_allowances(out: &mut String, sandbox: &SandboxRules, log: Drop
             // addressed in v4, so there are no v6 peer accepts above this and
             // the pool drop is the whole of the neighbour policy: an open
             // sandbox reaches the internet over v6 and no sandbox at all.
-            refuse(
-                out,
-                log,
-                "add",
-                ALLOW_CHAIN,
-                &format!(
-                    "ip6 saddr {} ip6 daddr {}",
-                    src6(sandbox),
-                    sandbox.pool.cidr6()
-                ),
-                Refusal::Neighbour,
-            );
+            if with_pool_drops {
+                refuse(
+                    out,
+                    log,
+                    "add",
+                    ALLOW_CHAIN,
+                    &format!(
+                        "ip6 saddr {} ip6 daddr {}",
+                        src6(sandbox),
+                        sandbox.pool.cidr6()
+                    ),
+                    Refusal::Neighbour,
+                );
+            }
             let _ = writeln!(
                 out,
                 "add rule inet {FILTER_TABLE} {ALLOW_CHAIN} ip6 saddr {} accept",
@@ -1563,12 +1788,27 @@ fn render_nat6(out: &mut String, sandboxes: &[SandboxRules]) {
     );
 
     for sandbox in sandboxes {
-        nat6_rules(out, sandbox);
+        nat6_rules(out, sandbox, true);
     }
+    let _ = writeln!(
+        out,
+        "add rule ip6 {NAT6_TABLE} prerouting ip6 saddr @{REDIRECT6_SET} tcp dport {{ 80, 443 }} redirect to :{PROXY_PORT}"
+    );
 }
 
-fn nat6_rules(out: &mut String, sandbox: &SandboxRules) {
+/// A sandbox's v6 redirects and translations, its masquerade only when
+/// `with_masquerade`. A standby is translated as an open sandbox is, which
+/// changes nothing for a policy that forwards nothing.
+fn nat6_rules(out: &mut String, sandbox: &SandboxRules, with_masquerade: bool) {
     let guest = sandbox.guest_ip6;
+    if !sandbox.is_bound {
+        let _ = writeln!(
+            out,
+            "add rule ip6 {NAT6_TABLE} postrouting ip6 saddr {guest} ip6 daddr != {} masquerade",
+            sandbox.pool.cidr6()
+        );
+        return;
+    }
     // A sandbox denied v6 is neither redirected nor translated: its v6
     // packets meet the drop in the sandbox chain and nothing else.
     if sandbox.is_ipv6_denied {
@@ -1592,7 +1832,7 @@ fn nat6_rules(out: &mut String, sandbox: &SandboxRules) {
             sandbox.pool.cidr6()
         );
     }
-    if sandbox.mode == Mode::Open {
+    if sandbox.mode == Mode::Open && with_masquerade {
         let translation = match sandbox.public.v6.first() {
             Some((address, _)) => format!("snat to {address}"),
             None => "masquerade".to_string(),
@@ -1655,11 +1895,26 @@ fn render_nat(out: &mut String, sandboxes: &[SandboxRules]) {
     }
 
     for sandbox in sandboxes {
-        nat_rules(out, sandbox);
+        nat_rules(out, sandbox, true);
     }
+    let _ = writeln!(
+        out,
+        "add rule ip {NAT_TABLE} prerouting ip saddr @{REDIRECT4_SET} tcp dport {{ 80, 443 }} redirect to :{PROXY_PORT}"
+    );
 }
 
-fn nat_rules(out: &mut String, sandbox: &SandboxRules) {
+/// A sandbox's v4 redirects and translations, its masquerade only when
+/// `with_masquerade`, as [`nat6_rules`].
+fn nat_rules(out: &mut String, sandbox: &SandboxRules, with_masquerade: bool) {
+    if !sandbox.is_bound {
+        let _ = writeln!(
+            out,
+            "add rule ip {NAT_TABLE} postrouting ip saddr {} ip daddr != {} masquerade",
+            sandbox.guest_ip,
+            sandbox.pool.cidr()
+        );
+        return;
+    }
     // Allowlist mode never routes outward on its own: its web traffic is
     // redirected to the proxy, which reads the requested hostname and
     // decides. Redirect happens in prerouting, before any routing
@@ -1700,7 +1955,7 @@ fn nat_rules(out: &mut String, sandbox: &SandboxRules) {
     }
     // Only open-mode sandboxes reach the internet directly; allowlist mode
     // egresses through the proxy, which is a host-local connection.
-    if sandbox.mode == Mode::Open {
+    if sandbox.mode == Mode::Open && with_masquerade {
         // Everywhere except the sandbox pool, for the same reason allowlist
         // mode exempts its peers from the redirect: traffic to a
         // private-network peer is not egress. Translated, it would reach a
@@ -2021,7 +2276,178 @@ mod tests {
             ports: vec![],
             inspected: None,
             public: Public::default(),
+            is_bound: true,
         }
+    }
+
+    fn standby() -> SandboxRules {
+        SandboxRules {
+            sandbox_id: "standby-1".into(),
+            is_bound: false,
+            ..sandbox(Mode::None)
+        }
+    }
+
+    /// A standby is ruled before any policy is. Nothing it sends may be
+    /// accepted, redirected or let reach its gateway until a create binds a
+    /// policy to it, whichever way its rules were added.
+    #[test]
+    fn a_standby_is_ruled_with_no_accept() {
+        for log in [DropLog::Off, DropLog::Nflog] {
+            let premade = render_premade(&standby(), log);
+            for line in premade.lines().filter(|line| !line.starts_with('#')) {
+                assert!(
+                    line.ends_with(" drop")
+                        || line.ends_with(" return")
+                        || line.ends_with(" masquerade")
+                        || line.starts_with("add counter ")
+                        || line.contains(" counter name "),
+                    "{line}"
+                );
+            }
+            assert!(premade.contains("antispoof iifname \"bt1\" ip saddr 10.99.0.6 return"));
+            assert!(premade.contains("ip saddr 10.99.0.6 ip daddr 169.254.0.0/16"));
+            assert!(premade.contains("allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16"));
+            assert!(premade.contains("counter name \"tx_10_99_0_6\""));
+        }
+        let full = render(&[standby()]);
+        assert!(!full.contains("ip saddr 10.99.0.6 accept"));
+        assert!(!full.contains("ip6 saddr fd99:b070:0:1::2 accept"));
+        assert!(!full.contains("ip saddr 10.99.0.6 ip daddr 10.99.0.5"));
+        assert!(!full.contains("ip saddr 10.99.0.6 tcp dport"));
+        assert!(full.contains("ip saddr 10.99.0.6 ip daddr 169.254.0.0/16 drop"));
+        assert!(full.contains("allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16 drop"));
+    }
+
+    /// A policy that is a mode alone is bound to a standby's rules by set
+    /// elements, each granting what the sandbox's own rules of that mode
+    /// would, and only for its own addresses.
+    #[test]
+    fn a_mode_alone_binds_through_set_elements() {
+        let bound = |rules: &SandboxRules| -> Vec<(&str, Vec<u8>)> {
+            binding(rules)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|element| (element.set, element.key))
+                .collect()
+        };
+        let guest = vec![10, 99, 0, 6];
+        let pair = vec![10, 99, 0, 6, 10, 99, 0, 5];
+        let guest6: Vec<u8> = "fd99:b070:0:1::2"
+            .parse::<Ipv6Addr>()
+            .unwrap()
+            .octets()
+            .into();
+        let pair6 = [
+            guest6.clone(),
+            "fd99:b070:0:1::1"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+                .octets()
+                .into(),
+        ]
+        .concat();
+        assert_eq!(bound(&sandbox(Mode::None)), [(DNS4_SET, pair.clone())]);
+        assert_eq!(
+            bound(&sandbox(Mode::Open)),
+            [
+                (DNS4_SET, pair.clone()),
+                (OPEN4_SET, guest.clone()),
+                (OPEN6_SET, guest6.clone())
+            ]
+        );
+        assert_eq!(
+            bound(&sandbox(Mode::Allowlist)),
+            [
+                (DNS4_SET, pair.clone()),
+                (PROXY4_SET, pair.clone()),
+                (REDIRECT4_SET, guest.clone()),
+                (PROXY6_SET, pair6),
+                (REDIRECT6_SET, guest6.clone())
+            ]
+        );
+        let mut denied = sandbox(Mode::Allowlist);
+        denied.is_ipv6_denied = true;
+        assert_eq!(
+            bound(&denied),
+            [
+                (DNS4_SET, pair.clone()),
+                (IPV6_DENIED_SET, guest6),
+                (PROXY4_SET, pair),
+                (REDIRECT4_SET, guest)
+            ]
+        );
+        let mut ranged = sandbox(Mode::Open);
+        ranged.deny_cidrs = vec!["192.0.2.0/24".into()];
+        assert!(binding(&ranged).is_none());
+        let mut allowed = sandbox(Mode::None);
+        allowed.allow_cidrs = vec!["192.0.2.0/24".into()];
+        assert!(binding(&allowed).is_none());
+        assert!(binding(&public(Mode::Open)).is_none());
+    }
+
+    /// Every full render empties the sets, so a sandbox rendered in full is
+    /// held to its own rules alone, and the rules naming them sit where a
+    /// sandbox's own would: the v6 denial ahead of the established accept,
+    /// the open accepts after the pool drops.
+    #[test]
+    fn a_full_render_empties_the_bound_sets() {
+        let ruleset = render(&[standby()]);
+        for (family, table, set) in [
+            ("inet", FILTER_TABLE, OPEN4_SET),
+            ("inet", FILTER_TABLE, OPEN6_SET),
+            ("inet", FILTER_TABLE, IPV6_DENIED_SET),
+            ("inet", FILTER_TABLE, DNS4_SET),
+            ("inet", FILTER_TABLE, PROXY4_SET),
+            ("inet", FILTER_TABLE, PROXY6_SET),
+            ("ip", NAT_TABLE, REDIRECT4_SET),
+            ("ip6", NAT6_TABLE, REDIRECT6_SET),
+        ] {
+            assert!(
+                ruleset.contains(&format!("flush set {family} {table} {set}\n")),
+                "{set}"
+            );
+        }
+        let at = |needle: &str| ruleset.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(
+            at("sandbox ip6 saddr @ipv6_denied drop")
+                < at("sandbox ct state established,related accept")
+        );
+        assert!(
+            at("allow ip saddr 10.99.0.6 ip daddr 10.99.0.0/16") < at("ip saddr @open4 accept")
+        );
+        assert!(
+            at("allow ip6 saddr fd99:b070:0:1::2 ip6 daddr fd99:b070::/48")
+                < at("ip6 saddr @open6 accept")
+        );
+        assert!(at("tohost ip saddr . ip daddr @dns4 udp dport 53 accept") < at("tohost drop"));
+    }
+
+    /// A sandbox taking over a standby's rules adds its policy and nothing
+    /// the standby's already hold: no anti-spoofing, pool drop, masquerade
+    /// or counter twice.
+    #[test]
+    fn a_taken_over_standby_adds_only_its_policy() {
+        let mut rules = sandbox(Mode::Open);
+        rules.deny_cidrs = vec!["192.0.2.0/24".into()];
+        let script = render_binding(&rules, DropLog::Off).unwrap();
+        assert!(script.contains("ip saddr 10.99.0.6 ip daddr 192.0.2.0/24 drop"));
+        assert!(script.contains("allow ip saddr 10.99.0.6 accept"));
+        assert!(script.contains("allow ip6 saddr fd99:b070:0:1::2 accept"));
+        assert!(
+            script.contains("tohost ip saddr 10.99.0.6 ip daddr 10.99.0.5 udp dport 53 accept")
+        );
+        for absent in [
+            "antispoof",
+            METER_TABLE,
+            "masquerade",
+            "10.99.0.0/16",
+            "169.254.0.0/16",
+        ] {
+            assert!(!script.contains(absent), "{absent}");
+        }
+        assert!(render_binding(&public(Mode::Open), DropLog::Off).is_none());
     }
 
     fn public(mode: Mode) -> SandboxRules {
@@ -2290,8 +2716,9 @@ mod tests {
             "prerouting ip saddr 10.99.0.6 tcp dport {{ 80, 443 }} redirect to :{PROXY_PORT}"
         )));
         // Other modes must not be silently proxied.
-        assert!(!render(&[sandbox(Mode::Open)]).contains("redirect to"));
-        assert!(!render(&[sandbox(Mode::None)]).contains("redirect to"));
+        let redirect = "ip saddr 10.99.0.6 tcp dport { 80, 443 } redirect";
+        assert!(!render(&[sandbox(Mode::Open)]).contains(redirect));
+        assert!(!render(&[sandbox(Mode::None)]).contains(redirect));
     }
 
     #[test]
@@ -2751,7 +3178,7 @@ mod tests {
 
         let open = render(&[sandbox(Mode::Open)]);
         assert!(open.contains("ip6 burrow_nat6 postrouting ip6 saddr fd99:b070:0:1::2 ip6 daddr != fd99:b070::/48 masquerade"));
-        assert!(!render(&[sandbox(Mode::None)]).contains("burrow_nat6 prerouting ip6 saddr"));
+        assert!(!render(&[sandbox(Mode::None)]).contains("burrow_nat6 prerouting ip6 saddr fd99"));
     }
 
     /// The resolver answers a `none` sandbox's private network names and
@@ -3280,7 +3707,7 @@ mod tests {
         other.tap = "bt2".into();
         let added = sandbox(Mode::Open);
         let all = [other, added.clone()];
-        let adding = render_adding(&all, &[], &added, DropLog::Off);
+        let adding = render_adding(&all, &[], Some(&added), DropLog::Off);
         assert!(!adding.contains("flush table inet burrow_meter"));
         assert!(adding.contains("add counter inet burrow_meter rx_10_99_0_6"));
         assert!(adding.contains("meter tx iifname \"bt1\" counter name \"tx_10_99_0_6\""));
@@ -3557,7 +3984,7 @@ mod tests {
     fn open_mode_redirects_only_inspected_addresses_to_the_proxy() {
         let plain = render(&[sandbox(Mode::Open)]);
         assert!(!plain.contains(INSPECTED_SET));
-        assert!(!plain.contains("redirect to"));
+        assert!(!plain.contains("tcp dport 443 redirect"));
 
         let mut open = sandbox(Mode::Open);
         open.inspected = Some(vec![
@@ -3588,7 +4015,7 @@ mod tests {
         // Everything else is still open mode's blanket accept and masquerade,
         // with no blanket redirect of 80 or 443.
         assert!(ruleset.contains("allow ip saddr 10.99.0.6 accept"));
-        assert!(!ruleset.contains("tcp dport { 80, 443 } redirect"));
+        assert!(!ruleset.contains("ip saddr 10.99.0.6 tcp dport { 80, 443 } redirect"));
 
         // Selective inspection is an open-mode notion: an allowlist sandbox
         // already sends all its web traffic to the proxy.
@@ -3721,7 +4148,10 @@ mod tests {
             let stripped: Vec<String> = render_with(&sandboxes, &control, DropLog::Nflog)
                 .lines()
                 .filter(|line| !line.contains(&format!("update @{DROP_RATE_SET} ")))
-                .filter(|line| !line.starts_with("add set "))
+                .filter(|line| {
+                    !(line.starts_with("add set ")
+                        && (line.contains(DROP_RATE_SET) || line.contains(DROP_SUPPRESSED_SET)))
+                })
                 .map(|line| match line.split_once(&log) {
                     Some((rule, rest)) => {
                         let verdict = rest.rsplit_once(' ').unwrap().1;

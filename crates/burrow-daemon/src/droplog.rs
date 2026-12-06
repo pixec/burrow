@@ -28,7 +28,9 @@ pub struct Owner {
 
 impl Owners {
     /// Takes the taps `rules` name, returning each tap that no longer
-    /// belongs to the sandbox it did, with that sandbox.
+    /// belongs to the sandbox it did, with that sandbox. A standby's tap goes
+    /// to the sandbox that took it with its drop log, to which the standby's
+    /// paused guest added nothing.
     pub fn replace(&self, rules: &[firewall::SandboxRules]) -> Vec<(String, Owner)> {
         let taps: HashMap<String, Owner> = rules
             .iter()
@@ -46,6 +48,9 @@ impl Owners {
         let mut gone: Vec<(String, Owner)> = previous
             .into_iter()
             .filter(|(tap, owner)| taps.get(tap) != Some(owner))
+            .filter(|(tap, owner)| {
+                !(owner.sandbox_id.starts_with(crate::standby::PREFIX) && taps.contains_key(tap))
+            })
             .collect();
         gone.sort_by(|a, b| a.0.cmp(&b.0));
         gone
@@ -461,6 +466,7 @@ mod tests {
             ports: vec![],
             inspected: None,
             public: Default::default(),
+            is_bound: true,
         };
         let owners = Owners::default();
         assert!(
@@ -475,5 +481,12 @@ mod tests {
             .collect();
         assert_eq!(ids, [("bt1", "sbx_a"), ("bt2", "sbx_b")]);
         assert_eq!(owners.get("bt1").unwrap().sandbox_id, "sbx_c");
+
+        assert_eq!(owners.replace(&[rule("bt3", "standby-1")]).len(), 1);
+        assert!(owners.replace(&[rule("bt3", "sbx_d")]).is_empty());
+        assert_eq!(owners.get("bt3").unwrap().sandbox_id, "sbx_d");
+        owners.replace(&[rule("bt4", "standby-2")]);
+        let gone = owners.replace(&[]);
+        assert_eq!(gone[0].1.sandbox_id, "standby-2");
     }
 }

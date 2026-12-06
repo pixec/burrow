@@ -3,16 +3,17 @@
 //! A warm create spends most of its time on work that does not depend on
 //! who is creating: an address block and the tap named after it, the jail
 //! with the snapshot linked and its disk cloned into it, the VMM spawned
-//! into its cgroup and the snapshot loaded. A standby is all of that done
-//! behind the previous create, with the guest left paused before it has run
-//! an instruction. The create that takes it renames the jail to its own
-//! sandbox's, gives the VM its policy's limits, rules and key, and resumes
-//! it.
+//! into its cgroup and the snapshot loaded, and the firewall rules that hold
+//! whatever the policy. A standby is all of that done behind the previous
+//! create, with the guest left paused before it has run an instruction. The
+//! create that takes it renames the jail to its own sandbox's, gives the VM
+//! its policy's limits, rules and key, and resumes it.
 //!
-//! Nothing of one sandbox reaches another. A standby is made for no one,
-//! carries no policy, and its tap has every packet dropped until the create
-//! that takes it rules it; it is taken once, and one never taken is torn
-//! down whole, its address block and uid going back like any sandbox's.
+//! Nothing of one sandbox reaches another. A standby is made for no one and
+//! carries no policy: its rules drop, return, translate or count, so its tap
+//! has every packet dropped until the create that takes it binds its own. It
+//! is taken once, and one never taken is torn down whole, its rules, address
+//! block and uid going back like any sandbox's.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

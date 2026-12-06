@@ -17,6 +17,7 @@ mod nfcounter {
     }
 }
 pub mod nflog;
+mod nfset;
 pub mod pinning;
 pub mod policy;
 pub mod public;

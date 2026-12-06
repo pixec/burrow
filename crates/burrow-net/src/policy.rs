@@ -941,6 +941,7 @@ mod tests {
             ports: vec![],
             inspected: None,
             public: Default::default(),
+            is_bound: true,
         }
     }
 
