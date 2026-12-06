@@ -87,6 +87,18 @@ impl NodeChannels {
         Ok(client)
     }
 
+    /// Dials a node ahead of its first call, unless a channel to it is open,
+    /// so that call does not wait for the connect.
+    pub async fn warm(&self, endpoint: &str, node_id: &str, keys: &Arc<NodeKeys>) {
+        let cached = (endpoint.to_string(), node_id.to_string());
+        if self.channels.lock().await.contains_key(&cached) {
+            return;
+        }
+        if let Err(err) = self.get(endpoint, node_id, keys).await {
+            tracing::debug!(node_id, %err, "could not dial a node ahead of its calls");
+        }
+    }
+
     /// Drops a channel that has stopped working, so the next call redials.
     pub async fn forget(&self, endpoint: &str) {
         self.channels

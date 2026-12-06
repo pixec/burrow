@@ -473,6 +473,16 @@ impl NodeRegistry for NodeRegistryService {
         let volumes = std::mem::take(&mut status.volumes);
         let mut lost_volumes = Vec::new();
         self.0.nodes.touch(&req.node_id);
+        if let Some(endpoint) = self.0.nodes.endpoint(&req.node_id) {
+            let state = Arc::clone(&self.0);
+            let node_id = req.node_id.clone();
+            tokio::spawn(async move {
+                state
+                    .channels
+                    .warm(&endpoint, &node_id, &state.node_keys)
+                    .await
+            });
+        }
         let mut info = req.info.clone().unwrap_or_default();
         info.id = req.node_id.clone();
         let row = cluster::node_row(&info, &status, "", "");
