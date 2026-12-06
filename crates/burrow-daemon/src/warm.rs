@@ -1021,6 +1021,7 @@ pub async fn build_warm_snapshot(
         WARM_TAP,
         &lease,
         hypervisor.capabilities().is_tap_multi_queue,
+        config.jail_owner(hypervisor, lease.block),
     )
     .await
     .map_err(|err| Status::internal(format!("warm tap: {err}")))?;
@@ -1387,6 +1388,7 @@ async fn profile_restore(
         WARM_TAP,
         &lease,
         hypervisor.capabilities().is_tap_multi_queue,
+        config.jail_owner(hypervisor, lease.block),
     )
     .await
     .map_err(|err| Status::internal(format!("profiling tap: {err}")))?;

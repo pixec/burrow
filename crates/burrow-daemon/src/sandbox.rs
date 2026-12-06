@@ -5323,7 +5323,8 @@ impl SandboxManager {
             let reason = format!("its address block {} has no lease", row.lease_block);
             return self.hold(&row, stored, Some(workdir), false, reason).await;
         };
-        if let Some((uid, _)) = self.config.jail_owner(hypervisor, lease.block) {
+        let owner = self.config.jail_owner(hypervisor, lease.block);
+        if let Some((uid, _)) = owner {
             use std::os::unix::fs::MetadataExt as _;
             if let Ok(meta) = tokio::fs::metadata(&workdir).await
                 && meta.uid() != uid
@@ -5338,7 +5339,7 @@ impl SandboxManager {
         }
         if hypervisor.capabilities().is_tap_networked
             && let Err(err) =
-                tap::create(&lease, hypervisor.capabilities().is_tap_multi_queue).await
+                tap::create(&lease, hypervisor.capabilities().is_tap_multi_queue, owner).await
         {
             let reason = format!("its tap {} cannot be created: {err}", row.tap);
             return self.hold(&row, stored, Some(workdir), true, reason).await;
@@ -10108,7 +10109,14 @@ impl SandboxManager {
         // that nothing tears down.
         let tap_timed = timed(async {
             match capabilities.is_tap_networked {
-                true => tap::create(&lease, capabilities.is_tap_multi_queue).await,
+                true => {
+                    tap::create(
+                        &lease,
+                        capabilities.is_tap_multi_queue,
+                        self.config.jail_owner(hypervisor, lease.block),
+                    )
+                    .await
+                }
                 false => Ok(String::new()),
             }
         });
@@ -12164,7 +12172,11 @@ impl SandboxManager {
         guard.tap = Some(tap_name.clone()).filter(|name| !name.is_empty());
         let ((staged, stage_ms), (tap, tap_ms), (rules, rules_ms)) = tokio::join!(
             timed(stage),
-            timed(tap::create(&lease, capabilities.is_tap_multi_queue)),
+            timed(tap::create(
+                &lease,
+                capabilities.is_tap_multi_queue,
+                self.config.jail_owner(hypervisor, lease.block)
+            )),
             timed(self.rule_ahead(ruled))
         );
         phases.mark("stage");
@@ -14467,7 +14479,14 @@ impl SandboxManager {
         let capabilities = hypervisor.capabilities();
         let tapped = async {
             match capabilities.is_tap_networked {
-                true => tap::create(&lease, capabilities.is_tap_multi_queue).await,
+                true => {
+                    tap::create(
+                        &lease,
+                        capabilities.is_tap_multi_queue,
+                        self.config.jail_owner(hypervisor, lease.block),
+                    )
+                    .await
+                }
                 false => Ok(String::new()),
             }
         };
