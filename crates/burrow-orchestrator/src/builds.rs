@@ -97,6 +97,30 @@ pub async fn manifest(store: &Store, digest: &str) -> Result<Manifest, Status> {
         .map_err(|err| Status::internal(format!("build {digest}'s manifest: {err}")))
 }
 
+/// Manifests read from the store, by digest. A build is immutable and named
+/// by its manifest's digest, so what is read once never changes.
+#[derive(Default)]
+pub struct Manifests(std::sync::Mutex<std::collections::HashMap<String, Arc<Manifest>>>);
+
+/// Manifests kept before the cache starts over.
+const KEEP_MANIFESTS: usize = 256;
+
+impl Manifests {
+    /// A ready build's manifest, read from the store the first time.
+    pub async fn get(&self, store: &Store, digest: &str) -> Result<Arc<Manifest>, Status> {
+        if let Some(held) = self.0.lock().unwrap().get(digest) {
+            return Ok(Arc::clone(held));
+        }
+        let read = Arc::new(manifest(store, digest).await?);
+        let mut held = self.0.lock().unwrap();
+        if held.len() >= KEEP_MANIFESTS {
+            held.clear();
+        }
+        held.insert(digest.to_string(), Arc::clone(&read));
+        Ok(read)
+    }
+}
+
 /// The hypervisor a build runs under: the one it records, or its guest's
 /// default where it names none.
 pub fn hypervisor_of(manifest: &Manifest) -> String {

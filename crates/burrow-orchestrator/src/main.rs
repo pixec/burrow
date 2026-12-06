@@ -268,6 +268,8 @@ pub struct OrchestratorState {
     /// SQLite file could not be opened, which leaves a single process
     /// running from memory.
     pub store: Option<Arc<burrow_store::Store>>,
+    /// Build manifests already read.
+    pub manifests: builds::Manifests,
     /// Whether this replica runs the fleet's background work.
     pub leader: Arc<leader::Leader>,
     /// Every live replica's address, as last read from the store, for nodes
@@ -1737,6 +1739,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             args.cpu_baseline_pool.clone(),
         ),
         object_store,
+        manifests: Default::default(),
         byol_node_labels: args
             .byol_node_labels
             .iter()
