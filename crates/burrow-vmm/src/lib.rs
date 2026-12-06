@@ -227,10 +227,35 @@ pub enum Vm {
     Vz(Box<vz::VzVm>),
 }
 
+/// Commits a booting guest's writable drives on the host while it boots.
+/// The guest flushes its root disk as it mounts it, and a disk cloned or
+/// grown moments before would otherwise be committed then, with the guest
+/// waiting.
+fn commit_drives(spec: &MachineSpec) {
+    let paths: Vec<std::path::PathBuf> = spec
+        .devices
+        .drives
+        .iter()
+        .filter(|drive| !drive.is_read_only)
+        .map(|drive| spec.workdir.join(&drive.path))
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for path in paths {
+            if let Err(err) = std::fs::File::open(&path).and_then(|file| file.sync_all()) {
+                tracing::debug!(drive = %path.display(), %err, "could not commit a drive");
+            }
+        }
+    });
+}
+
 impl Vm {
     /// Starts a VM and boots its guest from [`MachineSpec::boot`].
     pub async fn boot(spec: MachineSpec) -> Result<Self> {
         spec.capabilities().check(&spec, None)?;
+        commit_drives(&spec);
         let vm = match spec.backend.clone() {
             Backend::Firecracker(config) => {
                 Self::Firecracker(Box::new(firecracker::MicroVm::boot(spec, config).await?))
