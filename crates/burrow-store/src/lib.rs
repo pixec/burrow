@@ -1385,28 +1385,6 @@ impl Store {
         Ok(())
     }
 
-    /// Records `node_id` as the node holding each of `snapshots` and
-    /// `volumes` whose row names none.
-    pub async fn adopt_unrecorded_holdings(
-        &self,
-        node_id: &str,
-        snapshots: &[String],
-        volumes: &[String],
-    ) -> Result<()> {
-        for (table, key, values) in [("snapshots", "id", snapshots), ("volumes", "name", volumes)] {
-            let sql = format!("UPDATE {table} SET node_id=$1 WHERE {key}=$2 AND node_id=''");
-            for value in values {
-                on_pool!(self, pool => sqlx::query(AssertSqlSafe(&*sql))
-                    .bind(node_id)
-                    .bind(value)
-                    .execute(pool)
-                    .await
-                    .map(drop))?;
-            }
-        }
-        Ok(())
-    }
-
     /// Records `node_id` as the node whose prefix holds the latest stored
     /// state of `kind` `id`, with `record` as what was stored.
     pub async fn record_stored(
@@ -4704,27 +4682,5 @@ mod tests {
             store.stored_and_claims("sandbox", "t").await.unwrap(),
             (String::new(), vec!["c".into()])
         );
-    }
-
-    #[tokio::test]
-    async fn legacy_rows_take_the_holder_a_node_reports() {
-        let store = Store::open_in_memory().await.unwrap();
-        store.insert_snapshot("old", "", 1).await.unwrap();
-        store.insert_snapshot("new", "n2", 1).await.unwrap();
-        store.insert_volume("v", "", 1).await.unwrap();
-        store
-            .adopt_unrecorded_holdings("n1", &["old".into(), "new".into()], &["v".into()])
-            .await
-            .unwrap();
-        assert_eq!(
-            store.snapshot_node("old").await.unwrap().as_deref(),
-            Some("n1")
-        );
-        assert_eq!(
-            store.snapshot_node("new").await.unwrap().as_deref(),
-            Some("n2")
-        );
-        assert_eq!(store.volume_node("v").await.unwrap().as_deref(), Some("n1"));
-        assert_eq!(store.snapshot_node("none").await.unwrap(), None);
     }
 }

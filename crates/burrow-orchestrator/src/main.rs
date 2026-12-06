@@ -495,7 +495,6 @@ impl NodeRegistry for NodeRegistryService {
             })
             .map(|volume| volume.name.clone())
             .collect::<Vec<_>>();
-        migrate_0_1::record_holdings(&self.0, &req.node_id, &req.snapshots, &named_volumes).await;
         let started = std::time::Instant::now();
         let reconciled = self
             .0
@@ -1616,14 +1615,28 @@ async fn run(args: Args) -> anyhow::Result<()> {
         None => anyhow::bail!("the orchestrator has no store"),
     };
 
+    let data_key_file = args
+        .data_key_file
+        .clone()
+        .unwrap_or_else(|| args.data_dir.join("data.key"));
+    if !data_key_file.exists()
+        && !sandboxes
+            .store()
+            .list_nodes()
+            .await
+            .context("reading nodes")?
+            .is_empty()
+    {
+        anyhow::bail!(
+            "there is no cluster data key at {}, but the database already holds nodes: a \
+             cluster on Burrow 0.1 upgrades through 0.2 first, and any other cluster restores \
+             the key every replica shares",
+            data_key_file.display()
+        );
+    }
     let data_key = Arc::new(
-        burrow_common::datakey::ClusterKey::open(
-            &args
-                .data_key_file
-                .clone()
-                .unwrap_or_else(|| args.data_dir.join("data.key")),
-        )
-        .context("opening the cluster data key")?,
+        burrow_common::datakey::ClusterKey::open(&data_key_file)
+            .context("opening the cluster data key")?,
     );
 
     let access_key = args

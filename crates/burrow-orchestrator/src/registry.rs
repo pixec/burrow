@@ -2238,9 +2238,8 @@ mod tests {
     }
 
     /// A snapshot fetched from the object store only restores under the
-    /// Firecracker and architecture that wrote it, or a stock 0.1.0 one under
-    /// Burrow's build of that release, so placement of one is limited to nodes
-    /// that match, whatever their capacity.
+    /// Firecracker build and architecture that wrote it, so placement of one is
+    /// limited to nodes that match, whatever their capacity.
     #[test]
     fn a_snapshot_is_placed_only_on_a_node_that_can_restore_it() {
         let registry = registry(&[("a", status(&[], &[], 9999)), ("b", status(&[], &[], 1000))]);
@@ -2261,22 +2260,19 @@ mod tests {
         let want = Placement {
             arch: "aarch64".into(),
             hypervisor: "firecracker".into(),
-            hypervisor_version: "v1.16.1".into(),
+            hypervisor_version: "v1.16.1-burrow.1+0123abcd".into(),
             vcpus: 1,
             mem_mib: 1,
             ..Default::default()
         };
         assert_eq!(registry.place_for(&want).unwrap(), "b");
-        let burrow = Placement {
-            hypervisor_version: "v1.16.1-burrow.1+0123abcd".into(),
-            ..want.clone()
-        };
-        assert_eq!(registry.place_for(&burrow).unwrap(), "b");
-        let none = registry.place_for(&Placement {
-            hypervisor_version: "v2.0.0".into(),
-            ..want
-        });
-        assert!(matches!(none, Err(PlacementError::NoCompatibleNode { .. })));
+        for version in ["v1.16.1", "v2.0.0"] {
+            let none = registry.place_for(&Placement {
+                hypervisor_version: version.into(),
+                ..want.clone()
+            });
+            assert!(matches!(none, Err(PlacementError::NoCompatibleNode { .. })));
+        }
         assert!(registry.is_restorable("aarch64", "firecracker", "v1.16.1-burrow.1+0123abcd"));
         assert!(!registry.is_restorable("aarch64", "firecracker", "v1.16.0-burrow.1+0123abcd"));
         assert!(!registry.is_restorable("x86_64", "firecracker", "v1.15.0"));

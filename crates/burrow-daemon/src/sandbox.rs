@@ -4930,10 +4930,12 @@ impl SandboxManager {
         hypervisor: Hypervisor,
         written: &str,
     ) -> Result<(), Status> {
-        let written = burrow_common::migrate_0_1::recorded_version(hypervisor, written);
         let running = self.config.version(hypervisor);
         match burrow_common::hypervisor::restores_under(written, running) {
             true => Ok(()),
+            false if written.is_empty() => Err(Status::failed_precondition(format!(
+                "{what} was saved by Burrow 0.1, whose memory this release does not restore"
+            ))),
             false => Err(Status::failed_precondition(format!(
                 "{what} was saved by {hypervisor} {written}, and this node runs {hypervisor} \
                  {running}; saved memory restores only under the build that wrote it"
@@ -5321,8 +5323,18 @@ impl SandboxManager {
             let reason = format!("its address block {} has no lease", row.lease_block);
             return self.hold(&row, stored, Some(workdir), false, reason).await;
         };
-        if let Some(owner) = self.config.jail_owner(hypervisor, lease.block) {
-            crate::migrate_0_1::uids::reown(&workdir, owner).await;
+        if let Some((uid, _)) = self.config.jail_owner(hypervisor, lease.block) {
+            use std::os::unix::fs::MetadataExt as _;
+            if let Ok(meta) = tokio::fs::metadata(&workdir).await
+                && meta.uid() != uid
+            {
+                let reason = format!(
+                    "its files belong to uid {}, not uid {uid} its VM runs as; a node upgrading \
+                     from Burrow 0.1 upgrades through 0.2 first",
+                    meta.uid()
+                );
+                return self.hold(&row, stored, Some(workdir), true, reason).await;
+            }
         }
         if hypervisor.capabilities().is_tap_networked
             && let Err(err) =
@@ -11193,17 +11205,6 @@ impl SandboxManager {
         &self.volumes
     }
 
-    /// Every sandbox suspended here.
-    pub(crate) async fn suspended(&self) -> Vec<Arc<RunningSandbox>> {
-        self.sandboxes
-            .lock()
-            .await
-            .values()
-            .filter(|sandbox| sandbox.is_suspended())
-            .cloned()
-            .collect()
-    }
-
     /// The data keys guest data at rest is sealed with.
     pub fn data_keys(&self) -> &Arc<crate::keys::DataKeys> {
         &self.config.data_keys
@@ -14115,12 +14116,6 @@ impl SandboxManager {
             .data_keys
             .get(burrow_common::datakey::Kind::Sandbox, &id)
             .await?;
-        crate::migrate_0_1::encryption::seal_on_take_up(
-            store,
-            burrow_common::datakey::Kind::Sandbox,
-            &id,
-        )
-        .await;
         let store = &store.sealed(key);
         let source = &store
             .for_object(burrow_common::datakey::Kind::Sandbox, &id)
@@ -15521,22 +15516,20 @@ pub(crate) mod tests {
         );
     }
 
-    /// Memory another VMM build saved is refused by name, and memory 0.1.0
-    /// suspended without a version restores as stock Firecracker wrote it,
-    /// only under a build of the same release.
+    /// Memory another VMM build saved is refused by name, and memory saved
+    /// with no version, as Burrow 0.1 left it, is refused.
     #[tokio::test]
     async fn memory_restores_only_under_the_build_that_wrote_it() {
         let mut manager = manager().await;
-        manager.config.firecracker_version = "v1.16.1-burrow.2+4567cdef".into();
         let fc = Hypervisor::Firecracker;
-        assert!(manager.require_restorable("it", fc, "").is_ok());
         manager.config.firecracker_version = "v1.16.2-burrow.1+4567cdef".into();
         assert!(
             manager
                 .require_restorable("it", fc, "v1.16.2-burrow.1+4567cdef")
                 .is_ok()
         );
-        assert!(manager.require_restorable("it", fc, "").is_err());
+        let err = manager.require_restorable("it", fc, "").unwrap_err();
+        assert!(err.message().contains("Burrow 0.1"), "{}", err.message());
         let err = manager
             .require_restorable("sandbox sbx_1's memory", fc, "v1.16.1-burrow.1+0123abcd")
             .unwrap_err();
@@ -18115,6 +18108,7 @@ pub(crate) mod tests {
             std::fs::write(workdir.join(file), b"x").unwrap();
         }
         let sandbox = Arc::new(sandbox_in(workdir.clone()));
+        sandbox.base_record.lock().unwrap().hypervisor_version = "v1.16.1-burrow.1+0123abcd".into();
         sandbox.enter_suspended();
         *sandbox.memory_chain.lock().await = vec!["snapshot.mem".into()];
         manager

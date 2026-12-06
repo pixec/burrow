@@ -1398,7 +1398,6 @@ async fn registration_loop(
         info.id = resp.node_id.clone();
         *node_id.lock().unwrap() = resp.node_id.clone();
         sandboxes.data_keys().set_node_id(&resp.node_id);
-        crate::migrate_0_1::after_registration(sandboxes.clone(), args.data_dir.clone());
         report_seq.at_least(resp.report_seq);
         crate::access::apply_keys(&access_keys, &resp.access_keys);
         crate::cpuid::set_baseline(resp.cpu_baseline.as_ref());
@@ -1460,7 +1459,6 @@ async fn registration_loop(
                     if !resp.is_report_applied {
                         sandboxes.snapshots().return_swept(swept);
                     } else {
-                        crate::migrate_0_1::heartbeat_applied();
                         sandboxes.renew_lease(resp.sandbox_lease_secs);
                         let unlisted: std::collections::HashSet<&str> = resp
                             .destroyed_sandboxes
@@ -2153,6 +2151,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         labels = ?node_info.labels,
         "burrowd starting"
     );
+    refuse_0_1_state(&args.data_dir)?;
 
     // Guest memory, disk images and the jail chroot base all live here; every
     // one of them is created lazily by whatever first needs it, so this is
@@ -2681,7 +2680,6 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
 
     // Pick up anything the previous run left behind before serving, so a
     // client never sees a window where recovered sandboxes appear missing.
-    crate::migrate_0_1::before_recovery(&args.data_dir);
     sandboxes.recover().await;
     {
         let sandboxes = sandboxes.clone();
@@ -2827,6 +2825,36 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuses a data directory holding snapshots or volumes recorded in format
+/// 1, as Burrow 0.1 kept them, which this build would otherwise sweep or
+/// store again from scratch.
+fn refuse_0_1_state(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    let records = [
+        ("snapshots", "manifest.json", "/format"),
+        ("volumes", crate::volstore::LOCAL, "/manifest/format"),
+    ];
+    for (dir, file, pointer) in records {
+        let Ok(entries) = std::fs::read_dir(data_dir.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path().join(file);
+            let is_0_1 = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|record| record.pointer(pointer) == Some(&1.into()));
+            if is_0_1 {
+                anyhow::bail!(
+                    "{} was written by Burrow 0.1, which this release does not upgrade: \
+                     upgrade the node through 0.2 first",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Raises the soft open-files limit to the hard one. Each sandbox holds about
 /// a dozen descriptors (tap, vsock, memory, sockets), and systemd's default
 /// soft limit of 1024 would stop a node near 90 sandboxes.
@@ -2860,6 +2888,30 @@ fn raise_open_files_limit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_data_directory_burrow_0_1_wrote_is_refused() {
+        let dir = std::env::temp_dir().join(format!("burrow-0-1-{}", uuid::Uuid::new_v4()));
+        let snapshot = dir.join("snapshots/snap_1");
+        let volume = dir.join("volumes/data");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(snapshot.join("manifest.json"), r#"{"format":2}"#).unwrap();
+        std::fs::write(
+            volume.join(crate::volstore::LOCAL),
+            r#"{"manifest":{"format":2}}"#,
+        )
+        .unwrap();
+        assert!(refuse_0_1_state(&dir).is_ok());
+        std::fs::write(
+            volume.join(crate::volstore::LOCAL),
+            r#"{"manifest":{"format":1}}"#,
+        )
+        .unwrap();
+        let err = refuse_0_1_state(&dir).unwrap_err().to_string();
+        assert!(err.contains("through 0.2 first"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The slice is recorded whole and read back, and a pool record that
     /// does not parse costs the node its pool but not the index it claims.
