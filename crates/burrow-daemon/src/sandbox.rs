@@ -714,6 +714,10 @@ const MAX_SESSIONS: usize = 64;
 /// How long a usage sample waits on one VMM's limiter counts. The counts are
 /// totals, so one missed is caught up on the next sample.
 const THROTTLED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a lifecycle call waits for a sandbox's VMM slot before giving up.
+/// The slot is held only across a state transition; a waiter that cannot take
+/// it must not sit on a CPU charge until the holder finishes.
+const VMM_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How a VM started, as recorded on the session it opens.
 const STARTED_BOOT: common::SessionStart = common::SessionStart::Boot;
@@ -1994,6 +1998,17 @@ fn build_key(record: &common::Sandbox) -> String {
     crate::template::key_of(&record.build_digest).unwrap_or_default()
 }
 
+/// What a stale-VMM sweep found in a sandbox's slot.
+enum StaleVmm {
+    /// The slot was already empty.
+    None,
+    /// A handle the sandbox should not have was taken out and killed.
+    Cleared,
+    /// Another lifecycle call holds the slot. The caller must refuse rather
+    /// than take a CPU charge and wait behind it.
+    Busy,
+}
+
 pub struct RunningSandbox {
     /// Fixed for the sandbox's life, and held outside the record because the
     /// record is rebuilt from policy while these two never change.
@@ -2479,6 +2494,39 @@ impl RunningSandbox {
     fn is_suspended(&self) -> bool {
         self.state.load(std::sync::atomic::Ordering::Relaxed)
             == common::SandboxState::Suspended as i32
+    }
+
+    /// Takes a VMM handle out of a sandbox that should not have one.
+    ///
+    /// A suspended or stopped sandbox lives only as a snapshot and its disks.
+    /// A handle left in its slot makes every later resume or boot report
+    /// "already running" forever, because `resume` checks whether the slot is
+    /// occupied, not whether the process is alive. A running sandbox keeps a
+    /// live handle but drops one whose process has exited.
+    ///
+    /// `Busy` means another lifecycle call holds the slot. The caller must
+    /// refuse the operation rather than take a CPU charge and wait behind it:
+    /// a detached resume that waits here is exactly how a suspended sandbox's
+    /// charge stays committed with no VM to run.
+    async fn clear_stale_vmm(&self) -> StaleVmm {
+        let Ok(mut slot) = self.vm.try_lock() else {
+            return StaleVmm::Busy;
+        };
+        let Some(vm) = slot.as_mut() else {
+            return StaleVmm::None;
+        };
+        if self.is_running() && !vm.has_exited() {
+            return StaleVmm::None;
+        }
+        let vm = slot.take().expect("the slot was checked a moment ago");
+        drop(slot);
+        tracing::warn!(
+            sandbox = self.id(),
+            "cleared a VMM handle the sandbox's state says it should not have"
+        );
+        self.retire_cpu(&vm);
+        let _ = vm.kill().await;
+        StaleVmm::Cleared
     }
 
     /// Whether this sandbox's CPU charge is committed while it has no VM to
@@ -2969,9 +3017,17 @@ impl RunningSandbox {
         let began = std::time::Instant::now();
         let mut phases = burrow_vmm::Phases::start();
         self.forget_agent().await;
-        let mut slot = self.vm.lock().await;
-        if slot.is_some() {
+        let mut slot = tokio::time::timeout(VMM_SLOT_WAIT, self.vm.lock())
+            .await
+            .map_err(|_| {
+                Status::unavailable("the sandbox's VMM slot is busy; try again shortly")
+            })?;
+        let is_stale = !self.is_running() || slot.as_mut().is_some_and(|vm| vm.has_exited());
+        if slot.is_some() && !is_stale {
             return Err(Status::failed_precondition("sandbox is already running"));
+        }
+        if let Some(vm) = slot.take() {
+            let _ = vm.kill().await;
         }
 
         let mut spec = self.spec.lock().unwrap().clone();
@@ -3147,9 +3203,17 @@ impl RunningSandbox {
         cold_boot: crate::coldboot::ColdBoot,
     ) -> Result<(), Status> {
         self.forget_agent().await;
-        let mut slot = self.vm.lock().await;
-        if slot.is_some() {
+        let mut slot = tokio::time::timeout(VMM_SLOT_WAIT, self.vm.lock())
+            .await
+            .map_err(|_| {
+                Status::unavailable("the sandbox's VMM slot is busy; try again shortly")
+            })?;
+        let is_stale = !self.is_running() || slot.as_mut().is_some_and(|vm| vm.has_exited());
+        if slot.is_some() && !is_stale {
             return Err(Status::failed_precondition("sandbox is already running"));
+        }
+        if let Some(vm) = slot.take() {
+            let _ = vm.kill().await;
         }
         if self.state.load(std::sync::atomic::Ordering::Relaxed)
             != common::SandboxState::Stopped as i32
@@ -10963,8 +11027,8 @@ impl SandboxManager {
 
     /// Takes the standby of `snapshot` for sandbox `id`, renaming its jail to
     /// `workdir` and handing it the standby's lease. A standby of an older
-    /// snapshot, or one that cannot be handed over, is torn down and the
-    /// create goes on without.
+    /// snapshot, one whose VMM has exited, or one that cannot be handed over,
+    /// is torn down and the create goes on without.
     async fn take_standby(
         &self,
         snapshot: &crate::warm::Warm,
@@ -10978,7 +11042,7 @@ impl SandboxManager {
             .ok()?
             .ino();
         let mut standby = self.standbys.take(&snapshot.dir)?;
-        if standby.memory != inode {
+        if standby.memory != inode || standby.vm.has_exited() {
             let manager = self.clone();
             tokio::spawn(async move { manager.discard_standby(standby).await });
             return None;
@@ -12784,6 +12848,14 @@ impl SandboxManager {
         }
         self.require_vmm(&sandbox).await?;
         self.fence_if_lapsed().await;
+        match sandbox.clear_stale_vmm().await {
+            StaleVmm::Busy => {
+                return Err(Status::unavailable(format!(
+                    "sandbox {id} is busy; try again shortly"
+                )));
+            }
+            StaleVmm::Cleared | StaleVmm::None => {}
+        }
         if sandbox.durable.is_fenced() {
             return Err(Status::unavailable(format!(
                 "sandbox {id} is waiting for the orchestrator to confirm this node still holds \
@@ -13054,6 +13126,14 @@ impl SandboxManager {
                 "sandbox {id} is waiting for the orchestrator to confirm this node still holds \
                  it; try again shortly"
             )));
+        }
+        match sandbox.clear_stale_vmm().await {
+            StaleVmm::Busy => {
+                return Err(Status::unavailable(format!(
+                    "sandbox {id} is busy; try again shortly"
+                )));
+            }
+            StaleVmm::Cleared | StaleVmm::None => {}
         }
         let record = sandbox.record();
         let is_held = record.state == common::SandboxState::Stopped as i32
@@ -16282,6 +16362,90 @@ pub(crate) mod tests {
         );
         drop(held);
         assert_eq!(manager.committed_cpu_millis().await, 0);
+    }
+
+    /// A suspended sandbox with a VMM handle left in its slot is the state
+    /// that makes every resume say "already running". The sweep must take the
+    /// handle out; otherwise the sandbox can never wake.
+    #[tokio::test]
+    async fn a_suspended_sandbox_drops_a_stale_vmm() {
+        let mut manager = manager().await;
+        manager.config.cpu_suspend_release = true;
+        let (sandbox, workdir) = under_fake_vmm(&manager, 0).await;
+        sandbox.set_state(common::SandboxState::Suspended);
+        let charge = sandbox.cpu_charge_millis();
+
+        assert!(matches!(sandbox.clear_stale_vmm().await, StaleVmm::Cleared));
+        assert!(sandbox.vm.lock().await.is_none());
+        assert_eq!(manager.committed_cpu_millis().await, 0);
+        assert_eq!(manager.cpu_ledger().await.1, charge);
+
+        let _ = std::fs::remove_dir_all(workdir);
+    }
+
+    /// A running sandbox whose VMM has exited keeps the handle until the
+    /// sweep. A later resume must not treat that dead handle as a live VM.
+    #[tokio::test]
+    async fn a_running_sandbox_drops_a_vmm_that_has_exited() {
+        use std::io::Write as _;
+        let manager = manager().await;
+        let (sandbox, workdir) = under_fake_vmm(&manager, 0).await;
+        let mut api = std::os::unix::net::UnixStream::connect(
+            workdir.join(burrow_vmm::firecracker::API_SOCK),
+        )
+        .unwrap();
+        let body = r#"{"action_type":"SendCtrlAltDel"}"#;
+        api.write_all(
+            format!(
+                "PUT /actions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        for _ in 0..500 {
+            if sandbox
+                .vm
+                .lock()
+                .await
+                .as_mut()
+                .is_some_and(|vm| vm.has_exited())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(matches!(sandbox.clear_stale_vmm().await, StaleVmm::Cleared));
+        assert!(sandbox.vm.lock().await.is_none());
+        let _ = std::fs::remove_dir_all(workdir);
+    }
+
+    /// A resume that cannot take the VMM slot must refuse before taking the
+    /// wake charge. Otherwise a detached resume sits on the charge while it
+    /// waits, and repeated wakes stack admitted CPU on a sandbox with no VM.
+    #[tokio::test]
+    async fn a_resume_with_a_busy_vmm_slot_does_not_take_the_wake_charge() {
+        let mut manager = manager().await;
+        manager.config.cpu_suspend_release = true;
+        let (sandbox, workdir) = under_fake_vmm(&manager, 0).await;
+        sandbox.set_state(common::SandboxState::Suspended);
+        sandbox.base_record.lock().unwrap().hypervisor_version =
+            manager.config.version(Hypervisor::Firecracker).to_string();
+
+        let guard = sandbox.vm.lock().await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            manager.resume_now(sandbox.id()),
+        )
+        .await;
+        assert!(result.is_ok(), "a resume waited on a busy VMM slot");
+        let err = result.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_eq!(manager.committed_cpu_millis().await, 0);
+        drop(guard);
+
+        let _ = sandbox.clear_stale_vmm().await;
+        let _ = std::fs::remove_dir_all(workdir);
     }
 
     /// A sandbox with no VM — stopped or failed — also leaves the ledger when
