@@ -832,40 +832,7 @@ pub async fn seed(workdir: &Path, pem: &str) {
 pub async fn resize_disk(workdir: &Path, mib: u32) -> Result<(), Status> {
     #[cfg(target_os = "macos")]
     {
-        let disk = workdir.join(burrow_vmm::VZ_DISK_FILE);
-        let disk = disk.to_string_lossy();
-        let bytes = u64::from(mib) * burrow_common::disk::MIB;
-        let limits = plist(&["image", "resize", "--image-only", "--plist", &disk])
-            .await
-            .map_err(|err| Status::internal(format!("reading the disk's limits: {err:#}")))?;
-        let (Some(current), Some(minimum)) = (limits["current"].as_u64(), limits["min"].as_u64())
-        else {
-            return Err(Status::internal(format!(
-                "diskutil reported no limits for {disk}: {limits}"
-            )));
-        };
-        if bytes == current {
-            return Ok(());
-        }
-        if bytes < minimum {
-            return Err(Status::failed_precondition(format!(
-                "the disk's partitions need at least {} MiB; {mib} MiB was asked for",
-                minimum.div_ceil(burrow_common::disk::MIB)
-            )));
-        }
-        run(
-            "diskutil",
-            &[
-                "image",
-                "resize",
-                "--image-only",
-                "--size",
-                &bytes.to_string(),
-                &disk,
-            ],
-        )
-        .await
-        .map_err(|err| Status::internal(format!("resizing the disk: {err:#}")))
+        resize_image(&workdir.join(burrow_vmm::VZ_DISK_FILE), mib).await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -874,6 +841,83 @@ pub async fn resize_disk(workdir: &Path, mib: u32) -> Result<(), Status> {
             "macOS guests need a macOS node",
         ))
     }
+}
+
+/// Cuts a stopped machine's disk image to `mib` as [`resize_disk`] does,
+/// all or nothing: on a clone of the image, which replaces it only once
+/// `diskutil` reads the clone back at that size. See
+/// [`crate::rootdisk::shrink_by_copy`].
+#[allow(clippy::result_large_err)]
+pub async fn cut_disk(workdir: &Path, mib: u32) -> Result<(), Status> {
+    #[cfg(target_os = "macos")]
+    {
+        let bytes = u64::from(mib) * burrow_common::disk::MIB;
+        let disk = workdir.join(burrow_vmm::VZ_DISK_FILE);
+        crate::rootdisk::shrink_by_copy(&disk, bytes, None, |copy| async move {
+            resize_image(&copy, mib).await?;
+            let (current, _) = image_limits(&copy).await?;
+            if current != bytes {
+                return Err(Status::internal(format!(
+                    "diskutil left the disk's copy at {current} bytes, not {bytes}"
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (workdir, mib);
+        Err(Status::failed_precondition(
+            "macOS guests need a macOS node",
+        ))
+    }
+}
+
+/// The size an image presents and the least it can be cut to, in bytes.
+#[cfg(target_os = "macos")]
+#[allow(clippy::result_large_err)]
+async fn image_limits(disk: &Path) -> Result<(u64, u64), Status> {
+    let disk = disk.to_string_lossy();
+    let limits = plist(&["image", "resize", "--image-only", "--plist", &disk])
+        .await
+        .map_err(|err| Status::internal(format!("reading the disk's limits: {err:#}")))?;
+    match (limits["current"].as_u64(), limits["min"].as_u64()) {
+        (Some(current), Some(minimum)) => Ok((current, minimum)),
+        _ => Err(Status::internal(format!(
+            "diskutil reported no limits for {disk}: {limits}"
+        ))),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::result_large_err)]
+async fn resize_image(disk: &Path, mib: u32) -> Result<(), Status> {
+    let bytes = u64::from(mib) * burrow_common::disk::MIB;
+    let (current, minimum) = image_limits(disk).await?;
+    if bytes == current {
+        return Ok(());
+    }
+    if bytes < minimum {
+        return Err(Status::failed_precondition(format!(
+            "the disk's partitions need at least {} MiB; {mib} MiB was asked for",
+            minimum.div_ceil(burrow_common::disk::MIB)
+        )));
+    }
+    let disk = disk.to_string_lossy();
+    run(
+        "diskutil",
+        &[
+            "image",
+            "resize",
+            "--image-only",
+            "--size",
+            &bytes.to_string(),
+            &disk,
+        ],
+    )
+    .await
+    .map_err(|err| Status::internal(format!("resizing the disk: {err:#}")))
 }
 
 /// Marks a machine whose disk grew, so its next boot has the guest's
@@ -1275,6 +1319,24 @@ pub fn available_memory() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cut `diskutil` refuses runs on the image's clone, so the image is
+    /// left byte for byte as it was, and the clone is gone. A raw image's
+    /// least size is its whole length.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_failed_cut_leaves_the_image_as_it_was() {
+        let dir =
+            std::env::temp_dir().join(format!("burrow-cut-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk = dir.join(burrow_vmm::VZ_DISK_FILE);
+        let image = vec![7u8; 2 << 20];
+        std::fs::write(&disk, &image).unwrap();
+        assert!(cut_disk(&dir, 1).await.is_err());
+        assert_eq!(std::fs::read(&disk).unwrap(), image);
+        assert!(!crate::rootdisk::shrink_copy_path(&disk).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[cfg(target_os = "macos")]
     fn root() -> String {

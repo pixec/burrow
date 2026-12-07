@@ -176,12 +176,19 @@ pub async fn move_file(source: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 fn clone_as(source: &Path, dest: &Path) -> std::io::Result<()> {
+    clone_owned(source, dest).map(drop)
+}
+
+/// [`clone_blocking`], owned and permissioned as `source` is, less any ACL
+/// grant.
+fn clone_owned(source: &Path, dest: &Path) -> std::io::Result<Made> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let meta = std::fs::metadata(source)?;
     let mode = burrow_vmm::plain_mode(source)?;
-    clone_created(source, dest, 0o600)?;
+    let made = clone_created(source, dest, 0o600)?;
     std::os::unix::fs::chown(dest, Some(meta.uid()), Some(meta.gid()))?;
-    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))
+    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))?;
+    Ok(made)
 }
 
 /// Whether disks cloned from `source` into `dir` share blocks with it.
@@ -390,6 +397,161 @@ pub async fn cut(path: &Path, mib: u32) -> Result<(), Status> {
     file.set_len(u64::from(mib) * MIB)
         .and_then(|()| file.sync_all())
         .map_err(|err| Status::internal(format!("shrinking {}: {err}", path.display())))
+}
+
+/// What a shrink's working copy of a disk is named after, beside it.
+const SHRINKING: &str = ".shrinking";
+
+/// The most a disk may have allocated for a shrink to copy it where its
+/// filesystem cannot clone. A larger one is refused rather than copied.
+pub const SHRINK_COPY_MAX_BYTES: u64 = 4 << 30;
+
+/// The working copy of `disk` a shrink runs on.
+pub fn shrink_copy_path(disk: &Path) -> PathBuf {
+    let mut name = disk.file_name().unwrap_or_default().to_os_string();
+    name.push(SHRINKING);
+    disk.with_file_name(name)
+}
+
+/// Shrinks `disk` all or nothing. `shrink` is given a clone of the disk
+/// beside it, and works on that alone; once it returns, the clone is synced
+/// and renamed over the disk. Until that rename the disk is untouched, and
+/// a failure, or a node that stops part way, leaves it as it was, the clone
+/// removed then or by [`sweep_shrink_copies`] on the next start.
+///
+/// A clone shares the disk's blocks until the shrink writes, so the free
+/// disk it needs is at most what the shrink can write: the disk's data, or
+/// the target size where that is less. Where the filesystem cannot clone,
+/// the copy is all the disk's data as well, and a disk with more than
+/// [`SHRINK_COPY_MAX_BYTES`] allocated is refused. `reserve_mib` is the
+/// node's reserve, which the shrink leaves free.
+pub async fn shrink_by_copy<T, F, Fut>(
+    disk: &Path,
+    target_bytes: u64,
+    reserve_mib: Option<u64>,
+    shrink: F,
+) -> Result<T, Status>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<T, Status>>,
+{
+    let copy = {
+        let disk = disk.to_path_buf();
+        tokio::task::spawn_blocking(move || ShrinkCopy::make(&disk, target_bytes, reserve_mib))
+            .await
+            .map_err(|err| Status::internal(format!("copying the disk: {err}")))??
+    };
+    let shrunk = shrink(copy.path.clone()).await?;
+    copy.replace().await?;
+    Ok(shrunk)
+}
+
+/// A shrink's copy of a disk, removed when dropped unless it has replaced
+/// the disk.
+struct ShrinkCopy {
+    disk: PathBuf,
+    path: PathBuf,
+    is_placed: bool,
+}
+
+impl ShrinkCopy {
+    fn make(disk: &Path, target_bytes: u64, reserve_mib: Option<u64>) -> Result<Self, Status> {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = disk.parent().unwrap_or(Path::new("."));
+        let path = shrink_copy_path(disk);
+        let allocated = std::fs::metadata(disk)
+            .map_err(|err| Status::internal(format!("reading {}: {err}", disk.display())))?
+            .blocks()
+            * 512;
+        let needed = shrink_room(dir, allocated, target_bytes, is_clone_shared(disk, dir))?;
+        let (free, total) = crate::diskcap::filesystem_space(dir)
+            .map_err(|err| Status::internal(format!("measuring {}: {err}", dir.display())))?;
+        let reserve = burrow_common::disk::reserve_bytes(reserve_mib, total);
+        if free < needed.saturating_add(reserve) {
+            return Err(Status::resource_exhausted(format!(
+                "a disk shrinks on a copy of itself, which needs up to {} MiB free beyond the \
+                 node's {} MiB reserve, and {} MiB is free",
+                needed.div_ceil(MIB),
+                reserve / MIB,
+                free / MIB,
+            )));
+        }
+        let copy = Self {
+            disk: disk.to_path_buf(),
+            path,
+            is_placed: false,
+        };
+        clone_owned(disk, &copy.path)
+            .map_err(|err| Status::internal(format!("copying {}: {err}", disk.display())))?;
+        Ok(copy)
+    }
+
+    /// Syncs the copy and its directory, renames it over the disk, and syncs
+    /// the directory again.
+    async fn replace(mut self) -> Result<(), Status> {
+        let dir = self.disk.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let name = self.path.file_name().unwrap_or_default();
+        crate::fsync::files_then_dir(&dir, vec![name.to_string_lossy().into_owned()])
+            .await
+            .map_err(|err| Status::internal(format!("syncing the shrunk disk: {err}")))?;
+        tokio::fs::rename(&self.path, &self.disk)
+            .await
+            .map_err(|err| Status::internal(format!("replacing the disk: {err}")))?;
+        self.is_placed = true;
+        if let Err(err) = crate::fsync::dir(&dir).await {
+            tracing::warn!(dir = %dir.display(), %err, "could not sync a shrunk disk's directory");
+        }
+        Ok(())
+    }
+}
+
+/// The free disk a shrink's copy in `dir` of a disk with `allocated` bytes
+/// may take, or the refusal where the copy would be a full one too large to
+/// make.
+fn shrink_room(
+    dir: &Path,
+    allocated: u64,
+    target_bytes: u64,
+    is_clonable: bool,
+) -> Result<u64, Status> {
+    let written = allocated.min(target_bytes);
+    match is_clonable {
+        true => Ok(written),
+        false if allocated <= SHRINK_COPY_MAX_BYTES => Ok(allocated + written),
+        false => Err(Status::failed_precondition(format!(
+            "a disk shrinks on a copy of itself, and the filesystem under {} cannot clone one: \
+             this disk holds {} MiB, over the {} MiB a node copies; put the data directory on \
+             XFS or btrfs to shrink it",
+            dir.display(),
+            allocated.div_ceil(MIB),
+            SHRINK_COPY_MAX_BYTES / MIB,
+        ))),
+    }
+}
+
+impl Drop for ShrinkCopy {
+    fn drop(&mut self) {
+        if !self.is_placed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Removes the working copies of shrinks a stopped node left in `dir`,
+/// returning how many there were.
+pub async fn sweep_shrink_copies(dir: &Path) -> usize {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return 0;
+    };
+    let mut removed = 0;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_name().to_string_lossy().ends_with(SHRINKING)
+            && tokio::fs::remove_file(entry.path()).await.is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// One extent as `FIEMAP` reports it: where a run of the file sits on the
@@ -1653,5 +1815,100 @@ mod tests {
         );
         assert_eq!(fetched, 2 * MIB);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A shrink that fails once it has written its copy, before the copy
+    /// replaces the disk, leaves the disk byte for byte as it was and no copy.
+    #[tokio::test]
+    async fn a_failed_shrink_leaves_the_disk_as_it_was() {
+        let dir = scratch("shrink-fails");
+        let disk = sparse_source(&dir, 0o600);
+        let before = std::fs::read(&disk).unwrap();
+        let failed = shrink_by_copy(&disk, 4 * MIB, Some(0), |copy| async move {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&copy)
+                .unwrap()
+                .write_all_at(&[9; 4096], 0)
+                .unwrap();
+            cut(&copy, 4).await?;
+            Err::<(), _>(Status::internal("the check failed"))
+        })
+        .await;
+        assert_eq!(failed.unwrap_err().message(), "the check failed");
+        assert_eq!(std::fs::read(&disk).unwrap(), before);
+        assert!(!shrink_copy_path(&disk).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The disk is untouched while the shrink and its check run on the copy,
+    /// and replaced by the copy, synced first, only once they have passed.
+    #[tokio::test]
+    async fn the_copy_replaces_the_disk_only_after_the_check() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("shrink-swaps");
+        let disk = sparse_source(&dir, 0o640);
+        let before = std::fs::read(&disk).unwrap();
+        let original = disk.clone();
+        let shrunk = shrink_by_copy(&disk, 4 * MIB, Some(0), |copy| async move {
+            assert_eq!(copy, shrink_copy_path(&original));
+            assert_eq!(
+                std::fs::metadata(&copy).unwrap().mode() & 0o7777,
+                0o640,
+                "the copy is permissioned as the disk"
+            );
+            cut(&copy, 4).await?;
+            assert_eq!(std::fs::read(&original).unwrap(), before);
+            Ok("checked")
+        })
+        .await
+        .unwrap();
+        assert_eq!(shrunk, "checked");
+        assert_eq!(std::fs::metadata(&disk).unwrap().len(), 4 * MIB);
+        assert!(!shrink_copy_path(&disk).exists());
+        let copy = shrink_copy_path(&disk);
+        assert_eq!(
+            crate::fsync::record::under(&dir),
+            [
+                crate::fsync::Synced::File(copy),
+                crate::fsync::Synced::Dir(dir.clone()),
+                crate::fsync::Synced::Dir(dir.clone()),
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A start removes the copies shrinks left behind, and nothing else.
+    #[tokio::test]
+    async fn a_start_sweeps_the_copies_shrinks_left() {
+        let dir = scratch("shrink-sweep");
+        let disk = sparse_source(&dir, 0o600);
+        std::fs::write(shrink_copy_path(&disk), b"half shrunk").unwrap();
+        std::fs::write(dir.join("disk.img.shrinking"), b"half cut").unwrap();
+        assert_eq!(sweep_shrink_copies(&dir).await, 2);
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [disk.file_name().unwrap()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A shrink copies a disk whose filesystem cannot clone only while the
+    /// copy is small, and asks for room for the copy and what it writes; a
+    /// clone needs room only for what the shrink writes.
+    #[test]
+    fn an_unclonable_disk_is_copied_only_while_small() {
+        let dir = Path::new("/data");
+        assert_eq!(shrink_room(dir, 6 << 30, 2 << 30, true).unwrap(), 2 << 30);
+        assert_eq!(shrink_room(dir, MIB, 2 << 30, true).unwrap(), MIB);
+        assert_eq!(shrink_room(dir, 3 << 30, 2 << 30, false).unwrap(), 5 << 30);
+        assert_eq!(
+            shrink_room(dir, SHRINK_COPY_MAX_BYTES + 1, 2 << 30, false)
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
     }
 }

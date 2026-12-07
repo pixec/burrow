@@ -3276,7 +3276,7 @@ impl RunningSandbox {
         if recorded >= actual {
             return;
         }
-        match crate::macnode::resize_disk(&self.workdir, recorded).await {
+        match crate::macnode::cut_disk(&self.workdir, recorded).await {
             Ok(()) => tracing::info!(
                 sandbox = self.id(),
                 from_mib = actual,
@@ -5702,6 +5702,24 @@ impl SandboxManager {
         }
         crate::staged::Cache::new(&self.config.data_dir).prune();
         crate::template::sweep_pending(&self.config.data_dir).await;
+        let workdirs: Vec<PathBuf> = self
+            .sandboxes
+            .lock()
+            .await
+            .values()
+            .map(|sandbox| sandbox.workdir.clone())
+            .collect();
+        let mut copies = 0;
+        for workdir in &workdirs {
+            copies += crate::rootdisk::sweep_shrink_copies(workdir).await;
+            let _ = tokio::fs::remove_file(workdir.join(crate::resizer::HELPER_IMAGE)).await;
+        }
+        if copies > 0 {
+            tracing::info!(
+                copies,
+                "removed the copies of disk shrinks a stop cut short"
+            );
+        }
         let mut known: std::collections::HashSet<String> =
             self.sandboxes.lock().await.keys().cloned().collect();
         known.extend(self.held.lock().unwrap().keys().cloned());
@@ -7810,25 +7828,36 @@ impl SandboxManager {
             };
             let spec = sandbox.spec.lock().unwrap().clone();
             let overhead_mib = self.config.vmm_overhead_mib(spec.hypervisor());
-            let shrunk = self
-                .resizer
-                .shrink(
-                    &self.config.data_dir,
-                    &upgrade.path,
-                    spec,
-                    crate::rootdisk::ROOT_DISK,
-                    bytes,
-                    overhead_mib,
-                    sandbox.agent_timeout,
-                )
-                .await?;
-            if shrunk.size_bytes > bytes {
-                return Err(Status::failed_precondition(format!(
-                    "sandbox {id}'s filesystem needs at least {} MiB; {mib} MiB was asked for",
-                    shrunk.minimum_bytes.div_ceil(burrow_common::disk::MIB)
-                )));
-            }
-            crate::rootdisk::cut(&path, mib).await?;
+            let shrunk = crate::rootdisk::shrink_by_copy(
+                &path,
+                bytes,
+                self.config.disk.reserve_mib,
+                |copy| async move {
+                    let name = copy.file_name().unwrap_or_default().to_string_lossy();
+                    let shrunk = self
+                        .resizer
+                        .shrink(
+                            &self.config.data_dir,
+                            &upgrade.path,
+                            spec,
+                            &name,
+                            bytes,
+                            overhead_mib,
+                            sandbox.agent_timeout,
+                        )
+                        .await?;
+                    if shrunk.size_bytes > bytes {
+                        return Err(Status::failed_precondition(format!(
+                            "sandbox {id}'s filesystem needs at least {} MiB; {mib} MiB was \
+                             asked for",
+                            shrunk.minimum_bytes.div_ceil(burrow_common::disk::MIB)
+                        )));
+                    }
+                    crate::rootdisk::cut(&copy, mib).await?;
+                    Ok(shrunk)
+                },
+            )
+            .await?;
             drop(slot);
             (ResourceChange::Offline, shrunk.size_bytes)
         };
