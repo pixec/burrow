@@ -249,6 +249,7 @@ mod probe {
                 hostname: String::new(),
                 agent_digest: String::new(),
                 sandbox_id: String::new(),
+                trim_interval_secs: 0,
             })
             .await;
         let digest = match &handshake {

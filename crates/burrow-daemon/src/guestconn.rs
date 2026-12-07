@@ -187,6 +187,17 @@ pub async fn connect_unless_crashed(
     }
 }
 
+pub const DEFAULT_TRIM_INTERVAL_SECS: u32 = 3600;
+
+/// Seconds between a guest's trims of its filesystems, from
+/// `--guest-trim-interval-secs`.
+static TRIM_INTERVAL_SECS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(DEFAULT_TRIM_INTERVAL_SECS);
+
+pub fn set_trim_interval(secs: u32) {
+    TRIM_INTERVAL_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Fresh entropy and the host clock, for the guest to apply on handshake.
 pub fn handshake_request(restored: bool) -> burrow_proto::guest::v1::HandshakeRequest {
     handshake_with_network(restored, None)
@@ -229,6 +240,7 @@ pub fn handshake_full(
         hostname: hostname(sandbox_id),
         agent_digest: String::new(),
         sandbox_id: sandbox_id.to_string(),
+        trim_interval_secs: TRIM_INTERVAL_SECS.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 

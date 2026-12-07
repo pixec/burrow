@@ -480,6 +480,10 @@ message HandshakeRequest {
   // template's restore hooks. Empty, as for a warm snapshot's own build,
   // leaves the identity alone.
   string sandbox_id = 10;
+  // Seconds between trims of the guest's mounted filesystems, which hand the
+  // blocks it has freed back to the host where its disks can discard them.
+  // Zero stops the trims.
+  uint32 trim_interval_secs = 11;
 }
 
 // Deliberately not burrow.common.v1.VolumeMount: the guest protocol versions

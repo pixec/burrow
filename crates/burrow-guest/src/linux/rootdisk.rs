@@ -68,6 +68,120 @@ pub fn trim() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Held across a scheduled trim and a freeze, so neither runs under the
+/// other; set while the guest's filesystems are frozen.
+static FROZEN: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// The trim interval the host last gave, which [`trim_periodically`] follows.
+static TRIM_INTERVAL: std::sync::OnceLock<tokio::sync::watch::Sender<u32>> =
+    std::sync::OnceLock::new();
+
+/// Trims the guest's mounted filesystems every `secs` seconds from now, or
+/// never for zero, in place of whatever the host asked before.
+pub fn schedule_trim(secs: u32) {
+    TRIM_INTERVAL
+        .get_or_init(|| {
+            let (interval, watched) = tokio::sync::watch::channel(0);
+            tokio::spawn(trim_periodically(watched));
+            interval
+        })
+        .send_replace(secs);
+}
+
+async fn trim_periodically(mut interval: tokio::sync::watch::Receiver<u32>) {
+    loop {
+        let secs = *interval.borrow_and_update();
+        if secs == 0 {
+            if interval.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_secs(u64::from(secs))) => {
+                let (done, trimmed) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = done.send(trim_mounted());
+                });
+                if let Ok(bytes) = trimmed.await {
+                    tracing::debug!(bytes, "trimmed the mounted filesystems");
+                }
+            }
+            changed = interval.changed() => if changed.is_err() {
+                return;
+            },
+        }
+    }
+}
+
+/// Trims every writable filesystem mounted from a disk that takes discards,
+/// at idle I/O priority on a thread of its own, and returns the bytes the
+/// filesystems reported trimming. Nothing is trimmed while frozen.
+fn trim_mounted() -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+    const IOPRIO_IDLE: libc::c_long = 3 << 13;
+    // SAFETY: sets this thread's own I/O priority.
+    unsafe { libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_IDLE) };
+    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    let mut devices = Vec::new();
+    let mut trimmed = 0;
+    for point in writable_mounts(&mounts) {
+        let Ok(dev) = std::fs::metadata(point).map(|meta| meta.dev()) else {
+            continue;
+        };
+        if devices.contains(&dev) || !takes_discards(dev) {
+            continue;
+        }
+        devices.push(dev);
+        let frozen = FROZEN.lock().unwrap();
+        if *frozen {
+            return trimmed;
+        }
+        let mut range = TrimRange {
+            start: 0,
+            len: u64::MAX,
+            minlen: 0,
+        };
+        let done = std::fs::File::open(point).and_then(|dir| {
+            // SAFETY: the descriptor is open and `range` lives across the call.
+            unsafe { fitrim(dir.as_raw_fd(), &mut range) }.map_err(std::io::Error::from)
+        });
+        drop(frozen);
+        match done {
+            Ok(_) => trimmed += range.len,
+            Err(err) => tracing::debug!(point, %err, "could not trim"),
+        }
+    }
+    trimmed
+}
+
+/// The mount points in `mounts`, as `/proc/self/mounts` lists them, of
+/// filesystems mounted writable from a device.
+fn writable_mounts(mounts: &str) -> Vec<&str> {
+    mounts
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [device, point, _, options, ..] = fields[..] else {
+                return None;
+            };
+            (device.starts_with("/dev/") && !options.split(',').any(|option| option == "ro"))
+                .then_some(point)
+        })
+        .collect()
+}
+
+/// Whether the block device `dev`, or the disk it is a partition of, takes
+/// discards.
+fn takes_discards(dev: u64) -> bool {
+    let sys = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
+    ["queue", "../queue"].iter().any(|queue| {
+        std::fs::read_to_string(format!("{sys}/{queue}/discard_max_bytes"))
+            .is_ok_and(|max| max.trim().parse::<u64>().is_ok_and(|max| max > 0))
+    })
+}
+
 fn mount_points(paths: &[String]) -> Vec<&str> {
     match paths.is_empty() {
         true => vec!["/"],
@@ -76,8 +190,10 @@ fn mount_points(paths: &[String]) -> Vec<&str> {
 }
 
 /// Syncs, then freezes each mount point in turn. One that fails thaws the
-/// ones already frozen, so a failed freeze leaves nothing still.
+/// ones already frozen, so a failed freeze leaves nothing still. A scheduled
+/// trim under way finishes first, and none starts until the thaw.
 pub fn freeze(paths: &[String]) -> std::io::Result<()> {
+    let mut is_frozen = FROZEN.lock().unwrap();
     sync();
     let points = mount_points(paths);
     for (done, point) in points.iter().enumerate() {
@@ -94,10 +210,13 @@ pub fn freeze(paths: &[String]) -> std::io::Result<()> {
             return Err(std::io::Error::other(format!("freezing {point}: {err}")));
         }
     }
+    *is_frozen = true;
     Ok(())
 }
 
 pub fn thaw(paths: &[String]) -> std::io::Result<()> {
+    let mut is_frozen = FROZEN.lock().unwrap();
+    *is_frozen = false;
     thaw_points(&mount_points(paths))
 }
 
@@ -296,6 +415,18 @@ pub async fn shrink(target: u64) -> Result<(u64, u64), tonic::Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_filesystems_mounted_writable_from_a_device_are_trimmed() {
+        let mounts = "/dev/root / ext4 rw,relatime 0 0
+proc /proc proc rw,nosuid 0 0
+tmpfs /run tmpfs rw,nosuid 0 0
+/dev/vdb /data ext4 rw,relatime 0 0
+/dev/vdc /ro ext4 ro,relatime 0 0
+/dev/vdd1 /part xfs rw 0 0
+";
+        assert_eq!(writable_mounts(mounts), ["/", "/data", "/part"]);
+    }
 
     #[test]
     fn a_superblock_gives_the_filesystem_size() {

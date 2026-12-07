@@ -483,6 +483,12 @@ pub struct ServeArgs {
     /// room it did not ask for.
     #[arg(long, default_value_t = crate::sandbox::DEFAULT_MEMORY_HOTPLUG_MAX_MIB, env = "BURROWD_MEMORY_HOTPLUG_MAX_MIB")]
     pub memory_hotplug_max_mib: u32,
+    /// Seconds between a Linux guest's trims of its mounted filesystems, run
+    /// at idle I/O priority. A trim discards the blocks the guest has freed,
+    /// and a hypervisor that passes discards on punches them out of the
+    /// disk's file, returning the space to the node. 0 turns the trims off.
+    #[arg(long, default_value_t = crate::guestconn::DEFAULT_TRIM_INTERVAL_SECS, env = "BURROWD_GUEST_TRIM_INTERVAL_SECS")]
+    pub guest_trim_interval_secs: u32,
     /// Creates of a shape with no warm snapshot before the node builds one
     /// for it, in the background. 1 warms every shape on its first use.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..), env = "BURROWD_WARM_DEMAND")]
@@ -2142,6 +2148,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     raise_open_files_limit();
     // Before the warm policy, whose shapes are sized by it.
     crate::sandbox::set_memory_hotplug_max(args.memory_hotplug_max_mib);
+    crate::guestconn::set_trim_interval(args.guest_trim_interval_secs);
     // Before anything is opened: a malformed label is a startup error, not a
     // node that comes up unplaceable.
     let node_tls = configure_tls(&args)?;

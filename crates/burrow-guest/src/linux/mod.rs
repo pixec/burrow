@@ -246,6 +246,7 @@ pub async fn handshake(
         tracing::error!(%err, "failed to mount volumes");
         return Err(Status::internal(format!("mounting volumes: {err}")));
     }
+    rootdisk::schedule_trim(req.trim_interval_secs);
     // A clone, a sandbox made from a snapshot or a first boot is another
     // machine than the one this guest last answered as. After the volumes, so
     // a restore hook finds them, and before systemd starts on a cold boot.
