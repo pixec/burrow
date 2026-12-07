@@ -343,6 +343,15 @@ enum Command {
         /// CPU baseline, or `host`, their node's own CPU.
         #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
         cpu_baseline: CpuBaselineChoice,
+        /// Pull with the registry credential in this secret, stored with
+        /// `burrow secret set-registry`, for the registry it names.
+        /// Repeatable, one per registry.
+        #[arg(long = "registry-secret")]
+        registry_secrets: Vec<String>,
+        /// The lessee the import runs for, which a registry secret has to be
+        /// stored for.
+        #[arg(long)]
+        lessee: Option<String>,
     },
     /// Save a sandbox's state as a snapshot. The sandbox keeps running.
     Commit {
@@ -2148,6 +2157,15 @@ enum TemplatesCommand {
         /// CPU baseline, or `host`, their node's own CPU.
         #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
         cpu_baseline: CpuBaselineChoice,
+        /// Pull with the registry credential in this secret, stored with
+        /// `burrow secret set-registry`, for the registry it names.
+        /// Repeatable, one per registry.
+        #[arg(long = "registry-secret")]
+        registry_secrets: Vec<String>,
+        /// The lessee the import runs for, which a registry secret has to be
+        /// stored for.
+        #[arg(long)]
+        lessee: Option<String>,
     },
     /// Build a template: steps run on another template, or macOS installed
     /// from a restore image on a Mac node.
@@ -2156,8 +2174,12 @@ enum TemplatesCommand {
         name: String,
         /// Template to start from: `name`, `name:tag` or
         /// `name@sha256:<digest>`.
-        #[arg(long, conflicts_with = "from_ipsw")]
+        #[arg(long, conflicts_with_all = ["from_ipsw", "from_image"])]
         from: Option<String>,
+        /// OCI image to start from, e.g. `ghcr.io/org/app:1`, converted
+        /// before the steps run.
+        #[arg(long, conflicts_with = "from_ipsw")]
+        from_image: Option<String>,
         /// macOS restore image to install, as a path on the Mac node or
         /// `latest`, which the node downloads from Apple and keeps.
         #[arg(long)]
@@ -2210,6 +2232,11 @@ enum TemplatesCommand {
         /// `host` template stays `host`.
         #[arg(long = "cpu-baseline", value_enum, default_value_t = CpuBaselineChoice::Auto)]
         cpu_baseline: CpuBaselineChoice,
+        /// Pull --from-image with the registry credential in this secret,
+        /// stored with `burrow secret set-registry` for the build's lessee.
+        /// Repeatable, one per registry.
+        #[arg(long = "registry-secret")]
+        registry_secrets: Vec<String>,
     },
     /// Import an installed Windows disk as a template: a raw disk made by
     /// scripts/windows, placed in the node's imports directory
@@ -2701,6 +2728,34 @@ enum SecretCommand {
         /// sandbox it is scoped to can read it there.
         #[arg(long = "product-key")]
         is_product_key: bool,
+        /// The value is a registry credential, as JSON: a Docker config with
+        /// one `auths` entry, or `{"registry": .., "username": ..,
+        /// "password": ..}`. Only builds of --lessee may use it.
+        #[arg(long = "registry", conflicts_with_all = ["allowed_sandboxes", "allowed_tags", "is_product_key"])]
+        is_registry_credential: bool,
+        /// With --registry: the lessee whose builds may use the credential.
+        /// Omitted, only builds with no lessee may.
+        #[arg(long, requires = "is_registry_credential")]
+        lessee: Option<String>,
+    },
+    /// Store a registry's username and password or token for builds to pull
+    /// with. The password is read from stdin.
+    SetRegistry {
+        /// Lowercase kebab-case, the name a build's --registry-secret gives.
+        name: String,
+        /// The registry host, e.g. `ghcr.io` or `registry.example.com:5000`.
+        #[arg(long)]
+        registry: String,
+        /// The account to sign in as.
+        #[arg(long)]
+        username: String,
+        /// Read the password or token from stdin.
+        #[arg(long = "password-stdin", required = true)]
+        is_password_stdin: bool,
+        /// The lessee whose builds may use the credential. Omitted, only
+        /// builds with no lessee may.
+        #[arg(long)]
+        lessee: Option<String>,
     },
     /// List secret names and their scopes. Values are never shown.
     #[command(visible_alias = "list")]
@@ -2977,18 +3032,20 @@ async fn main() -> anyhow::Result<()> {
             kernel,
             display,
             cpu_baseline,
+            registry_secrets,
+            lessee,
         } => {
-            import_template(
-                &mut client,
-                images,
-                name,
-                systemd,
-                hypervisor,
-                kernel,
+            let request = api::BuildTemplateRequest {
+                is_systemd: systemd,
+                hypervisor: hypervisor.unwrap_or_default(),
+                kernel: kernel.unwrap_or_default(),
                 display,
-                cpu_baseline == CpuBaselineChoice::Host,
-            )
-            .await?
+                is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
+                registry_secrets,
+                lessee: lessee.unwrap_or_default(),
+                ..Default::default()
+            };
+            import_template(&mut client, images, name, request).await?
         }
         Command::Commit {
             sandbox,
@@ -3338,14 +3395,12 @@ async fn main() -> anyhow::Result<()> {
             allowed_sandboxes,
             allowed_tags,
             is_product_key,
+            is_registry_credential,
+            lessee,
         }) => {
             let value = match value {
                 Some(value) => value,
-                None => {
-                    let mut buf = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
-                    buf.trim_end_matches(['\r', '\n']).to_string()
-                }
+                None => read_stdin_line()?,
             };
             client
                 .set_secret(api::SetSecretRequest {
@@ -3354,10 +3409,35 @@ async fn main() -> anyhow::Result<()> {
                     allowed_sandboxes,
                     allowed_tags,
                     is_product_key,
-                    ..Default::default()
+                    is_registry_credential,
+                    lessee: lessee.unwrap_or_default(),
                 })
                 .await?;
             println!("stored {name}");
+        }
+        Command::Secret(SecretCommand::SetRegistry {
+            name,
+            registry,
+            username,
+            is_password_stdin: _,
+            lessee,
+        }) => {
+            let password = read_stdin_line()?;
+            let value = serde_json::json!({
+                "registry": registry,
+                "username": username,
+                "password": password,
+            });
+            client
+                .set_secret(api::SetSecretRequest {
+                    name: name.clone(),
+                    value: value.to_string(),
+                    is_registry_credential: true,
+                    lessee: lessee.unwrap_or_default(),
+                    ..Default::default()
+                })
+                .await?;
+            println!("stored {name} for {registry}");
         }
         Command::Secret(SecretCommand::Ls) => {
             let listed = client
@@ -3365,18 +3445,25 @@ async fn main() -> anyhow::Result<()> {
                 .await?
                 .into_inner();
             for secret in listed.secrets {
-                let scope: Vec<String> = secret
-                    .allowed_sandboxes
-                    .iter()
-                    .map(|entry| format!("sandbox={entry}"))
-                    .chain(
-                        secret
-                            .allowed_tags
-                            .iter()
-                            .map(|entry| format!("tag:{entry}")),
-                    )
-                    .chain(secret.is_product_key.then(|| "product-key".to_string()))
-                    .collect();
+                let scope: Vec<String> =
+                    secret
+                        .allowed_sandboxes
+                        .iter()
+                        .map(|entry| format!("sandbox={entry}"))
+                        .chain(
+                            secret
+                                .allowed_tags
+                                .iter()
+                                .map(|entry| format!("tag:{entry}")),
+                        )
+                        .chain(secret.is_product_key.then(|| "product-key".to_string()))
+                        .chain(secret.is_registry_credential.then(
+                            || match secret.lessee.as_str() {
+                                "" => "registry".to_string(),
+                                lessee => format!("registry,lessee={lessee}"),
+                            },
+                        ))
+                        .collect();
                 if scope.is_empty() {
                     println!("{}", secret.name);
                 } else {
@@ -3874,22 +3961,25 @@ async fn main() -> anyhow::Result<()> {
             kernel,
             display,
             cpu_baseline,
+            registry_secrets,
+            lessee,
         }) => {
-            import_template(
-                &mut client,
-                images,
-                name,
-                systemd,
-                hypervisor,
-                kernel,
+            let request = api::BuildTemplateRequest {
+                is_systemd: systemd,
+                hypervisor: hypervisor.unwrap_or_default(),
+                kernel: kernel.unwrap_or_default(),
                 display,
-                cpu_baseline == CpuBaselineChoice::Host,
-            )
-            .await?
+                is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
+                registry_secrets,
+                lessee: lessee.unwrap_or_default(),
+                ..Default::default()
+            };
+            import_template(&mut client, images, name, request).await?
         }
         Command::Templates(TemplatesCommand::Build {
             name,
             from,
+            from_image,
             from_ipsw,
             steps,
             hypervisor,
@@ -3902,9 +3992,12 @@ async fn main() -> anyhow::Result<()> {
             lessee,
             node_labels,
             cpu_baseline,
+            registry_secrets,
         }) => {
             let request = api::BuildTemplateRequest {
                 name,
+                from_image: from_image.unwrap_or_default(),
+                registry_secrets,
                 is_host_cpu: cpu_baseline == CpuBaselineChoice::Host,
                 lessee: lessee.unwrap_or_default(),
                 node_labels: parse_pairs("--node-label", &node_labels)?,
@@ -6498,19 +6591,13 @@ fn print_baselines(resp: &api::ListCpuBaselinesResponse, is_json: bool) -> anyho
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Imports `images` as `name`, with the rest of the build in `request`.
 async fn import_template(
     client: &mut Client,
     images: Vec<String>,
     name: Option<String>,
-    is_systemd: bool,
-    hypervisor: Option<String>,
-    kernel: Option<String>,
-    display: Option<common::Display>,
-    is_host_cpu: bool,
+    request: api::BuildTemplateRequest,
 ) -> anyhow::Result<()> {
-    let hypervisor = hypervisor.unwrap_or_default();
-    let kernel = kernel.unwrap_or_default();
     // One image converts as it is; several are a kit set, which the node
     // names after its digests unless told otherwise.
     let image = images.join(" + ");
@@ -6518,22 +6605,12 @@ async fn import_template(
         Ok([from_image]) => api::BuildTemplateRequest {
             name: name.unwrap_or_else(|| template_name_for(&from_image)),
             from_image,
-            is_systemd,
-            hypervisor,
-            kernel,
-            display,
-            is_host_cpu,
-            ..Default::default()
+            ..request
         },
         Err(kits) => api::BuildTemplateRequest {
             name: name.unwrap_or_default(),
             kits,
-            is_systemd,
-            hypervisor,
-            kernel,
-            display,
-            is_host_cpu,
-            ..Default::default()
+            ..request
         },
     };
     let mut stream = client.build_template(request).await?.into_inner();
@@ -6555,6 +6632,13 @@ async fn import_template(
         }
     }
     Ok(())
+}
+
+/// One line from stdin, without its line ending.
+fn read_stdin_line() -> anyhow::Result<String> {
+    let mut buf = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+    Ok(buf.trim_end_matches(['\r', '\n']).to_string())
 }
 
 async fn build_template(
