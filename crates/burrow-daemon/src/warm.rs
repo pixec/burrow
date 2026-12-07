@@ -287,7 +287,7 @@ impl Shape {
     /// The directory a snapshot of this machine under `hypervisor` is kept
     /// in. The disk is left out: a create asking for a larger one restores
     /// the snapshot and grows it.
-    fn dir_name(self, hypervisor: Hypervisor) -> String {
+    pub(crate) fn dir_name(self, hypervisor: Hypervisor) -> String {
         match self.max_mem_mib > self.mem_mib {
             true => format!(
                 "{hypervisor}-{}x{}-{}",
@@ -344,23 +344,17 @@ pub async fn resolve_disk(
 /// or `2x2048x30720`.
 pub fn parse_shape(text: &str) -> Result<Shape, String> {
     let mut parts = text.split('x');
-    let vcpus = parts
-        .next()
-        .filter(|part| !part.is_empty())
-        .ok_or_else(|| format!("{text:?} is not VCPUSxMEM_MIB[xDISK_MIB], e.g. 2x2048"))?;
-    let mem_mib = parts
-        .next()
-        .ok_or_else(|| format!("{text:?} is not VCPUSxMEM_MIB[xDISK_MIB], e.g. 2x2048"))?;
-    let disk_mib = match parts.next() {
-        Some(disk) => {
-            if parts.next().is_some() {
-                return Err(format!(
-                    "{text:?} is not VCPUSxMEM_MIB[xDISK_MIB], e.g. 2x2048 or 2x2048x30720"
-                ));
-            }
-            disk.parse()
-                .map_err(|_| format!("{text:?}: {disk:?} is not MiB of disk"))?
-        }
+    let (Some(vcpus), Some(mem_mib), disk, None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(format!(
+            "{text:?} is not VCPUSxMEM_MIB[xDISK_MIB], e.g. 2x2048 or 2x2048x30720"
+        ));
+    };
+    let disk_mib = match disk {
+        Some(disk) => disk
+            .parse()
+            .map_err(|_| format!("{text:?}: {disk:?} is not MiB of disk"))?,
         None => 0,
     };
     Ok(Shape {
