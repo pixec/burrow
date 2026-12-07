@@ -67,10 +67,8 @@ impl CpuTemplate {
     }
 
     /// Hides VMX (CPUID 1, ECX bit 5) and SVM (CPUID 0x80000001, ECX bit
-    /// 2). Firecracker passes on whichever the host's KVM offers, but saves
-    /// no nested state in a snapshot, so a guest that ran a VM of its own
-    /// restores into a triple fault. Each bit is reserved on the other
-    /// vendor's CPUs, so both are cleared on either.
+    /// 2), which Firecracker passes on from the host's KVM. Each bit is
+    /// reserved on the other vendor's CPUs, so both are cleared on either.
     pub fn hide_virtualization(&mut self) -> &mut Self {
         self.clear(0x1, 0, Register::Ecx, 1 << 5)
             .clear(0x8000_0001, 0, Register::Ecx, 1 << 2)

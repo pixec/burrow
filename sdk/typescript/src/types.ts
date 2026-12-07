@@ -251,7 +251,7 @@ export interface ResourceOptions {
    */
   maxMemoryMib?: number;
   /**
-   * Give the guest a /dev/kvm of its own (Cloud Hypervisor on x86_64, on a
+   * Give the guest a /dev/kvm of its own (x86_64 only, on a
    * node with nested virtualization). Fixed at create; always boots cold.
    */
   nestedVirt?: boolean;

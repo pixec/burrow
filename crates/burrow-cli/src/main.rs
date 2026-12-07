@@ -1226,8 +1226,8 @@ struct CreateFlags {
     /// Show the guest the host's virtualization extensions: a Linux guest gets
     /// a /dev/kvm of its own, to run QEMU, Firecracker or the Android emulator
     /// inside, and a Windows guest can run Hyper-V once its Hyper-V role is
-    /// installed. Cloud Hypervisor templates on x86_64 nodes with nested
-    /// virtualization only; a Linux template's kernel must have KVM built in.
+    /// installed. x86_64 nodes with nested virtualization only; a Linux
+    /// template's kernel must have KVM built in.
     /// The sandbox always boots cold.
     #[arg(long = "nested-virt")]
     is_nested_virt_enabled: bool,

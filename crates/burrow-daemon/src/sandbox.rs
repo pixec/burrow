@@ -4720,15 +4720,15 @@ impl SandboxManager {
         }
         if !hypervisor.capabilities().is_nested_virt_supported {
             return Err(Status::failed_precondition(format!(
-                "{hypervisor} on {} cannot give a guest nested virtualization; it needs Cloud \
-                 Hypervisor on x86_64",
+                "{hypervisor} on {} cannot give a guest nested virtualization; it needs an \
+                 x86_64 node",
                 std::env::consts::ARCH
             )));
         }
         if !self.config.is_nested_virt_supported {
             return Err(Status::failed_precondition(
                 "this node cannot give a guest nested virtualization: its KVM has nesting off \
-                 (kvm_amd or kvm_intel nested=1) or it runs no Cloud Hypervisor",
+                 (kvm_amd or kvm_intel nested=1)",
             ));
         }
         Ok(())
@@ -16881,8 +16881,8 @@ pub(crate) mod tests {
     }
 
     /// A manager whose data directory is its own, for recovery tests.
-    /// Firecracker never shows a guest SVM or VMX, and Cloud Hypervisor can
-    /// only where the node's KVM nests.
+    /// Firecracker and Cloud Hypervisor show a guest SVM or VMX only on
+    /// x86_64, where the node's KVM nests.
     #[tokio::test]
     async fn nested_virtualization_is_refused_where_it_cannot_be_given() {
         let mut manager = manager().await;
@@ -16890,27 +16890,27 @@ pub(crate) mod tests {
             is_nested_virt_enabled: true,
             ..Default::default()
         };
-        assert!(
-            manager
-                .require_nested_virt(Hypervisor::CloudHypervisor, &Default::default())
-                .is_ok()
-        );
-        let err = manager
-            .require_nested_virt(Hypervisor::Firecracker, &nested)
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-        assert!(err.message().contains("needs Cloud Hypervisor on x86_64"));
-        let err = manager
-            .require_nested_virt(Hypervisor::CloudHypervisor, &nested)
-            .unwrap_err();
         let why = match cfg!(target_arch = "x86_64") {
             true => "nesting off",
-            false => "needs Cloud Hypervisor on x86_64",
+            false => "needs an x86_64 node",
         };
-        assert!(err.message().contains(why), "{}", err.message());
+        for hypervisor in [Hypervisor::Firecracker, Hypervisor::CloudHypervisor] {
+            assert!(
+                manager
+                    .require_nested_virt(hypervisor, &Default::default())
+                    .is_ok()
+            );
+            let err = manager
+                .require_nested_virt(hypervisor, &nested)
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+            assert!(err.message().contains(why), "{}", err.message());
+        }
         manager.config.is_nested_virt_supported = true;
-        let supported = manager.require_nested_virt(Hypervisor::CloudHypervisor, &nested);
-        assert_eq!(supported.is_ok(), cfg!(target_arch = "x86_64"));
+        for hypervisor in [Hypervisor::Firecracker, Hypervisor::CloudHypervisor] {
+            let supported = manager.require_nested_virt(hypervisor, &nested);
+            assert_eq!(supported.is_ok(), cfg!(target_arch = "x86_64"));
+        }
     }
 
     /// Nested virtualization needs KVM in the template's own kernel, which

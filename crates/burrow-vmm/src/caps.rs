@@ -53,7 +53,8 @@ impl HypervisorExt for Hypervisor {
                 is_vcpu_hotplug_supported: false,
                 is_memory_hotplug_supported: true,
                 is_acpi_memory_hotplug_supported: false,
-                is_nested_virt_supported: false,
+                // Burrow's build saves and restores the nested state.
+                is_nested_virt_supported: cfg!(target_arch = "x86_64"),
                 // Burrow's display device, patched into the node's build.
                 is_display_supported: true,
             },
@@ -195,9 +196,9 @@ pub struct Capabilities {
     /// until the guest boots again.
     pub is_acpi_memory_hotplug_supported: bool,
     /// A guest can be shown the host's virtualization extensions and run
-    /// KVM itself ([`MachineSpec::is_nested_virt_enabled`]). Every Firecracker
-    /// guest has them masked out of its CPUID, as Firecracker snapshots no
-    /// nested state.
+    /// KVM itself ([`MachineSpec::is_nested_virt_enabled`]), and a snapshot
+    /// keeps the state of the VMs it runs. Every other guest has them masked
+    /// out of its CPUID.
     pub is_nested_virt_supported: bool,
     /// The guest can be given a display and input devices
     /// ([`crate::Devices::display`]), whose frames and input go through

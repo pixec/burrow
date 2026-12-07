@@ -76,8 +76,8 @@ message ResourcePolicy {
   double reserved_cpus = 10;
   // Shows the guest the host's virtualization extensions, so it has a
   // /dev/kvm and can run VMs of its own (QEMU, Firecracker, the Android
-  // emulator). Cloud Hypervisor on x86_64 only, placed only on nodes that
-  // report `is_nested_virt_supported`, and, for a kernel-booted Linux
+  // emulator). x86_64 only, placed only on nodes that report
+  // `is_nested_virt_supported`, and, for a kernel-booted Linux
   // template, only where its kernel has KVM built in
   // (`KernelCapabilities.is_kvm_built_in`); a firmware-booted Windows
   // template needs no kernel. Fixed at create and kept by snapshots. Such a sandbox always boots
@@ -983,8 +983,9 @@ message NodeInfo {
   // which a sandbox's `blkio_weight` needs. Placement passes over a node
   // without it for such a sandbox.
   bool is_io_weight_supported = 26;
-  // Whether the node runs Cloud Hypervisor on x86_64 with its KVM's nested
-  // virtualization on, which a sandbox's `is_nested_virt_enabled` needs.
+  // Whether the node runs Firecracker or Cloud Hypervisor on x86_64 with its
+  // KVM's nested virtualization on, which a sandbox's `is_nested_virt_enabled`
+  // needs.
   bool is_nested_virt_supported = 27;
   // Guest kernels a template can be built with here (`--kernel`), with what
   // each was found to have built in.

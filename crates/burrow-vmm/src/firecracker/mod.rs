@@ -280,7 +280,9 @@ impl MicroVm {
             .await?;
         if cfg!(target_arch = "x86_64") {
             let mut template = self.spec.cpu.template.clone();
-            template.hide_virtualization();
+            if !self.spec.is_nested_virt_enabled {
+                template.hide_virtualization();
+            }
             cpu_config::check(&template, crate::host_arch_capabilities())?;
             if let Some(cpu_config) = cpu_config::of(&template) {
                 self.api.set_cpu_config(&cpu_config).await?;
@@ -1035,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_virtualization_is_refused() {
+    fn nested_virtualization_is_given_on_x86_64_only() {
         let config = FirecrackerConfig {
             bin: "firecracker".into(),
             jail: None,
@@ -1048,10 +1050,13 @@ mod tests {
         let capabilities = vm.capabilities();
         assert!(capabilities.check(&vm, None).is_ok());
         vm.is_nested_virt_enabled = true;
-        assert!(matches!(
-            capabilities.check(&vm, None),
-            Err(crate::Error::Unsupported { .. })
-        ));
+        match cfg!(target_arch = "x86_64") {
+            true => assert!(capabilities.check(&vm, None).is_ok()),
+            false => assert!(matches!(
+                capabilities.check(&vm, None),
+                Err(crate::Error::Unsupported { .. })
+            )),
+        }
     }
 
     /// A warm-created sandbox shares its snapshot files with the template by
