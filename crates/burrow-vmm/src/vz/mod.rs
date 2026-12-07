@@ -20,9 +20,7 @@
 //! and nowhere else, so it can neither move to another node nor live in the
 //! object store.
 
-mod display;
 mod install;
-mod keys;
 mod process;
 mod vnc;
 
@@ -49,7 +47,7 @@ use objc2_virtualization::{
     VZVirtioSocketDeviceConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
     VZVirtualMachineState,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -327,7 +325,7 @@ pub struct VzVm {
     /// The service process the machine runs in, when it could be told apart.
     process: Option<process::Process>,
     /// The machine's display, served, for a machine with a display.
-    display: Option<display::Display>,
+    display: Option<crate::rfb::display::Display>,
 }
 
 impl VzVm {
@@ -406,9 +404,12 @@ impl VzVm {
             false => None,
         };
         let display = match spec.devices.display {
-            Some(display) => Some(display::Display::open(
-                OnQueue(machine.0.vm.get().clone()),
-                machine.0.queue.clone(),
+            Some(display) => Some(crate::rfb::display::Display::open(
+                Box::new(vnc::Source {
+                    server: vnc::Server::start(&machine.0.vm, &machine.0.queue)?,
+                    vm: OnQueue(machine.0.vm.get().clone()),
+                    queue: machine.0.queue.clone(),
+                }),
                 display,
                 &spec.workdir.join(crate::DISPLAY_UDS),
                 &spec.vm_id,
@@ -600,7 +601,7 @@ impl Machine {
     }
 
     async fn bridge(&self, mut host: UnixStream) -> Result<()> {
-        let port = read_connect(&mut host).await?;
+        let port = crate::vsock::read_connect(&mut host).await?;
         // A refused connect closes the socket without a reply, as the Linux
         // backends do when nothing in the guest listens.
         let mut guest = self.connect(port).await?;
@@ -828,24 +829,6 @@ pub(crate) fn write_machine_id(dir: &Path) -> Result<()> {
     let id = unsafe { VZMacMachineIdentifier::new().dataRepresentation() };
     std::fs::write(dir.join(crate::VZ_MACHINE_ID_FILE), id.to_vec())?;
     Ok(())
-}
-
-async fn read_connect(stream: &mut UnixStream) -> Result<u32> {
-    // Byte at a time: whatever follows the line belongs to the guest.
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    while line.len() < 64 {
-        stream.read_exact(&mut byte).await?;
-        if byte[0] == b'\n' {
-            let line = String::from_utf8_lossy(&line);
-            return line
-                .strip_prefix("CONNECT ")
-                .and_then(|port| port.trim().parse().ok())
-                .ok_or_else(|| invalid("expected CONNECT <port>"));
-        }
-        line.push(byte[0]);
-    }
-    Err(invalid("handshake line too long"))
 }
 
 fn dup(fd: i32) -> Result<OwnedFd> {

@@ -24,6 +24,8 @@ mod http;
 pub mod jail;
 mod machine;
 mod process;
+#[cfg(target_os = "macos")]
+mod rfb;
 mod snapfile;
 mod spec;
 mod vsock;

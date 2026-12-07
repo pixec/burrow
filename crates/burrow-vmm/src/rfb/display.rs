@@ -1,15 +1,14 @@
-//! A macOS guest's display, read through Virtualization.framework's own VNC
-//! server ([`super::vnc`]).
+//! A guest's display read through a VNC server: Virtualization.framework's
+//! own for a macOS guest, QEMU's for a guest under QEMU.
 //!
-//! Frames are served on the display socket ([`crate::DISPLAY_UDS`]) as a
-//! Linux guest's display device serves them, so the node reads every display
-//! one way. The server runs for the machine's life, but is asked for frames,
-//! and the frames compared and passed on, only while a client is connected
-//! to the socket, and a little longer in case another follows. Input
-//! arriving on the socket becomes RFB pointer and key events, and a new
-//! resolution reconfigures the machine's display, which the guest follows.
-//! None of it draws on the host's screen, so it works with the screen locked
-//! and needs no Screen Recording permission.
+//! Frames are served on the display socket ([`crate::DISPLAY_UDS`]) as Burrow's
+//! display device serves them, so the node reads every display one way. The
+//! server runs for the machine's life, but is asked for frames, and the
+//! frames compared and passed on, only while a client is connected to the
+//! socket, and a little longer in case another follows. Input arriving on the
+//! socket becomes RFB pointer and key events, and a new resolution is asked of
+//! the guest's display, which the guest follows. None of it draws on the
+//! host's screen.
 
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -25,15 +24,9 @@ use burrow_display::input::{
     REL_WHEEL, TABLET_MAX,
 };
 use burrow_display::wire::{self, Decoder, DeviceMessage, HostMessage};
-use dispatch2::{DispatchQueue, DispatchRetained};
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2_foundation::{NSError, NSSize};
-use objc2_virtualization::VZVirtualMachine;
 
-use super::vnc::{self, Piece};
-use super::{OnQueue, keys};
+use super::client::{self as vnc, Piece};
+use super::keys;
 use crate::DisplaySpec;
 use crate::error::Result;
 
@@ -59,31 +52,45 @@ const WHEEL_DOWN: u8 = 1 << 4;
 const WHEEL_LEFT: u8 = 1 << 5;
 const WHEEL_RIGHT: u8 = 1 << 6;
 
+/// Where a display's frames come from.
+pub(crate) trait Source: Send + Sync + 'static {
+    /// A new connection to the server.
+    fn connect(&self) -> std::io::Result<(vnc::Reader, vnc::Writer, (u32, u32))>;
+
+    /// Whether the server keeps the guest's frame only while some client is
+    /// connected, so one is held for the machine's life that asks for
+    /// nothing, lest a new capture start from a stand-in.
+    fn needs_keeper(&self) -> bool;
+
+    /// Asks the guest's display for a new resolution, through `writer`, the
+    /// capture's connection, where the server passes it on.
+    fn reconfigure(&self, size: (u32, u32), writer: &mut vnc::Writer);
+}
+
 /// The display of one running machine.
-pub(super) struct Display {
+pub(crate) struct Display {
     shared: Arc<Shared>,
     socket: PathBuf,
     accept: tokio::task::JoinHandle<()>,
 }
 
 impl Display {
-    /// Serves the display of `vm`, a machine on `queue`, on `socket`, at
-    /// `display`'s size until a client asks for another.
+    /// Serves the display `source` reads on `socket`, at `display`'s size
+    /// until a client asks for another.
     pub fn open(
-        vm: OnQueue<Retained<VZVirtualMachine>>,
-        queue: DispatchRetained<DispatchQueue>,
+        source: Box<dyn Source>,
         display: DisplaySpec,
         socket: &Path,
         vm_id: &str,
     ) -> Result<Self> {
-        let server = vnc::Server::start(&vm, &queue)?;
-        let (mut keeper, _, _) = vnc::connect(&server)?;
+        let keeper = match source.needs_keeper() {
+            true => Some(source.connect()?.0),
+            false => None,
+        };
         let shared = Arc::new(Shared {
             vm_id: vm_id.to_string(),
-            keeper: keeper.connection()?,
-            server,
-            vm,
-            queue,
+            keeper: keeper.as_ref().map(vnc::Reader::connection).transpose()?,
+            source,
             is_scroll_inverted: AtomicBool::new(true),
             generation: AtomicU64::new(0),
             state: Mutex::new(State {
@@ -96,9 +103,11 @@ impl Display {
                 last_key: Instant::now(),
             }),
         });
-        std::thread::Builder::new()
-            .name("vz-display-keeper".into())
-            .spawn(move || while keeper.next(|_| {}).is_ok() {})?;
+        if let Some(mut keeper) = keeper {
+            std::thread::Builder::new()
+                .name("display-keeper".into())
+                .spawn(move || while keeper.next(|_| {}).is_ok() {})?;
+        }
         let _ = std::fs::remove_file(socket);
         let listener = tokio::net::UnixListener::bind(socket)?;
         let accept = {
@@ -136,7 +145,9 @@ impl Display {
 impl Drop for Display {
     fn drop(&mut self) {
         self.accept.abort();
-        let _ = self.shared.keeper.shutdown(std::net::Shutdown::Both);
+        if let Some(keeper) = &self.shared.keeper {
+            let _ = keeper.shutdown(std::net::Shutdown::Both);
+        }
         let mut state = self.shared.state.lock().unwrap();
         if let Some(client) = state.client.take() {
             let _ = client.stream.shutdown(std::net::Shutdown::Both);
@@ -149,13 +160,10 @@ impl Drop for Display {
 
 struct Shared {
     vm_id: String,
-    /// A connection held for the machine's life, which asks for nothing:
-    /// the server keeps the guest's frame only while a client is connected,
-    /// and a server the guest's frame has not reached shows a stand-in.
-    keeper: std::net::TcpStream,
-    server: vnc::Server,
-    vm: OnQueue<Retained<VZVirtualMachine>>,
-    queue: DispatchRetained<DispatchQueue>,
+    /// A connection held for the machine's life, which asks for nothing,
+    /// where [`Source::needs_keeper`].
+    keeper: Option<vnc::Stream>,
+    source: Box<dyn Source>,
     /// Whether the guest turns the wheel around, as macOS's natural
     /// scrolling does, which is on unless the guest's user turned it off.
     is_scroll_inverted: AtomicBool,
@@ -192,7 +200,7 @@ struct Capture {
     /// than the guest was offered may be the server's stand-in, and is
     /// waited past for a while.
     is_ready: bool,
-    connection: std::net::TcpStream,
+    connection: vnc::Stream,
 }
 
 impl Drop for Capture {
@@ -241,7 +249,7 @@ impl Shared {
         };
         let shared = Arc::clone(self);
         std::thread::Builder::new()
-            .name("vz-display-client".into())
+            .name("display-client".into())
             .spawn(move || {
                 if let Err(err) = shared.serve(reader, id) {
                     tracing::debug!(vm_id = shared.vm_id, %err, "display client left");
@@ -276,8 +284,12 @@ impl Shared {
                     HostMessage::Unsubscribe => self.subscribe(id, false),
                     HostMessage::Resize { width, height } => {
                         if burrow_display::is_valid_mode(width, height) {
-                            self.state.lock().unwrap().size = (width, height);
-                            self.reconfigure((width, height));
+                            let mut state = self.state.lock().unwrap();
+                            state.size = (width, height);
+                            if let Some(capture) = state.capture.as_mut() {
+                                self.source
+                                    .reconfigure((width, height), &mut capture.writer);
+                            }
                         }
                     }
                     HostMessage::Input(events) => self.input(&events),
@@ -306,35 +318,10 @@ impl Shared {
         }
     }
 
-    /// Asks the machine's display for a new resolution, which the guest
-    /// adopts.
-    fn reconfigure(&self, (width, height): (u32, u32)) {
-        let vm = OnQueue(self.vm.get().clone());
-        let vm_id = self.vm_id.clone();
-        self.queue.exec_async(move || unsafe {
-            let devices: Retained<AnyObject> = msg_send![&**vm.get(), graphicsDevices];
-            let Some(device): Option<Retained<AnyObject>> = msg_send![&devices, firstObject]
-            else {
-                return;
-            };
-            let displays: Retained<AnyObject> = msg_send![&device, displays];
-            let Some(display): Option<Retained<AnyObject>> = msg_send![&displays, firstObject]
-            else {
-                return;
-            };
-            let size = NSSize::new(f64::from(width), f64::from(height));
-            let done: std::result::Result<(), Retained<NSError>> =
-                msg_send![&display, reconfigureWithSizeInPixels: size, error: _];
-            if let Err(err) = done {
-                tracing::warn!(vm_id, err = %err.localizedDescription(), width, height, "the guest's display was not resized");
-            }
-        });
-    }
-
     /// Connects for frames, asks for the whole of one, and reads them on a
     /// thread of its own until the capture is dropped.
     fn start_capture(self: &Arc<Self>, state: &mut State) -> std::io::Result<()> {
-        let (reader, mut writer, size) = vnc::connect(&self.server)?;
+        let (reader, mut writer, size) = self.source.connect()?;
         writer.request(false, size)?;
         state.capture = Some(Capture {
             writer,
@@ -346,7 +333,7 @@ impl Shared {
         tracing::debug!(vm_id = self.vm_id, "display capture started");
         let shared = Arc::clone(self);
         std::thread::Builder::new()
-            .name("vz-display-capture".into())
+            .name("display-capture".into())
             .spawn(move || {
                 if let Err(err) = shared.capture(reader) {
                     tracing::debug!(vm_id = shared.vm_id, %err, "display capture ended");
@@ -425,7 +412,7 @@ impl Shared {
                 capture.is_ready = true;
                 is_new = true;
                 if capture.size != wanted {
-                    self.reconfigure(wanted);
+                    self.source.reconfigure(wanted, &mut capture.writer);
                 }
             }
             if !is_update && !is_new {
@@ -455,7 +442,7 @@ impl Shared {
         let generation = self.generation.load(Ordering::Acquire);
         let shared = Arc::clone(self);
         let _ = std::thread::Builder::new()
-            .name("vz-display-linger".into())
+            .name("display-linger".into())
             .spawn(move || {
                 std::thread::sleep(LINGER);
                 if shared.generation.load(Ordering::Acquire) != generation {
@@ -583,29 +570,8 @@ unsafe impl Send for Shm {}
 
 impl Shm {
     fn new(width: u32, height: u32) -> std::io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         let len = width as usize * height as usize * 4;
-        // macOS shared memory names are at most 31 bytes.
-        let name = std::ffi::CString::new(format!(
-            "/burrow.{}.{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ))
-        .expect("no NUL");
-        // SAFETY: plain calls on a name we own; the object is unlinked at
-        // once, so only descriptors keep it.
-        let fd = unsafe {
-            let raw = libc::shm_open(
-                name.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-                0o600,
-            );
-            if raw < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            libc::shm_unlink(name.as_ptr());
-            OwnedFd::from_raw_fd(raw)
-        };
+        let fd = shared_memory()?;
         // SAFETY: sizing and mapping a descriptor we own; checked below.
         let ptr = unsafe {
             if libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) < 0 {
@@ -698,6 +664,44 @@ impl Shm {
         burrow_display::fdpass::send(stream, &wire::encode(&mode), Some(self.fd.as_fd()))?;
         let whole = Rect::new(0, 0, self.mode.width, self.mode.height);
         send(stream, &DeviceMessage::Damage(vec![whole]))
+    }
+}
+
+/// Memory a client can map, reached only through its descriptor.
+#[cfg(target_os = "linux")]
+fn shared_memory() -> std::io::Result<OwnedFd> {
+    // SAFETY: the name is NUL-terminated and the flags are memfd_create's.
+    let raw = unsafe { libc::memfd_create(c"burrow-frame".as_ptr(), libc::MFD_CLOEXEC) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: memfd_create returned a descriptor this process owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn shared_memory() -> std::io::Result<OwnedFd> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // macOS shared memory names are at most 31 bytes.
+    let name = std::ffi::CString::new(format!(
+        "/burrow.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+    .expect("no NUL");
+    // SAFETY: plain calls on a name we own; the object is unlinked at
+    // once, so only descriptors keep it.
+    unsafe {
+        let raw = libc::shm_open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        );
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        libc::shm_unlink(name.as_ptr());
+        Ok(OwnedFd::from_raw_fd(raw))
     }
 }
 

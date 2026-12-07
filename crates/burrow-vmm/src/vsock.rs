@@ -128,6 +128,30 @@ async fn handshake(uds_path: &Path, port: u32) -> Result<UnixStream> {
     Ok(stream)
 }
 
+/// Reads the `CONNECT <port>` line a host side opens with, for a backend
+/// that serves the handshake itself.
+pub(crate) async fn read_connect(stream: &mut UnixStream) -> Result<u32> {
+    // Byte at a time: whatever follows the line belongs to the guest.
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() < MAX_HANDSHAKE_LEN {
+        stream.read_exact(&mut byte).await?;
+        if byte[0] == b'\n' {
+            let line = String::from_utf8_lossy(&line);
+            return line
+                .strip_prefix("CONNECT ")
+                .and_then(|port| port.trim().parse().ok())
+                .ok_or_else(|| invalid("expected CONNECT <port>"));
+        }
+        line.push(byte[0]);
+    }
+    Err(invalid("handshake line too long"))
+}
+
+fn invalid(what: &str) -> Error {
+    Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, what))
+}
+
 /// Uses up the host ports the snapshotted VMM handed out, from the VMM's
 /// `first` up to `last`, so no new connection is given one of them.
 ///
