@@ -78,6 +78,7 @@ def build_template(
     systemd: bool = False,
     lessee: str = "",
     node_labels: Optional[Dict[str, str]] = None,
+    registry_secrets: Optional[List[str]] = None,
     on_build_logs: Optional[Callable[[BuildLogEvent], Any]] = None,
     timeout: float = 30 * 60.0,
 ) -> BuiltTemplate:
@@ -131,6 +132,9 @@ def build_template(
         # Labels the node running the build must carry, all of them. The
         # template it makes is not bound to them.
         node_labels=node_labels or {},
+        # Secrets holding registry credentials, one per registry, for the
+        # image pulls: the builder's own and any given here.
+        registry_secrets=list(dict.fromkeys(template._registry_secrets + (registry_secrets or []))),
     )
     result: Optional[BuiltTemplate] = None
     # Builds install packages; minutes, not seconds.
@@ -209,12 +213,14 @@ class TemplateBuilder:
         self._tpm = False
         self._display: Optional[Tuple[int, int]] = None
         self._steps: List[str] = []
+        self._registry_secrets: List[str] = []
 
     def from_template(self, name: str) -> "TemplateBuilder":
         """Sets the burrow template to start from. A build needs a base: this,
         `from_image`, `from_ipsw` or `from_disk`."""
         self._base = name
         self._image = ""
+        self._registry_secrets = []
         self._ipsw = ""
         self._disk = ""
         return self
@@ -240,6 +246,7 @@ class TemplateBuilder:
         self._tpm = tpm
         self._display = display
         self._image = ""
+        self._registry_secrets = []
         self._ipsw = ""
         return self
 
@@ -252,9 +259,12 @@ class TemplateBuilder:
         """
         self._ipsw = source
         self._image = ""
+        self._registry_secrets = []
         return self
 
-    def from_image(self, reference: str) -> "TemplateBuilder":
+    def from_image(
+        self, reference: str, *, registry_secret: Optional[str] = None
+    ) -> "TemplateBuilder":
         """Starts from an OCI image, e.g. `"python:3.12-slim"` or
         `"ghcr.io/org/tool@sha256:..."`.
 
@@ -262,8 +272,13 @@ class TemplateBuilder:
         as init, so the image's environment and working directory carry over
         but nothing belonging to a container runtime (entrypoint, user, signal
         handling) does.
+
+        `registry_secret` names a secret holding credentials for the image's
+        registry, stored with `Burrow.set_registry_secret` for the build's
+        lessee.
         """
         self._image = reference
+        self._registry_secrets = [registry_secret] if registry_secret else []
         self._ipsw = ""
         return self
 

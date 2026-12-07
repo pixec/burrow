@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -357,13 +358,18 @@ class Templates:
         systemd: bool = False,
         lessee: str = "",
         node_labels: Optional[Dict[str, str]] = None,
+        registry_secrets: Optional[List[str]] = None,
         on_build_logs: Optional[Callable[[BuildLogEvent], Any]] = None,
         timeout: float = 30 * 60.0,
     ) -> BuiltTemplate:
         """Builds a template and publishes it under `name`. `lessee` runs the
         build on a node leased to that lessee, which a macOS build needs, and
         `node_labels` on a node carrying every one of those labels. The
-        template is not bound to the build's labels."""
+        template is not bound to the build's labels.
+
+        `registry_secrets` names secrets holding registry credentials, one per
+        registry, which the build's image pulls use. Each must be stored for
+        the build's `lessee`."""
         return build_template(
             self._transport,
             template,
@@ -377,6 +383,7 @@ class Templates:
             systemd=systemd,
             lessee=lessee,
             node_labels=node_labels,
+            registry_secrets=registry_secrets,
             on_build_logs=on_build_logs,
             timeout=timeout,
         )
@@ -701,6 +708,8 @@ class Burrow:
         allowed_sandboxes: Optional[List[str]] = None,
         allowed_tags: Optional[List[str]] = None,
         product_key: bool = False,
+        registry_credential: bool = False,
+        lessee: str = "",
     ) -> None:
         """Stores a credential that Sandbox Kits ask for by service name. The
         orchestrator keeps it sealed, and the egress proxy on the sandbox's
@@ -714,7 +723,13 @@ class Burrow:
 
         `product_key` marks a Windows product key, which a create may name as
         its `product_key_secret`. It is handed to the guest, so anyone who can
-        create a sandbox it is scoped to can read it there."""
+        create a sandbox it is scoped to can read it there.
+
+        `registry_credential` marks credentials for one container registry,
+        which only builds of `lessee` may name in `registry_secrets`. The
+        value is a Docker config with one `auths` entry, or
+        `{"registry": ..., "username": ..., "password": ...}`; see
+        `set_registry_secret`."""
         self._transport.unary(
             "SetSecret",
             api_pb2.SetSecretRequest(
@@ -723,7 +738,22 @@ class Burrow:
                 allowed_sandboxes=list(allowed_sandboxes or []),
                 allowed_tags=list(allowed_tags or []),
                 is_product_key=product_key,
+                is_registry_credential=registry_credential,
+                lessee=lessee,
             ),
+        )
+
+    def set_registry_secret(
+        self, name: str, registry: str, username: str, password: str, *, lessee: str = ""
+    ) -> None:
+        """Stores a registry's username and password or token as a registry
+        credential, for builds of `lessee` to pull with. `registry` is the
+        host, e.g. `ghcr.io`. Empty `lessee` admits only builds with none."""
+        self.set_secret(
+            name,
+            json.dumps({"registry": registry, "username": username, "password": password}),
+            registry_credential=True,
+            lessee=lessee,
         )
 
     def list_secrets(self) -> List[SecretInfo]:
@@ -735,6 +765,8 @@ class Burrow:
                 allowed_sandboxes=list(secret.allowed_sandboxes),
                 allowed_tags=list(secret.allowed_tags),
                 product_key=secret.is_product_key,
+                registry_credential=secret.is_registry_credential,
+                lessee=secret.lessee,
             )
             for secret in res.secrets
         ]

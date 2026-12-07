@@ -5,6 +5,7 @@ import { test } from "node:test";
 
 import { toSandboxInfo } from "../dist/sandbox.js";
 import { TemplateBuilder, toTemplateInfo } from "../dist/template.js";
+import { fakeBurrow } from "./helpers.mjs";
 
 const digest = `sha256:${"ab".repeat(32)}`;
 
@@ -47,4 +48,32 @@ test("a build asks for the labels its node must carry", () => {
   const builder = new TemplateBuilder().fromTemplate("node").runCmd("npm ci");
   assert.deepEqual(builder.toRequest("app", { nodeLabels: { role: "build" } }).nodeLabels, { role: "build" });
   assert.deepEqual(builder.toRequest("app", {}).nodeLabels, {});
+});
+
+test("a build names its registry secrets once each", () => {
+  const builder = new TemplateBuilder().fromImage("ghcr.io/acme/app:1", { registrySecret: "ghcr" });
+  const request = builder.toRequest("app", { lessee: "acme", registrySecrets: ["ghcr", "quay"] });
+  assert.deepEqual(request.registrySecrets, ["ghcr", "quay"]);
+  assert.equal(request.lessee, "acme");
+  assert.deepEqual(builder.fromTemplate("base").toRequest("app", {}).registrySecrets, []);
+});
+
+test("a registry secret is stored as a registry credential", async () => {
+  const calls = [];
+  const burrow = fakeBurrow({
+    unary: async (method, request) => {
+      calls.push([method, request]);
+      return {};
+    },
+  });
+  await burrow.setRegistrySecret(
+    "ghcr",
+    { registry: "ghcr.io", username: "bot", password: "tok" },
+    { lessee: "acme" },
+  );
+  const [method, request] = calls[0];
+  assert.equal(method, "SetSecret");
+  assert.equal(request.isRegistryCredential, true);
+  assert.equal(request.lessee, "acme");
+  assert.deepEqual(JSON.parse(request.value), { registry: "ghcr.io", username: "bot", password: "tok" });
 });

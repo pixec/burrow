@@ -194,6 +194,9 @@ class SecretInfo:
     allowed_tags: List[str] = field(default_factory=list)
     # A Windows product key, which a create may hand to a guest.
     product_key: bool = False
+    # Registry credentials, which only builds of `lessee` may use.
+    registry_credential: bool = False
+    lessee: str = ""
 
 
 @dataclass

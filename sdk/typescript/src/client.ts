@@ -690,9 +690,33 @@ export class Burrow {
         allowedSandboxes: scope.sandboxes ?? [],
         allowedTags: scope.tags ?? [],
         isProductKey: scope.productKey ?? false,
+        isRegistryCredential: scope.registryCredential ?? false,
+        lessee: scope.lessee ?? "",
       },
       scope.timeoutMs,
       scope.signal,
+    );
+  }
+
+  /**
+   * Stores a registry's username and password or token as a registry
+   * credential, for builds of `lessee` to name in `registrySecrets`.
+   * `registry` is the host, e.g. `ghcr.io`. Omitted, `lessee` admits only
+   * builds with none.
+   */
+  async setRegistrySecret(
+    name: string,
+    credential: { registry: string; username: string; password: string },
+    options: { lessee?: string } & CallOptions = {},
+  ): Promise<void> {
+    await this.setSecret(
+      name,
+      JSON.stringify({
+        registry: credential.registry,
+        username: credential.username,
+        password: credential.password,
+      }),
+      { ...options, registryCredential: true },
     );
   }
 
@@ -710,6 +734,8 @@ export class Burrow {
         sandboxes: [...(secret.allowedSandboxes ?? [])],
         tags: [...(secret.allowedTags ?? [])],
         productKey: secret.isProductKey ?? false,
+        registryCredential: secret.isRegistryCredential ?? false,
+        lessee: secret.lessee ?? "",
       },
     }));
   }

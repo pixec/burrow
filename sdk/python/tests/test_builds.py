@@ -82,3 +82,38 @@ def test_a_build_asks_for_the_labels_its_node_must_carry():
     unlabelled = Recorder()
     build_template(unlabelled, TemplateBuilder().from_template("node"), "app")
     assert dict(unlabelled.requests[0].node_labels) == {}
+
+
+def test_a_build_names_its_registry_secrets_once_each():
+    recorder = Recorder()
+    builder = TemplateBuilder().from_image("ghcr.io/acme/app:1", registry_secret="ghcr")
+    build_template(recorder, builder, "app", lessee="acme", registry_secrets=["ghcr", "quay"])
+    request = recorder.requests[0]
+    assert list(request.registry_secrets) == ["ghcr", "quay"]
+    assert request.lessee == "acme"
+    rebased = Recorder()
+    build_template(rebased, builder.from_template("base"), "app")
+    assert list(rebased.requests[0].registry_secrets) == []
+
+
+class Unary:
+    def __init__(self):
+        self.requests = []
+
+    def unary(self, method, request, *args, **kwargs):
+        self.requests.append((method, request))
+        return api_pb2.SetSecretResponse()
+
+
+def test_a_registry_secret_is_stored_as_a_registry_credential():
+    import json
+
+    from burrow import Burrow
+
+    burrow = Burrow.__new__(Burrow)
+    burrow._transport = Unary()
+    burrow.set_registry_secret("ghcr", "ghcr.io", "bot", "tok", lessee="acme")
+    method, request = burrow._transport.requests[0]
+    assert method == "SetSecret"
+    assert request.is_registry_credential and request.lessee == "acme"
+    assert json.loads(request.value) == {"registry": "ghcr.io", "username": "bot", "password": "tok"}

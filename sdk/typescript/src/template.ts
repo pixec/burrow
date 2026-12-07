@@ -62,6 +62,12 @@ export interface BuildOptions extends CallOptions {
    * created from it is placed by its own labels.
    */
   nodeLabels?: Record<string, string>;
+  /**
+   * Secrets holding registry credentials, one per registry, for the build's
+   * image pulls, alongside the one given to {@link TemplateBuilder.fromImage}.
+   * Each must be stored for the build's `lessee`.
+   */
+  registrySecrets?: string[];
   /** Called for every build log line. */
   onBuildLogs?: (log: BuildLogEvent) => void;
 }
@@ -153,6 +159,7 @@ export class TemplateBuilder {
   private tpm = false;
   private display: DisplayResolution | undefined;
   private readonly steps: BuildStep[] = [];
+  private registrySecrets: string[] = [];
 
   /**
    * Sets the burrow template to start from. A build needs a base: this,
@@ -163,6 +170,7 @@ export class TemplateBuilder {
     this.image = "";
     this.ipsw = "";
     this.disk = "";
+    this.registrySecrets = [];
     return this;
   }
 
@@ -185,6 +193,7 @@ export class TemplateBuilder {
     this.display = options.display;
     this.image = "";
     this.ipsw = "";
+    this.registrySecrets = [];
     return this;
   }
 
@@ -197,6 +206,7 @@ export class TemplateBuilder {
   fromIpsw(source: string): this {
     this.ipsw = source;
     this.image = "";
+    this.registrySecrets = [];
     return this;
   }
 
@@ -208,10 +218,15 @@ export class TemplateBuilder {
    * init, so the image's environment and working directory carry over but
    * nothing belonging to a container runtime (entrypoint, user, signal
    * handling) does.
+   *
+   * `registrySecret` names a secret holding credentials for the image's
+   * registry, stored with {@link Burrow.setRegistrySecret} for the build's
+   * lessee.
    */
-  fromImage(reference: string): this {
+  fromImage(reference: string, options: { registrySecret?: string } = {}): this {
     this.image = reference;
     this.ipsw = "";
+    this.registrySecrets = options.registrySecret ? [options.registrySecret] : [];
     return this;
   }
 
@@ -309,6 +324,7 @@ export class TemplateBuilder {
       diskMib: options.diskMib ?? 0,
       lessee: options.lessee ?? "",
       nodeLabels: options.nodeLabels ?? {},
+      registrySecrets: [...new Set([...this.registrySecrets, ...(options.registrySecrets ?? [])])],
     };
   }
 }

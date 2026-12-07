@@ -116,6 +116,15 @@ export interface SecretScope {
    * can create a sandbox it is scoped to can read it there.
    */
   productKey?: boolean;
+  /**
+   * Credentials for one container registry, which only builds of `lessee`
+   * may name in `registrySecrets`. The value is a Docker config with one
+   * `auths` entry, or `{"registry", "username", "password"}`; no sandbox may
+   * use it, so it takes no `sandboxes` or `tags`.
+   */
+  registryCredential?: boolean;
+  /** For a registry credential: the lessee whose builds may use it. */
+  lessee?: string;
 }
 
 /** A stored secret's name and scope. The value is never returned. */
