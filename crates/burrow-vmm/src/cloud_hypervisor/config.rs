@@ -37,6 +37,13 @@ const MIB: u64 = 1024 * 1024;
 /// A Linux guest's disk has a queue per vCPU, each served by a VMM thread
 /// of its own, so I/O from several vCPUs is not serialised on one. The
 /// disk's limiter is one group across its queues.
+///
+/// `sparse` offers `VIRTIO_BLK_F_DISCARD` where the image's filesystem can
+/// punch holes, and leaves the image unallocated where the guest has not
+/// written: a discard punches the range out of the file, so blocks the guest
+/// frees go back to the host. A discard counts one operation against the
+/// limiter and no bytes. Punching a hole in a reflinked image releases only
+/// that file's share of the blocks.
 pub(crate) fn disk(
     drive: &crate::DriveSpec,
     guest_os: GuestOs,
@@ -49,6 +56,7 @@ pub(crate) fn disk(
         "readonly": drive.is_read_only,
         "direct": guest_os == GuestOs::Linux,
         "image_type": "Raw",
+        "sparse": true,
         // What a Windows guest finds a volume's disk by.
         "serial": drive.id,
     });
@@ -536,7 +544,8 @@ mod tests {
                     "path",
                     "rate_limiter_config",
                     "readonly",
-                    "serial"
+                    "serial",
+                    "sparse"
                 ]
             );
         }
@@ -550,7 +559,8 @@ mod tests {
         assert_eq!(hotplugged["serial"], "scratch");
         assert_eq!(hotplugged["direct"], true);
         assert_eq!(hotplugged["num_queues"], 2);
-        assert_eq!(hotplugged.as_object().unwrap().len(), 8);
+        assert_eq!(hotplugged["sparse"], true);
+        assert_eq!(hotplugged.as_object().unwrap().len(), 9);
     }
 
     /// A Linux guest finds its disks by order, so the order is the spec's; a
