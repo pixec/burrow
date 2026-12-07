@@ -117,6 +117,7 @@ pub async fn spawn(
         cwd,
         cgroup,
         [stdin_read, stdout_write, stderr_write],
+        &[],
     )
     .await?;
     Ok(Spawned {
@@ -136,10 +137,24 @@ pub async fn spawn_logged(
     cgroup: Option<&Path>,
     log: &Path,
 ) -> io::Result<Child> {
+    spawn_logged_keeping(program, args, cwd, cgroup, log, &[]).await
+}
+
+/// [`spawn_logged`], with `keep` left open in the child under the same
+/// numbers, for a program its arguments tell to use them.
+#[cfg(target_os = "linux")]
+pub async fn spawn_logged_keeping(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    cgroup: Option<&Path>,
+    log: &Path,
+    keep: &[std::os::fd::RawFd],
+) -> io::Result<Child> {
     let null = open_above_stdio(Path::new("/dev/null"), false)?;
     let log = above_stdio(crate::console::private_log(log)?.into())?;
     let log_err = log.try_clone()?;
-    start(program, args, cwd, cgroup, [null, log, log_err]).await
+    start(program, args, cwd, cgroup, [null, log, log_err], keep).await
 }
 
 /// Starts the child with `stdio` as its standard streams, and waits for it to
@@ -151,9 +166,10 @@ async fn start(
     cwd: &Path,
     cgroup: Option<&Path>,
     stdio: [OwnedFd; 3],
+    keep: &[std::os::fd::RawFd],
 ) -> io::Result<Child> {
     use tokio::io::AsyncReadExt as _;
-    let (child, status_read) = fork_exec(program, args, cwd, cgroup, stdio)?;
+    let (child, status_read) = fork_exec(program, args, cwd, cgroup, stdio, keep)?;
     let mut errno = Vec::new();
     tokio::net::unix::pipe::Receiver::from_owned_fd(status_read)?
         .read_to_end(&mut errno)
@@ -178,6 +194,7 @@ fn fork_exec(
     cwd: &Path,
     cgroup: Option<&Path>,
     stdio: [OwnedFd; 3],
+    keep: &[std::os::fd::RawFd],
 ) -> io::Result<(Child, OwnedFd)> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
@@ -255,6 +272,11 @@ fn fork_exec(
             }
             for (to, from) in stdio.iter().enumerate() {
                 if libc::dup2(from.as_raw_fd(), to as libc::c_int) < 0 {
+                    fail(status);
+                }
+            }
+            for &fd in keep {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                     fail(status);
                 }
             }
@@ -354,6 +376,19 @@ pub async fn spawn_logged(
         pid: child.id() as libc::pid_t,
         status: None,
     })
+}
+
+/// Only Linux hands a VMM descriptors, and only Linux runs one.
+#[cfg(not(target_os = "linux"))]
+pub async fn spawn_logged_keeping(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    cgroup: Option<&Path>,
+    log: &Path,
+    _keep: &[std::os::fd::RawFd],
+) -> io::Result<Child> {
+    spawn_logged(program, args, cwd, cgroup, log).await
 }
 
 impl Child {

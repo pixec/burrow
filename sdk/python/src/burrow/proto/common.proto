@@ -628,7 +628,7 @@ message Sandbox {
   // CPU is compatible; see `CpuFingerprint`.
   CpuFingerprint cpu = 37;
   // The hypervisor running it, its template's: "firecracker",
-  // "cloud-hypervisor" or "vz".
+  // "cloud-hypervisor", "qemu" or "vz".
   // Fixed for its life: snapshots, warm pools and moves stay within one.
   string hypervisor = 24;
   // "linux" or "windows", from its template.

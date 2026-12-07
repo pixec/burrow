@@ -12,13 +12,17 @@ pub enum Hypervisor {
     CloudHypervisor,
     /// Apple's Virtualization.framework, for macOS guests on a Mac node.
     Vz,
+    /// QEMU, driven over QMP: the broadest guest support, at the cost of
+    /// a larger VMM.
+    Qemu,
 }
 
 impl Hypervisor {
-    pub const ALL: [Hypervisor; 3] = [
+    pub const ALL: [Hypervisor; 4] = [
         Hypervisor::Firecracker,
         Hypervisor::CloudHypervisor,
         Hypervisor::Vz,
+        Hypervisor::Qemu,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -26,6 +30,7 @@ impl Hypervisor {
             Self::Firecracker => "firecracker",
             Self::CloudHypervisor => "cloud-hypervisor",
             Self::Vz => "vz",
+            Self::Qemu => "qemu",
         }
     }
 
@@ -70,6 +75,7 @@ impl Hypervisor {
         match self {
             Self::Firecracker => 64,
             Self::CloudHypervisor => 64,
+            Self::Qemu => 96,
             Self::Vz => 0,
         }
     }
@@ -82,7 +88,7 @@ impl Hypervisor {
     /// only a runaway VMM reaches.
     pub fn memory_ceiling_mib(self, guest_mib: u32, overhead_mib: u32) -> u32 {
         match self {
-            Self::Firecracker | Self::CloudHypervisor => {
+            Self::Firecracker | Self::CloudHypervisor | Self::Qemu => {
                 guest_mib + overhead_mib + guest_mib.div_ceil(1024) * PAGE_TABLE_MIB_PER_GIB
             }
             // No cgroup on a Mac node, and the framework's own footprint is

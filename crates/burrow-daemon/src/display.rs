@@ -889,6 +889,7 @@ fn find_socket(id: &str, data_dir: &Path, chroot_base: &Path) -> anyhow::Result<
     };
     [
         jail.chroot_for(burrow_vmm::Hypervisor::CloudHypervisor, id),
+        jail.chroot_for(burrow_vmm::Hypervisor::Qemu, id),
         jail.chroot_for(burrow_vmm::Hypervisor::Firecracker, id),
         data_dir.join("sandboxes").join(id),
     ]

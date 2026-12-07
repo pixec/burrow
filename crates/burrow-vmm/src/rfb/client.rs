@@ -9,6 +9,7 @@ use std::time::Duration;
 use burrow_display::Rect;
 
 const NO_AUTHENTICATION: u8 = 1;
+#[cfg(target_os = "macos")]
 const VNC_AUTHENTICATION: u8 = 2;
 const RAW: i32 = 0;
 const DESKTOP_SIZE: i32 = -223;
@@ -72,7 +73,9 @@ impl Write for Stream {
 pub(crate) enum Login {
     /// No authentication, for a server only this node can reach.
     Open,
-    /// VNC authentication with a password made for this node alone.
+    /// VNC authentication with a password made for this node alone, which
+    /// only a macOS guest's server asks for.
+    #[cfg(target_os = "macos")]
     Password([u8; 8]),
 }
 
@@ -125,6 +128,7 @@ pub(crate) fn connect(
             }
             stream.write_all(&[NO_AUTHENTICATION])?;
         }
+        #[cfg(target_os = "macos")]
         Login::Password(password) => {
             if !types.contains(&VNC_AUTHENTICATION) {
                 return Err(invalid("the VNC server offers no password authentication"));
@@ -313,12 +317,6 @@ fn respond(password: &[u8; 8], mut challenge: [u8; 16]) -> [u8; 16] {
     challenge
 }
 
-/// Only a macOS guest's server asks for a password.
-#[cfg(not(target_os = "macos"))]
-fn respond(_password: &[u8; 8], challenge: [u8; 16]) -> [u8; 16] {
-    challenge
-}
-
 fn read_u8(stream: &mut Stream) -> io::Result<u8> {
     let mut byte = [0u8];
     stream.read_exact(&mut byte)?;
@@ -377,9 +375,11 @@ mod tests {
             update.extend_from_slice(&[1, 0, 0, 0]);
             update.extend_from_slice(&[0u8; 16]);
             server.write_all(&update).unwrap();
+            // Held open until the client is done: macOS refuses a read
+            // timeout on a socket whose peer has gone.
+            let _ = server.read(&mut [0u8; 1]);
         });
-        let (mut reader, _writer, size) =
-            connect(Stream::Unix(client), &Login::Open, true).unwrap();
+        let (mut reader, writer, size) = connect(Stream::Unix(client), &Login::Open, true).unwrap();
         assert_eq!(size, (640, 480));
         let mut sizes = Vec::new();
         let is_update = reader
@@ -391,6 +391,7 @@ mod tests {
             .unwrap();
         assert!(is_update);
         assert_eq!(sizes, [(800, 600)]);
+        drop((reader, writer));
         serving.join().unwrap();
     }
 }

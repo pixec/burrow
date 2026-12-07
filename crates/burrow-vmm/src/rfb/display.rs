@@ -131,6 +131,7 @@ impl Display {
         })
     }
 
+    #[cfg(target_os = "macos")]
     pub fn socket(&self) -> &Path {
         &self.socket
     }

@@ -110,7 +110,7 @@ def build_template(
         # 1024 MiB for Linux, the restore image's minimum for macOS.
         vcpus=vcpus,
         mem_mib=memory_mib,
-        # "firecracker", "cloud-hypervisor" or "vz"; empty is the base's.
+        # "firecracker", "cloud-hypervisor", "qemu" or "vz"; empty is the base's.
         hypervisor=hypervisor,
         # The guest kernel by the node's name for it; empty is the base's,
         # else the node's default for the hypervisor (the Firecracker CI

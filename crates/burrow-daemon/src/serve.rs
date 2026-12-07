@@ -88,7 +88,7 @@ pub struct ServeArgs {
     #[arg(long = "firecracker-mmio", env = "BURROWD_FIRECRACKER_MMIO")]
     pub is_firecracker_mmio: bool,
     /// Hypervisors this node offers, comma-separated: `firecracker`,
-    /// `cloud-hypervisor`, and `vz` on a Mac. A template records one when it
+    /// `cloud-hypervisor`, `qemu`, and `vz` on a Mac. A template records one when it
     /// is built, and its
     /// sandboxes are only placed on nodes offering it. One whose binary is
     /// missing is left out of what the node advertises, with a warning.
@@ -104,6 +104,19 @@ pub struct ServeArgs {
     /// The edk2 build Cloud Hypervisor boots a guest without a kernel from.
     #[arg(long, default_value = burrow_vmm::cloud_hypervisor::DEFAULT_FIRMWARE)]
     pub cloud_hypervisor_firmware: PathBuf,
+    /// QEMU's system emulator for this machine's architecture.
+    #[arg(long, default_value = default_qemu())]
+    pub qemu: PathBuf,
+    /// Where QEMU's firmware and keymaps are, which QEMU is pointed at with
+    /// `-L`.
+    #[arg(long, default_value = burrow_vmm::qemu::DEFAULT_DATA_DIR)]
+    pub qemu_data_dir: PathBuf,
+    /// How QEMU runs guest code: `kvm`, or `tcg` on a host without KVM,
+    /// which translates every guest instruction and runs guests many times
+    /// slower, with no nested virtualization. Saved state follows the
+    /// accelerator, so state saved under the other does not restore.
+    #[arg(long, default_value = "kvm", env = "BURROWD_QEMU_ACCEL")]
+    pub qemu_accel: burrow_vmm::qemu::Accel,
     /// swtpm, which gives each sandbox of a template asking for a TPM one of
     /// its own.
     #[arg(long, default_value = "/usr/bin/swtpm")]
@@ -134,6 +147,11 @@ pub struct ServeArgs {
         env = "BURROWD_UNJAILED_CLOUD_HYPERVISOR"
     )]
     pub is_cloud_hypervisor_unjailed: bool,
+    /// Run QEMU unconfined even with `--jailer`, as
+    /// `--unjailed-cloud-hypervisor` does Cloud Hypervisor. QEMU's own
+    /// seccomp filter still applies.
+    #[arg(long = "unjailed-qemu", env = "BURROWD_UNJAILED_QEMU")]
+    pub is_qemu_unjailed: bool,
     /// The fleet's bucket, as `s3://bucket[/prefix]`: every template build,
     /// and the snapshots, suspended sandboxes and volumes that outlive this
     /// node. Required. This node writes only under `nodes/<node id>/` there
@@ -295,7 +313,8 @@ pub struct ServeArgs {
     /// Host memory a VMM is allowed beyond its guest and the page tables over
     /// it, as HYPERVISOR=MIB, e.g. `firecracker=48`. Repeatable. Adds to every
     /// sandbox's cgroup memory ceiling and to what placement charges this
-    /// node. Defaults: firecracker FC_DEFAULT, cloud-hypervisor CH_DEFAULT.
+    /// node. Defaults: firecracker FC_DEFAULT, cloud-hypervisor CH_DEFAULT,
+    /// qemu QEMU_DEFAULT.
     #[arg(long = "vmm-memory-overhead-mib", value_parser = parse_vmm_overhead)]
     pub vmm_memory_overheads: Vec<(burrow_vmm::Hypervisor, u32)>,
     /// Serve restored guest memory from burrow's own page-fault handler.
@@ -739,6 +758,23 @@ impl ServeArgs {
         )?))
     }
 
+    /// How QEMU should be confined: in the jail Cloud Hypervisor gets,
+    /// whenever Firecracker is jailed, unless `--unjailed-qemu` says not.
+    fn qemu_jail(&self) -> anyhow::Result<Option<burrow_vmm::ChJail>> {
+        if self.jailer.is_none() {
+            return Ok(None);
+        }
+        if self.is_qemu_unjailed {
+            tracing::warn!("--unjailed-qemu: QEMU runs as root with the host's filesystem in view");
+            return Ok(None);
+        }
+        let jail = burrow_vmm::ChJail::new(self.jail_uid_base, self.jail_uid_base);
+        Ok(Some(anyhow::Context::context(
+            jail,
+            "pinning the qemu jail helper",
+        )?))
+    }
+
     /// `--tpm-uid-base`, once its range is known to be clear of root and of
     /// the VMMs' uids.
     fn tpm_uid_base(&self) -> anyhow::Result<u32> {
@@ -814,6 +850,29 @@ async fn vmm_version(bin: &std::path::Path) -> String {
         .to_string()
 }
 
+/// QEMU's system emulator for this machine, where the node image installs
+/// it.
+const fn default_qemu() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "/usr/local/bin/qemu-system-aarch64"
+    } else {
+        "/usr/local/bin/qemu-system-x86_64"
+    }
+}
+
+/// What QEMU reports itself as, with the machine burrowd builds for it
+/// ([`burrow_vmm::qemu::version`]).
+async fn qemu_version(bin: &std::path::Path, accel: burrow_vmm::qemu::Accel) -> String {
+    match tokio::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .await
+    {
+        Ok(output) => burrow_vmm::qemu::version(&String::from_utf8_lossy(&output.stdout), accel),
+        Err(_) => String::new(),
+    }
+}
+
 /// The hypervisors asked for whose binaries are here. One that is missing is
 /// left out rather than advertised: placement would send this node sandboxes
 /// it could only fail to start. A node offering none is refused: it could run
@@ -824,6 +883,7 @@ fn offered_hypervisors(args: &ServeArgs) -> anyhow::Result<Vec<burrow_vmm::Hyper
         let bin = match hypervisor {
             burrow_vmm::Hypervisor::Firecracker => &args.firecracker,
             burrow_vmm::Hypervisor::CloudHypervisor => &args.cloud_hypervisor,
+            burrow_vmm::Hypervisor::Qemu => &args.qemu,
             // Part of the OS rather than a binary; offered where the host
             // supports it and this process carries the entitlement, which
             // the first configuration checks.
@@ -2209,6 +2269,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         !args.is_firecracker_mmio,
     );
     let cloud_hypervisor_version = vmm_version(&args.cloud_hypervisor).await;
+    let qemu_version = qemu_version(&args.qemu, args.qemu_accel).await;
     crate::warm::set_vmm_versions(
         [
             (
@@ -2219,6 +2280,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
                 burrow_vmm::Hypervisor::CloudHypervisor,
                 cloud_hypervisor_version.clone(),
             ),
+            (burrow_vmm::Hypervisor::Qemu, qemu_version.clone()),
         ]
         .into(),
     );
@@ -2289,6 +2351,9 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     warn_unless_encrypted_at_rest(&args.data_dir);
     node_info.is_nested_virt_supported = hypervisors
         .iter()
+        .filter(|h| {
+            **h != burrow_vmm::Hypervisor::Qemu || args.qemu_accel == burrow_vmm::qemu::Accel::Kvm
+        })
         .any(|h| burrow_vmm::HypervisorExt::capabilities(*h).is_nested_virt_supported)
         && burrow_vmm::is_nested_virt_supported();
     let kernels = Arc::new(
@@ -2302,6 +2367,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             let version = match h {
                 burrow_vmm::Hypervisor::Firecracker => &firecracker_version,
                 burrow_vmm::Hypervisor::CloudHypervisor => &cloud_hypervisor_version,
+                burrow_vmm::Hypervisor::Qemu => &qemu_version,
                 #[cfg(target_os = "macos")]
                 burrow_vmm::Hypervisor::Vz => &vz_version,
                 #[cfg(not(target_os = "macos"))]
@@ -2436,6 +2502,12 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
                 firmware: args.cloud_hypervisor_firmware.clone(),
                 jail: args.cloud_hypervisor_jail()?,
             },
+            qemu: burrow_vmm::QemuConfig {
+                bin: args.qemu.clone(),
+                data_dir: args.qemu_data_dir.clone(),
+                accel: args.qemu_accel,
+                jail: args.qemu_jail()?,
+            },
             swtpm: args.swtpm.clone(),
             tpm_state_dir: args.tpm_state_dir.clone(),
             tpm_uid_base: args.tpm_uid_base()?,
@@ -2470,6 +2542,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             store_vault,
             firecracker_version,
             cloud_hypervisor_version,
+            qemu_version,
             guest_upgrades,
             event_delivery: args.event_delivery,
             disk: crate::diskcap::DiskPolicy {

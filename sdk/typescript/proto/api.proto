@@ -667,8 +667,8 @@ message BuildTemplateRequest {
   // alone. Recorded with the template, so everything built on it or restored
   // from it keeps the mode. The image has to ship systemd.
   bool is_systemd = 9;
-  // "firecracker", "cloud-hypervisor" or "vz": chosen here, once, for every
-  // sandbox the template makes. Empty is the base template's, else
+  // "firecracker", "cloud-hypervisor", "qemu" or "vz": chosen here, once,
+  // for every sandbox the template makes. Empty is the base template's, else
   // Firecracker for a Linux image and Cloud Hypervisor for a Windows one,
   // which Firecracker cannot run. "vz" is macOS on a Mac node, built from
   // `from_ipsw` or on another vz template named by `from`.

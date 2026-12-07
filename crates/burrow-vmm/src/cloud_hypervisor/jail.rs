@@ -1,4 +1,5 @@
-//! Confinement for Cloud Hypervisor, which has no jailer of its own.
+//! Confinement for Cloud Hypervisor and QEMU, which have no jailer of their
+//! own.
 //!
 //! burrowd runs itself again as a short helper ([`HELPER_ARG`]), which builds
 //! the jail and execs the VMM inside it:
@@ -10,10 +11,10 @@
 //!   handed over the API socket, so it needs no network of its own either;
 //! - a root that is a fresh read-only tmpfs mounted over the VM's working
 //!   directory, holding the working directory itself at [`VMM_WORKDIR`], device
-//!   nodes for `/dev/kvm` (owned by the jail uid) and `/dev/urandom`, and,
-//!   read-only at their own paths, the host files the VM config names
-//!   absolutely (the UEFI firmware). Nothing else of the
-//!   host's filesystem exists inside;
+//!   nodes for `/dev/kvm` (owned by the jail uid), `/dev/urandom` and
+//!   `/dev/null`, and, read-only at their own paths, the host files the VM
+//!   config names absolutely (the UEFI firmware, QEMU's firmware and keymaps).
+//!   Nothing else of the host's filesystem exists inside;
 //! - every capability dropped, bounding set included, then the jail's uid and
 //!   gid with no supplementary groups, `no_new_privs`, and a parent-death
 //!   signal, so the VMM does not outlive the helper;
@@ -106,7 +107,8 @@ pub(crate) struct Plan {
     pub workdir: PathBuf,
     pub uid: u32,
     pub gid: u32,
-    /// Host files bound read-only into the jail at the same absolute path.
+    /// Host files and directories bound read-only into the jail at the same
+    /// absolute path.
     pub read_only: Vec<PathBuf>,
     pub program: PathBuf,
     pub args: Vec<String>,
@@ -274,9 +276,12 @@ mod linux {
             .iter()
             .map(|arg| CString::new(arg.as_str()))
             .collect::<Result<Vec<_>, _>>()?;
-        let argv: Vec<CString> = std::iter::once(CString::new("cloud-hypervisor")?)
-            .chain(args)
-            .collect();
+        let name = plan
+            .program
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let argv: Vec<CString> = std::iter::once(CString::new(name)?).chain(args).collect();
 
         let signals = {
             let mut set = SigSet::empty();
@@ -338,6 +343,7 @@ mod linux {
         let devices = [
             ("kvm", 0o600, Some((plan.uid, plan.gid))),
             ("urandom", 0o666, None),
+            ("null", 0o666, None),
         ]
         .map(|(name, mode, owner)| {
             std::fs::metadata(Path::new("/dev").join(name))
@@ -410,10 +416,14 @@ mod linux {
         }
         for file in &plan.read_only {
             let target = inside(&file.to_string_lossy());
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
+            if file.is_dir() {
+                std::fs::create_dir_all(&target)?;
+            } else {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::File::create(&target)?;
             }
-            std::fs::File::create(&target)?;
             mount(
                 Some(file.as_path()),
                 &target,

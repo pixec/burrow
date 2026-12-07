@@ -324,8 +324,8 @@ enum Command {
         #[arg(long)]
         systemd: bool,
         /// Hypervisor every sandbox from the template runs under:
-        /// `firecracker` or `cloud-hypervisor`. Defaults to Firecracker, and
-        /// to Cloud Hypervisor for a Windows image.
+        /// `firecracker`, `cloud-hypervisor` or `qemu`. Defaults to
+        /// Firecracker, and to Cloud Hypervisor for a Windows image.
         #[arg(long)]
         hypervisor: Option<String>,
         /// Guest kernel the template's sandboxes boot, by the node's name for
@@ -2129,8 +2129,8 @@ enum TemplatesCommand {
         #[arg(long)]
         systemd: bool,
         /// Hypervisor every sandbox from the template runs under:
-        /// `firecracker` or `cloud-hypervisor`. Defaults to Firecracker, and
-        /// to Cloud Hypervisor for a Windows image.
+        /// `firecracker`, `cloud-hypervisor` or `qemu`. Defaults to
+        /// Firecracker, and to Cloud Hypervisor for a Windows image.
         #[arg(long)]
         hypervisor: Option<String>,
         /// Guest kernel the template's sandboxes boot, by the node's name for
@@ -2166,7 +2166,7 @@ enum TemplatesCommand {
         #[arg(long = "step", conflicts_with = "from_ipsw")]
         steps: Vec<String>,
         /// Hypervisor every sandbox from the template runs under:
-        /// `firecracker`, `cloud-hypervisor` or `vz`. Defaults to the base
+        /// `firecracker`, `cloud-hypervisor`, `qemu` or `vz`. Defaults to the base
         /// template's, and to `vz` for --from-ipsw.
         #[arg(long)]
         hypervisor: Option<String>,

@@ -24,7 +24,6 @@ mod http;
 pub mod jail;
 mod machine;
 mod process;
-#[cfg(target_os = "macos")]
 mod rfb;
 mod snapfile;
 mod spec;
@@ -33,6 +32,7 @@ mod vsock;
 pub mod cloud_hypervisor;
 pub mod firecracker;
 pub mod memfile;
+pub mod qemu;
 pub mod scratch;
 pub mod sealed;
 pub mod swtpm;
@@ -58,6 +58,7 @@ pub use guest::{DISPLAY_UDS, GUEST_CID, GuestAddr, VSOCK_UDS};
 pub use jail::{JailLayout, UidRange};
 use machine::Machine;
 pub use memfile::{data_extents, merge_chain};
+pub use qemu::QemuConfig;
 pub use spec::{
     Backend, Boot, ConsoleSpec, CpuSpec, DISPLAY_OVERHEAD_MIB, Devices, DisplaySpec, DriveSpec,
     EARLY_WINDOW, MachineSpec, MemorySpec, NetSpec, RestoreMemory, RestoreSpec, TpmSpec,
@@ -213,6 +214,7 @@ macro_rules! dispatch {
         match $self {
             Vm::Firecracker($vm) => $body,
             Vm::CloudHypervisor($vm) => $body,
+            Vm::Qemu($vm) => $body,
             #[cfg(target_os = "macos")]
             Vm::Vz($vm) => $body,
         }
@@ -225,6 +227,7 @@ macro_rules! dispatch {
 pub enum Vm {
     Firecracker(Box<firecracker::MicroVm>),
     CloudHypervisor(Box<cloud_hypervisor::ChVm>),
+    Qemu(Box<qemu::QemuVm>),
     #[cfg(target_os = "macos")]
     Vz(Box<vz::VzVm>),
 }
@@ -265,6 +268,7 @@ impl Vm {
             Backend::CloudHypervisor(config) => {
                 Self::CloudHypervisor(Box::new(cloud_hypervisor::ChVm::boot(spec, config).await?))
             }
+            Backend::Qemu(config) => Self::Qemu(Box::new(qemu::QemuVm::boot(spec, config).await?)),
             #[cfg(target_os = "macos")]
             Backend::Vz(config) => Self::Vz(Box::new(vz::VzVm::boot(spec, config).await?)),
         };
@@ -296,6 +300,9 @@ impl Vm {
             Backend::CloudHypervisor(config) => Self::CloudHypervisor(Box::new(
                 cloud_hypervisor::ChVm::restore(spec, config, resume).await?,
             )),
+            Backend::Qemu(config) => {
+                Self::Qemu(Box::new(qemu::QemuVm::restore(spec, config, resume).await?))
+            }
             #[cfg(target_os = "macos")]
             Backend::Vz(config) => {
                 Self::Vz(Box::new(vz::VzVm::restore(spec, config, resume).await?))
@@ -539,6 +546,10 @@ impl Vm {
                 Ok(())
             }
             Vm::CloudHypervisor(vm) => vm.move_to(workdir, seal),
+            Vm::Qemu(vm) => {
+                vm.move_to(workdir, seal);
+                Ok(())
+            }
             #[cfg(target_os = "macos")]
             Vm::Vz(_) => Err(Error::Unsupported {
                 hypervisor: Hypervisor::Vz,

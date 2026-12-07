@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::{
     Capabilities, CloudHypervisorConfig, DEFAULT_BOOT_ARGS, FirecrackerConfig, GuestOs, Hypervisor,
-    HypervisorExt, Layout, Limits, MemorySource,
+    HypervisorExt, Layout, Limits, MemorySource, QemuConfig,
 };
 #[cfg(target_os = "macos")]
 use crate::{MacOsBoot, VzConfig};
@@ -67,6 +67,7 @@ pub struct NetSpec {
 pub enum Backend {
     Firecracker(FirecrackerConfig),
     CloudHypervisor(CloudHypervisorConfig),
+    Qemu(QemuConfig),
     #[cfg(target_os = "macos")]
     Vz(VzConfig),
 }
@@ -76,6 +77,7 @@ impl Backend {
         match self {
             Self::Firecracker(_) => Hypervisor::Firecracker,
             Self::CloudHypervisor(_) => Hypervisor::CloudHypervisor,
+            Self::Qemu(_) => Hypervisor::Qemu,
             #[cfg(target_os = "macos")]
             Self::Vz(_) => Hypervisor::Vz,
         }
@@ -176,7 +178,7 @@ pub struct Devices {
     pub is_vsock_enabled: bool,
     pub console: ConsoleSpec,
     /// A TPM 2.0 for the guest, from an swtpm the backend starts and stops
-    /// with the VMM. Cloud Hypervisor only.
+    /// with the VMM. Cloud Hypervisor and QEMU only.
     pub tpm: Option<TpmSpec>,
     /// A display with a keyboard and a tablet, where
     /// [`Capabilities::is_display_supported`].
