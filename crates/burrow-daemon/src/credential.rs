@@ -16,6 +16,12 @@ const FILE: &str = "node.credential";
 /// credential, and every replica has reread the keys well within this.
 const PREVIOUS_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+/// The id the orchestrator assigned this node, from the credential it kept.
+pub fn stored_node_id(data_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(data_dir.join(FILE)).ok()?;
+    burrow_common::nodecred::parse(text.trim()).map(|credential| credential.node_id.to_string())
+}
+
 pub struct Credentials {
     join: Option<String>,
     path: PathBuf,

@@ -92,10 +92,8 @@ struct Args {
     /// Every replica needs the same setting.
     #[arg(long = "no-node-join", env = "BURROW_NO_NODE_JOIN")]
     is_node_join_disabled: bool,
-    /// OTLP collector to export traces to, e.g. `http://collector:4317`.
-    /// Unset leaves tracing local to this process's logs.
-    #[arg(long, env = "OTEL_EXPORTER_OTLP_ENDPOINT")]
-    otlp_endpoint: Option<String>,
+    #[command(flatten)]
+    telemetry: burrow_common::telemetry::TelemetryArgs,
     /// Where the orchestrator keeps its key material and, without
     /// --database-url, its SQLite store. Nodes stay authoritative, so the
     /// store only covers the case they cannot: the whole fleet restarting at
@@ -1536,10 +1534,16 @@ async fn write_off_node(
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     burrow_common::banner::print(env!("CARGO_PKG_VERSION"));
-    let telemetry =
-        burrow_common::telemetry::init("burrow-orchestrator", args.otlp_endpoint.as_deref());
+    // Replicas are told apart by host name, which is the pod name under
+    // Kubernetes.
+    let telemetry = burrow_common::telemetry::init(
+        "burrow-orchestrator",
+        None,
+        &args.telemetry,
+        std::time::Duration::from_secs(15),
+    );
     let result = run(args).await;
-    telemetry.shutdown();
+    telemetry.shutdown().await;
     result
 }
 

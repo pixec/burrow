@@ -556,15 +556,18 @@ impl NodeService for NodeApi {
         }))
     }
 
-    #[tracing::instrument(skip_all, fields(sandbox_id, template))]
+    // Joins the orchestrator's trace rather than starting a new one, so the
+    // node's share of a create is visible against the request that caused it.
+    #[tracing::instrument(
+        skip_all,
+        parent = &burrow_common::telemetry::propagation::remote(req.metadata()),
+        fields(sandbox_id, template)
+    )]
     async fn create_sandbox(
         &self,
         req: Request<nodepb::NodeCreateRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         self.sandboxes.admit()?;
-        // Joins the orchestrator's trace rather than starting a new one, so the
-        // node's share of a create is visible against the request that caused it.
-        burrow_common::telemetry::propagation::adopt(req.metadata());
         let req = req.into_inner();
         tracing::Span::current().record("sandbox_id", req.sandbox_id.as_str());
         tracing::Span::current().record("template", req.template.as_str());
@@ -733,12 +736,15 @@ impl NodeService for NodeApi {
     }
 
     /// Takes a sandbox's state and keeps it as a snapshot object.
+    #[tracing::instrument(
+        skip_all,
+        parent = &burrow_common::telemetry::propagation::remote(req.metadata())
+    )]
     async fn create_snapshot(
         &self,
         req: Request<nodepb::NodeCreateSnapshotRequest>,
     ) -> Result<Response<common::Snapshot>, Status> {
         self.sandboxes.admit()?;
-        burrow_common::telemetry::propagation::adopt(req.metadata());
         let req = req.into_inner();
         if req.snapshot_id.is_empty() {
             return Err(Status::invalid_argument("snapshot_id is required"));
@@ -1335,12 +1341,15 @@ impl NodeService for NodeApi {
     /// A policy override is held to exactly the checks a create is: the child
     /// is a sandbox on this node like any other, and one created by a different
     /// call must not be able to carry a policy a create would have refused.
+    #[tracing::instrument(
+        skip_all,
+        parent = &burrow_common::telemetry::propagation::remote(req.metadata())
+    )]
     async fn fork_sandbox(
         &self,
         req: Request<nodepb::NodeForkRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         self.sandboxes.admit()?;
-        burrow_common::telemetry::propagation::adopt(req.metadata());
         let req = req.into_inner();
         if req.sandbox_id.is_empty() {
             return Err(Status::invalid_argument("sandbox_id is required"));

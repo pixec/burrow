@@ -457,10 +457,8 @@ pub struct ServeArgs {
     /// The largest disk operation burst a sandbox may have; 0 is no maximum.
     #[arg(long, default_value_t = 0, env = "BURROWD_SANDBOX_DISK_MAX_IOPS_BURST")]
     pub sandbox_disk_max_iops_burst: u64,
-    /// OTLP collector to export traces and sandbox metrics to, e.g.
-    /// `http://collector:4317`. Unset leaves tracing local to this node's logs.
-    #[arg(long, env = "OTEL_EXPORTER_OTLP_ENDPOINT")]
-    pub otlp_endpoint: Option<String>,
+    #[command(flatten)]
+    pub telemetry: burrow_common::telemetry::TelemetryArgs,
     /// What lifecycle calls do while the orchestrator cannot acknowledge this
     /// node's events. Either way the events queue in the node's store and are
     /// delivered in order once it answers; `proceed` lets calls return

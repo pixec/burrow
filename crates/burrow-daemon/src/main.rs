@@ -121,19 +121,26 @@ async fn daemon() -> anyhow::Result<()> {
     if matches!(args.command, Command::Serve(_)) {
         burrow_common::banner::print(env!("CARGO_PKG_VERSION"));
     }
-    let mut telemetry = burrow_common::telemetry::init(
+    let (node_id, telemetry) = match &args.command {
+        Command::Serve(serve) => (
+            Some(serve.node_id.clone())
+                .filter(|id| !id.is_empty())
+                .or_else(|| credential::stored_node_id(&serve.data_dir)),
+            serve.telemetry.clone(),
+        ),
+        _ => (None, Default::default()),
+    };
+    let telemetry = burrow_common::telemetry::init(
         "burrowd",
-        match &args.command {
-            Command::Serve(serve) => serve.otlp_endpoint.as_deref(),
-            _ => None,
-        },
+        node_id.as_deref(),
+        &telemetry,
+        // The reaper's period, which is how often the totals move.
+        std::time::Duration::from_secs(serve::REAP_INTERVAL_SECS),
     );
-    // Read on the reaper's period, which is how often the totals move.
-    telemetry.export_metrics(std::time::Duration::from_secs(serve::REAP_INTERVAL_SECS));
 
     let result = run(args).await;
-    // Spans from the shutdown path are the ones worth not losing.
-    telemetry.shutdown();
+    // Records from the shutdown path are the ones worth not losing.
+    telemetry.shutdown().await;
     result
 }
 
