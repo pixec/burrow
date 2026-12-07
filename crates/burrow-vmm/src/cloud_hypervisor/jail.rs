@@ -160,13 +160,17 @@ pub(crate) fn set_landlock(vm_config: &mut serde_json::Value, is_enabled: bool) 
 }
 
 /// Points a snapshot's NICs at the descriptors handed over with the restore,
-/// which Cloud Hypervisor applies only to a NIC the config records as
-/// descriptor-backed.
+/// one per queue pair, which Cloud Hypervisor applies only to a NIC the
+/// config records as descriptor-backed with as many.
 pub(crate) fn address_nics(vm_config: &mut serde_json::Value) {
     let nics = vm_config["net"].as_array_mut().into_iter().flatten();
     for nic in nics.filter_map(serde_json::Value::as_object_mut) {
+        let pairs = nic
+            .get("num_queues")
+            .and_then(serde_json::Value::as_u64)
+            .map_or(1, |queues| (queues / 2).max(1));
         nic.remove("tap");
-        nic.insert("fds".into(), serde_json::json!([-1]));
+        nic.insert("fds".into(), serde_json::json!(vec![-1; pairs as usize]));
     }
 }
 
@@ -569,7 +573,7 @@ mod tests {
         address_nics(&mut vm);
         assert_eq!(
             vm["net"],
-            json!([{ "id": "net0", "fds": [-1], "mac": "06:00:0a:00:00:0e", "num_queues": 4 }])
+            json!([{ "id": "net0", "fds": [-1, -1], "mac": "06:00:0a:00:00:0e", "num_queues": 4 }])
         );
     }
 
