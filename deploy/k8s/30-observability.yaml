@@ -1,0 +1,176 @@
+# Optional: single-node VictoriaLogs, VictoriaMetrics and VictoriaTraces for
+# the orchestrator's and nodes' logs, metrics and traces. Both daemons export
+# to them over OTLP/HTTP through the OTEL_EXPORTER_OTLP_*_ENDPOINT variables
+# in 10-orchestrator.yaml and 20-node.yaml. Without this file applied, those
+# exports fail and are dropped; nothing else is affected.
+#
+# Each store keeps 30 days on a 20Gi volume. Size both to the fleet, or point
+# the endpoints at stores you already run and skip this file.
+#
+#   kubectl -n burrow port-forward svc/victorialogs 9428
+#   curl 127.0.0.1:9428/select/logsql/query \
+#     -d 'query=service.name:burrowd severity:ERROR _time:1h'
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: victorialogs
+  namespace: burrow
+spec:
+  serviceName: victorialogs
+  replicas: 1
+  selector:
+    matchLabels:
+      app: victorialogs
+  template:
+    metadata:
+      labels:
+        app: victorialogs
+    spec:
+      containers:
+        - name: victorialogs
+          image: victoriametrics/victoria-logs:v1.55.0
+          args:
+            - -storageDataPath=/data
+            - -retentionPeriod=30d
+          ports:
+            - name: http
+              containerPort: 9428
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: victorialogs
+  namespace: burrow
+spec:
+  selector:
+    app: victorialogs
+  ports:
+    - name: http
+      port: 9428
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: victoriametrics
+  namespace: burrow
+spec:
+  serviceName: victoriametrics
+  replicas: 1
+  selector:
+    matchLabels:
+      app: victoriametrics
+  template:
+    metadata:
+      labels:
+        app: victoriametrics
+    spec:
+      containers:
+        - name: victoriametrics
+          image: victoriametrics/victoria-metrics:v1.158.0
+          args:
+            - -storageDataPath=/data
+            - -retentionPeriod=30d
+            # burrow.node.committed_cpu_millis is stored as
+            # burrow_node_committed_cpu_millis, and counters gain _total.
+            - -opentelemetry.usePrometheusNaming
+          ports:
+            - name: http
+              containerPort: 8428
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: victoriametrics
+  namespace: burrow
+spec:
+  selector:
+    app: victoriametrics
+  ports:
+    - name: http
+      port: 8428
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: victoriatraces
+  namespace: burrow
+spec:
+  serviceName: victoriatraces
+  replicas: 1
+  selector:
+    matchLabels:
+      app: victoriatraces
+  template:
+    metadata:
+      labels:
+        app: victoriatraces
+    spec:
+      containers:
+        - name: victoriatraces
+          image: victoriametrics/victoria-traces:v0.13.0
+          args:
+            - -storageDataPath=/data
+            - -retentionPeriod=30d
+          ports:
+            - name: http
+              containerPort: 10428
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: victoriatraces
+  namespace: burrow
+spec:
+  selector:
+    app: victoriatraces
+  ports:
+    - name: http
+      port: 10428
+      targetPort: http

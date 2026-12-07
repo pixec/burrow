@@ -125,7 +125,15 @@ kubectl apply -f deploy/k8s/00-namespace.yaml
 kubectl apply -f deploy/k8s/05-postgres.yaml   # or skip, with a managed Postgres
 kubectl apply -f deploy/k8s/10-orchestrator.yaml
 kubectl apply -f deploy/k8s/20-node.yaml
+kubectl apply -f deploy/k8s/30-observability.yaml   # optional
 ```
+
+`30-observability.yaml` runs single-node VictoriaLogs, VictoriaMetrics and
+VictoriaTraces. Both workloads send their logs, metrics and traces to them over
+OTLP/HTTP, through the `OTEL_EXPORTER_OTLP_*_ENDPOINT` variables in their
+manifests. To use stores you already run, point those variables at them and
+skip the file. Without any store the exports are dropped, and nothing else is
+affected.
 
 Both manifests pin `ghcr.io/pixec/...:0.2.2`. Change that to the release you
 want before applying; they are deliberately not `:latest`, so a redeploy is

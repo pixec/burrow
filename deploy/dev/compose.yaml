@@ -14,6 +14,15 @@
 # Binaries are bind-mounted from target/, so the loop is: zigbuild + restart.
 name: burrow
 
+# OTLP/HTTP to the Victoria stack below, one endpoint per signal: each store
+# serves its own path. VictoriaLogs would otherwise make every call site its
+# own stream; %2C is the comma, which the header list itself splits on.
+x-otlp: &otlp
+  OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://victorialogs:9428/insert/opentelemetry/v1/logs
+  OTEL_EXPORTER_OTLP_LOGS_HEADERS: VL-Stream-Fields=service.name%2Cservice.instance.id
+  OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://victoriametrics:8428/opentelemetry/v1/metrics
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://victoriatraces:10428/insert/opentelemetry/v1/traces
+
 services:
   # A private registry with basic auth, so the authenticated pull path is
   # exercised rather than assumed. Plain HTTP, which is why nodes are given
@@ -37,13 +46,36 @@ services:
       # every interface of whatever host runs this.
       - "127.0.0.1:5000:5000"
 
-  # Traces only reach here when a daemon is given --otlp-endpoint; both run
-  # without it by default.
-  otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.115.1
-    command: ["--config=/etc/otel/config.yaml"]
+  # Where both daemons' logs, metrics and traces go, over OTLP/HTTP, each
+  # signal to its own store (see x-otlp below). Query them on loopback:
+  #   curl 127.0.0.1:9428/select/logsql/query -d 'query=service.name:burrowd'
+  #   curl 127.0.0.1:8428/api/v1/query -d 'query=burrow_node_committed_cpu_millis'
+  #   curl 127.0.0.1:10428/select/jaeger/api/services
+  victorialogs:
+    image: victoriametrics/victoria-logs:v1.55.0
+    command: ["-storageDataPath=/data", "-retentionPeriod=7d"]
+    ports:
+      - "127.0.0.1:9428:9428"
     volumes:
-      - ./otel-collector.yaml:/etc/otel/config.yaml:ro
+      - burrow-victorialogs-data:/data
+
+  # Prometheus naming turns burrow.node.committed_cpu_millis into
+  # burrow_node_committed_cpu_millis, and gives counters their _total.
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:v1.158.0
+    command: ["-storageDataPath=/data", "-retentionPeriod=7d", "-opentelemetry.usePrometheusNaming"]
+    ports:
+      - "127.0.0.1:8428:8428"
+    volumes:
+      - burrow-victoriametrics-data:/data
+
+  victoriatraces:
+    image: victoriametrics/victoria-traces:v0.13.0
+    command: ["-storageDataPath=/data", "-retentionPeriod=7d"]
+    ports:
+      - "127.0.0.1:10428:10428"
+    volumes:
+      - burrow-victoriatraces-data:/data
 
   # The fleet's object store, which every node needs: template builds live
   # here, with the snapshots, suspended sandboxes and volumes that outlive a
@@ -84,7 +116,7 @@ services:
 
   orchestrator:
     image: debian:bookworm-slim
-    command: /burrow/bin/burrow-orchestrator --data-dir /var/lib/burrow --listen 0.0.0.0:7070 --api-key dev-token --node-token dev-node-token --otlp-endpoint http://otel-collector:4317 --node-expiry-secs 120 --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000
+    command: /burrow/bin/burrow-orchestrator --data-dir /var/lib/burrow --listen 0.0.0.0:7070 --api-key dev-token --node-token dev-node-token --node-expiry-secs 120 --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000
     depends_on:
       postgres:
         condition: service_healthy
@@ -100,6 +132,7 @@ services:
       - ../../target/aarch64-unknown-linux-musl/release:/burrow/bin:ro
       - burrow-orchestrator-data:/var/lib/burrow
     environment:
+      <<: *otlp
       RUST_LOG: info
       # Plain TCP inside the compose network; a real deployment leaves
       # sslmode at its default so TLS is attempted.
@@ -130,7 +163,7 @@ services:
     # credentials. A CLI on this machine reaches it through the published
     # port once `node` and `node2` resolve here: add
     # `127.0.0.1 node node2` to /etc/hosts.
-    command: /burrow/bin/burrowd serve --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --advertise node:7071 --access-listen 0.0.0.0:7073 --access-advertise http://node:7073 --node-id node_local_docker --label rack=a1 --label tier=general --mesh-endpoint node:51820 --api-key dev-token --node-token dev-node-token --otlp-endpoint http://otel-collector:4317 --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
+    command: /burrow/bin/burrowd serve --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --advertise node:7071 --access-listen 0.0.0.0:7073 --access-advertise http://node:7073 --node-id node_local_docker --label rack=a1 --label tier=general --mesh-endpoint node:51820 --api-key dev-token --node-token dev-node-token --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
     ports:
       # This node's edge: http://<port>-<sandbox-id>.node.sandbox.local:7081/
       # Opt-in, and off by default. A node without one has no hostname routing,
@@ -181,6 +214,7 @@ services:
       - ./objstore/store.key:/etc/burrow/store.key:ro
       - burrow-data:/var/lib/burrow
     environment:
+      <<: *otlp
       RUST_LOG: info
       AWS_ACCESS_KEY_ID: burrow
       AWS_SECRET_ACCESS_KEY: dev-objstore-secret
@@ -195,7 +229,7 @@ services:
       target: dev
       args:
         FC_ARCH: aarch64
-    command: /burrow/bin/burrowd serve --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --advertise node2:7071 --access-listen 0.0.0.0:7074 --access-advertise http://node2:7074 --node-id node_local_docker_2 --label rack=b7 --label tier=dedicated --mesh-endpoint node2:51820 --api-key dev-token --node-token dev-node-token --otlp-endpoint http://otel-collector:4317 --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node2.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
+    command: /burrow/bin/burrowd serve --orchestrator http://orchestrator:7070 --listen 0.0.0.0:7071 --advertise node2:7071 --access-listen 0.0.0.0:7074 --access-advertise http://node2:7074 --node-id node_local_docker_2 --label rack=b7 --label tier=dedicated --mesh-endpoint node2:51820 --api-key dev-token --node-token dev-node-token --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node2.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
     ports:
       # node2's edge, on its own domain: an edge serves only the sandboxes its
       # node holds, so each node needs a wildcard of its own. Loopback only,
@@ -234,6 +268,7 @@ services:
       - ./objstore/store.key:/etc/burrow/store.key:ro
       - burrow-data-2:/var/lib/burrow
     environment:
+      <<: *otlp
       RUST_LOG: info
       AWS_ACCESS_KEY_ID: burrow
       AWS_SECRET_ACCESS_KEY: dev-objstore-secret
@@ -244,3 +279,6 @@ volumes:
   burrow-orchestrator-data:
   burrow-data:
   burrow-data-2:
+  burrow-victorialogs-data:
+  burrow-victoriametrics-data:
+  burrow-victoriatraces-data:

@@ -133,6 +133,17 @@ spec:
                   key: node-token
             - name: RUST_LOG
               value: info
+            # Logs, metrics and traces over OTLP/HTTP, to 30-observability.yaml.
+            - name: OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
+              value: http://victorialogs.burrow.svc.cluster.local:9428/insert/opentelemetry/v1/logs
+            # One log stream per node rather than one per call site. %2C is the
+            # comma, which the header list itself splits on.
+            - name: OTEL_EXPORTER_OTLP_LOGS_HEADERS
+              value: VL-Stream-Fields=service.name%2Cservice.instance.id
+            - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+              value: http://victoriametrics.burrow.svc.cluster.local:8428/opentelemetry/v1/metrics
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              value: http://victoriatraces.burrow.svc.cluster.local:10428/insert/opentelemetry/v1/traces
           # What burrowd itself needs, not what its sandboxes do: a sandbox is
           # a firecracker process this pod spawns, and its vCPU and memory come
           # out of the machine rather than out of this cgroup, so a memory
