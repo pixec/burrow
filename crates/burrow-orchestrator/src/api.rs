@@ -2244,6 +2244,17 @@ impl ApiService {
     /// has the sandbox moved to a node with room and woken there, once.
     async fn wake(&self, id: &str, wake: Wake) -> Result<common::Sandbox, Status> {
         let node = self.placed_on(id).await?;
+        // A failed wake is what the BurrowWakeFailed rule reads. The node and
+        // the reason are in the error text; carry them as fields so the alert
+        // can say where and why without parsing it.
+        let failed = |err: &Status| {
+            tracing::warn!(
+                sandbox = %id,
+                node = %node,
+                reason = %err.message(),
+                "sandbox wake failed"
+            );
+        };
         let admitted = self.0.admission.admit(&node).await;
         let mut client = self.client_on(&node, id).await?;
         let refused = match wake.send(&mut client, id).await {
@@ -2252,7 +2263,10 @@ impl ApiService {
                 return Ok(sandbox);
             }
             Err(err) if burrow_common::cpu::is_cpu_refusal(&err) => err,
-            Err(err) => return Err(err),
+            Err(err) => {
+                failed(&err);
+                return Err(err);
+            }
         };
         drop(admitted);
         let gate = Arc::clone(
@@ -2271,6 +2285,9 @@ impl ApiService {
         let mut relocating = self.0.relocating.lock().unwrap();
         if Arc::strong_count(&gate) == 2 {
             relocating.remove(id);
+        }
+        if let Err(err) = &woken {
+            failed(err);
         }
         woken
     }

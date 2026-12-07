@@ -29,6 +29,7 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+opentelemetry = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 opendal = { version = "0.59.5", default-features = false, features = ["services-s3", "layers-retry", "layers-timeout", "executors-tokio"] }

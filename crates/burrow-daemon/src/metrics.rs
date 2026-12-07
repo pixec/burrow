@@ -109,10 +109,35 @@ pub struct SandboxMetrics {
     readings: Arc<Mutex<Vec<Reading>>>,
     /// Each sandbox's CPU total at the last publish, and when.
     cpu_marks: Arc<Mutex<HashMap<String, (u64, std::time::Instant)>>>,
+    /// The node's CPU ledger at the last reaper tick: (committed, sleeping) millis.
+    cpu_ledger: Arc<Mutex<(u64, u64)>>,
+    /// Unix seconds the current drain began, or 0 when the node is not draining.
+    drain_started: Arc<std::sync::atomic::AtomicI64>,
     pub collector: Arc<Collector>,
 }
 
 impl SandboxMetrics {
+    /// Records the node's CPU ledger, which the heartbeat also carries, so an
+    /// operator can see a suspended sandbox still holding committed CPU.
+    pub fn publish_cpu_ledger(&self, committed_millis: u64, sleeping_millis: u64) {
+        *self.cpu_ledger.lock().unwrap() = (committed_millis, sleeping_millis);
+    }
+
+    /// Records a drain transition. The first second of a drain is kept until it
+    /// ends, so repeated `set_drain(true)` calls do not restart the clock.
+    pub fn publish_drain(&self, draining: bool, at_unix_s: i64) {
+        use std::sync::atomic::Ordering;
+        if draining {
+            let _ = self.drain_started.compare_exchange(
+                0,
+                at_unix_s,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        } else {
+            self.drain_started.store(0, Ordering::Relaxed);
+        }
+    }
     pub fn publish(&self, mut readings: Vec<Reading>) {
         let now = std::time::Instant::now();
         let mut marks = self.cpu_marks.lock().unwrap();
@@ -246,6 +271,44 @@ impl SandboxMetrics {
             .with_description("Cold boots holding a --cold-boots slot")
             .with_callback(boots(crate::coldboot::ColdBoots::running))
             .build();
+
+        let ledger = Arc::clone(&self.cpu_ledger);
+        let ledger_node = Arc::clone(&node_id);
+        meter
+            .u64_observable_gauge("burrow.node.committed_cpu_millis")
+            .with_description(
+                "Host CPU promised to this node's sandboxes, running or suspended, in millicores",
+            )
+            .with_callback(move |observer| {
+                let (committed, _) = *ledger.lock().unwrap();
+                let node_id = ledger_node.lock().unwrap().clone();
+                observer.observe(committed, &[KeyValue::new("node_id", node_id)]);
+            })
+            .build();
+        let ledger = Arc::clone(&self.cpu_ledger);
+        let ledger_node = Arc::clone(&node_id);
+        meter
+            .u64_observable_gauge("burrow.node.sleeping_cpu_millis")
+            .with_description(
+                "Host CPU this node's suspended sandboxes would need if they all woke, in millicores",
+            )
+            .with_callback(move |observer| {
+                let (_, sleeping) = *ledger.lock().unwrap();
+                let node_id = ledger_node.lock().unwrap().clone();
+                observer.observe(sleeping, &[KeyValue::new("node_id", node_id)]);
+            })
+            .build();
+        let drain = Arc::clone(&self.drain_started);
+        let drain_node = Arc::clone(&node_id);
+        meter
+            .u64_observable_gauge("burrow.node.drain_started_unix_s")
+            .with_description("When the node's current drain began; 0 when it is not draining")
+            .with_callback(move |observer| {
+                let started = drain.load(std::sync::atomic::Ordering::Relaxed).max(0) as u64;
+                let node_id = drain_node.lock().unwrap().clone();
+                observer.observe(started, &[KeyValue::new("node_id", node_id)]);
+            })
+            .build();
     }
 }
 
@@ -291,6 +354,39 @@ mod tests {
         metrics.publish(vec![reading(100_000)]);
         let percent = metrics.readings.lock().unwrap()[0].cpu_percent;
         assert!(percent > 0.0 && percent <= 100.0, "{percent}");
+    }
+
+    #[test]
+    fn a_drain_keeps_its_first_start_until_it_ends() {
+        let metrics = SandboxMetrics::default();
+        metrics.publish_drain(true, 100);
+        assert_eq!(
+            metrics
+                .drain_started
+                .load(std::sync::atomic::Ordering::Relaxed),
+            100
+        );
+        metrics.publish_drain(true, 200);
+        assert_eq!(
+            metrics
+                .drain_started
+                .load(std::sync::atomic::Ordering::Relaxed),
+            100
+        );
+        metrics.publish_drain(false, 300);
+        assert_eq!(
+            metrics
+                .drain_started
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn the_cpu_ledger_keeps_committed_and_sleeping_apart() {
+        let metrics = SandboxMetrics::default();
+        metrics.publish_cpu_ledger(4_000, 1_500);
+        assert_eq!(*metrics.cpu_ledger.lock().unwrap(), (4_000, 1_500));
     }
 
     #[test]
