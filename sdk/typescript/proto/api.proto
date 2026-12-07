@@ -1201,10 +1201,12 @@ message UpdateLifetimeRequest {
 // A running sandbox takes what its hypervisor can hotplug: a bigger root disk
 // under Firecracker and Cloud Hypervisor, whose guest grows its filesystem at
 // once; memory under both, between `boot_mem_mib` and `max_mem_mib`, plugged
-// into or unplugged from the guest's virtio-mem device; and vCPUs under Cloud
-// Hypervisor on x86_64, which boots each guest able to take up to the node's
-// CPU count (arm64 KVM cannot add a vCPU to a VM that has run, and Firecracker
-// has no vCPU hotplug). Anything else is refused. More memory is admitted
+// into or unplugged from the guest's virtio-mem device; and vCPUs up to
+// `max_vcpus` under both, on x86_64 and arm64. A Linux guest boots with every
+// vCPU up to `max_vcpus` and those above `vcpus` offline; its agent brings
+// them online and takes them offline again, and the host holds its cgroup to
+// the vCPUs online. A Windows guest under Cloud Hypervisor on x86_64 is given
+// vCPUs by ACPI hotplug and gives none back. Anything else is refused. More memory is admitted
 // against the node's like a create. A guest unplugs only memory it can empty,
 // so a shrink can stop short: it is then PARTIAL, `value` is where it stopped
 // and the rest stays plugged. A shut-down sandbox takes all of it: vCPUs and
@@ -1356,8 +1358,9 @@ message ForkSandboxRequest {
   // and disk_mib are taken, 0 keeping the source's, and a max_mem_mib other
   // than the source's is refused: the child restores at the source's shape
   // and is resized live before it is returned. Memory moves within the source's max_mem_mib and not below the
-  // memory it booted with, a disk only grows, and vcpus change only where the
-  // hypervisor hotplugs them (Cloud Hypervisor on x86_64). Anything else is
+  // memory it booted with, a disk only grows, and vcpus move within the
+  // source's max_vcpus. A max_vcpus other than the source's is refused too.
+  // Anything else is
   // refused with FAILED_PRECONDITION before the source is touched, as is any
   // change for a Windows or macOS guest. A macOS guest's fork is its disk
   // alone: a clone booted cold on the same Mac, without the source's

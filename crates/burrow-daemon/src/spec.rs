@@ -53,9 +53,8 @@ pub(crate) fn sandbox(config: &NodeConfig, guest: &Guest, sandbox: &Sandbox) -> 
     }
     let capabilities = hypervisor.capabilities();
     spec.cpu.vcpus = resources.vcpus.max(1);
-    if capabilities.is_vcpu_hotplug_supported {
-        spec.cpu.max_vcpus = crate::sandbox::max_vcpus(hypervisor, spec.cpu.vcpus);
-    }
+    // What the VM booted with, which a restore must describe too.
+    spec.cpu.max_vcpus = resources.max_vcpus;
     let mem_mib = if resources.mem_mib == 0 {
         crate::sandbox::DEFAULT_MEM_MIB
     } else {
@@ -190,6 +189,7 @@ fn shaped(
     let mut spec = base(config, guest);
     spec.devices.display = display.map(crate::oci::Display::spec);
     spec.cpu.vcpus = shape.vcpus;
+    spec.cpu.max_vcpus = shape.max_vcpus;
     spec.memory.mib = shape.mem_mib;
     spec.memory.hotplug_mib = crate::sandbox::hotplug_region(
         guest.hypervisor,
@@ -199,6 +199,7 @@ fn shaped(
     );
     let resources = common::ResourcePolicy {
         vcpus: shape.vcpus,
+        max_vcpus: shape.max_vcpus,
         ..Default::default()
     };
     confine(&mut spec, config, &resources, shape.mem_mib);

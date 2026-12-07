@@ -12,7 +12,7 @@ use tonic::{Status, transport::Channel};
 use tracing::Instrument as _;
 
 use burrow_common::cpu::cpus_text;
-use burrow_common::hypervisor::MemoryHotplug;
+use burrow_common::hypervisor::{MemoryHotplug, VcpuResize};
 use burrow_net::ipam::AddressPool;
 use burrow_net::{Ipam, Lease, firewall, tap};
 use burrow_proto::common::v1 as common;
@@ -839,6 +839,51 @@ fn memory_step_mib(guest_os: burrow_vmm::GuestOs) -> u32 {
     }
 }
 
+/// How many times its vCPUs a sandbox can go up to by default. Each parked
+/// vCPU adds a few milliseconds to a guest kernel's boot, for the per-CPU
+/// state it sets up, so the default stays at twice.
+const DEFAULT_VCPU_GROWTH: u32 = 2;
+/// The most vCPUs a sandbox can go up to by default: Firecracker's limit,
+/// the lowest of the backends that resize them.
+const DEFAULT_VCPU_CEILING_MAX: u32 = 32;
+
+/// Whether a guest's vCPUs can change while it runs: a Linux guest's agent
+/// brings online those it booted parked, and a Windows guest is given more
+/// through ACPI hotplug.
+fn can_resize_vcpus(hypervisor: Hypervisor, guest_os: burrow_vmm::GuestOs) -> bool {
+    let capabilities = hypervisor.capabilities();
+    match guest_os.profile().vcpu_resize {
+        Some(VcpuResize::Online) => capabilities.max_vcpus > 0,
+        Some(VcpuResize::Acpi) => capabilities.is_acpi_vcpu_hotplug_supported,
+        None => false,
+    }
+}
+
+/// How far a sandbox of `vcpus` goes while it runs, `requested` being what
+/// its policy asked for and 0 the default: twice its vCPUs, within the
+/// node's CPU count.
+pub(crate) fn max_vcpus(vcpus: u32, requested: u32) -> u32 {
+    match requested {
+        0 => vcpus
+            .saturating_mul(DEFAULT_VCPU_GROWTH)
+            .min(node_cpus())
+            .min(DEFAULT_VCPU_CEILING_MAX)
+            .max(vcpus),
+        n => n.max(vcpus),
+    }
+}
+
+/// The host CPU a guest with vCPUs parked above those online is held to:
+/// its vCPUs online and one CPU for its VMM's own threads, which the vCPUs
+/// leave free unless the guest brings parked ones online itself. 0 for a
+/// guest with none parked.
+pub(crate) fn cpu_online_millis(vcpus: u32, max_vcpus: u32) -> u64 {
+    match max_vcpus > vcpus {
+        true => u64::from(vcpus + 1) * 1000,
+        false => 0,
+    }
+}
+
 /// Why a Windows guest keeps its vCPUs or memory until it boots again.
 const WINDOWS_KEEPS: &str = "a Windows guest gives up neither vCPUs nor memory";
 
@@ -915,23 +960,44 @@ fn pin_boot_memory(
     Ok(())
 }
 
+/// Fixes the vCPUs a VM about to boot can go up to while it runs: as far as
+/// the policy asks or the node's default, where they can change at all.
+#[allow(clippy::result_large_err)]
+fn pin_boot_vcpus(
+    resources: &mut common::ResourcePolicy,
+    hypervisor: Hypervisor,
+    guest_os: burrow_vmm::GuestOs,
+) -> Result<(), Status> {
+    let vcpus = resources.vcpus.max(1);
+    let requested = resources.max_vcpus;
+    resources.max_vcpus = match can_resize_vcpus(hypervisor, guest_os) {
+        false if requested > vcpus => {
+            return Err(Status::invalid_argument(format!(
+                "max_vcpus {requested} is more than vcpus {vcpus}, and a {guest_os} guest under \
+                 {hypervisor} cannot change its vCPUs while it runs"
+            )));
+        }
+        false => vcpus,
+        true => {
+            let limit = hypervisor.capabilities().max_vcpus;
+            match max_vcpus(vcpus, requested) {
+                max if max > limit => {
+                    return Err(Status::invalid_argument(format!(
+                        "max_vcpus {max} is more than {hypervisor} boots a guest with, {limit}"
+                    )));
+                }
+                max => max,
+            }
+        }
+    };
+    Ok(())
+}
+
 /// How long a Windows guest's `slmgr` gets to activate: a KMS host that
 /// does not answer holds it for most of a minute per attempt.
 const ACTIVATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// The most of an activation status a sandbox's record keeps.
 const ACTIVATION_STATUS_MAX: usize = 512;
-
-/// The vCPUs a guest of `vcpus` boots able to take: up to the node's CPU
-/// count where the hypervisor hotplugs them. It costs the guest a few per-CPU
-/// areas for each possible vCPU and the VMM nothing until one is plugged.
-pub(crate) fn max_vcpus(hypervisor: Hypervisor, vcpus: u32) -> u32 {
-    match hypervisor.capabilities().is_vcpu_hotplug_supported {
-        true => std::thread::available_parallelism()
-            .map_or(vcpus, |n| n.get() as u32)
-            .clamp(vcpus, crate::nodeapi::MAX_VCPUS),
-        false => vcpus,
-    }
-}
 
 /// The machine a restore brings a sandbox back as, which only a change made
 /// once it runs can move.
@@ -995,6 +1061,12 @@ fn plan_reshape(
             from.max_mem_mib
         )));
     }
+    if wanted.max_vcpus != 0 && wanted.max_vcpus != from.max_vcpus {
+        return Err(Status::invalid_argument(format!(
+            "{what} keeps the max_vcpus it restores with, {}; leave max_vcpus unset",
+            from.max_vcpus
+        )));
+    }
     if reshape.is_empty() {
         return Ok(reshape);
     }
@@ -1039,15 +1111,17 @@ fn plan_reshape(
         }
     }
     if let Some(vcpus) = reshape.vcpus {
-        if !capabilities.is_vcpu_hotplug_supported {
+        if !can_resize_vcpus(from.hypervisor, from.guest_os) {
             return Err(Status::failed_precondition(format!(
-                "{} on this node cannot change a running guest's vCPUs; {what} keeps its {}",
-                from.hypervisor, from.vcpus
+                "a {} guest under {} on this node cannot change its vCPUs while it runs; {what} \
+                 keeps its {}",
+                from.guest_os, from.hypervisor, from.vcpus
             )));
         }
         if vcpus > from.max_vcpus {
             return Err(Status::failed_precondition(format!(
-                "{what} restores a guest that can take up to {} vCPUs; {vcpus} were asked for",
+                "{what} restores a guest that can go up to {} vCPUs (its max_vcpus); {vcpus} \
+                 were asked for",
                 from.max_vcpus
             )));
         }
@@ -1250,6 +1324,7 @@ pub(crate) fn cgroup_limits(
     let charge = cpu::charge_millis(resources.vcpus, cap, reserve);
     burrow_vmm::Limits {
         cpu_max_millis: cap,
+        cpu_online_millis: cpu_online_millis(resources.vcpus.max(1), resources.max_vcpus),
         cpu_reserve_millis: reserve,
         cpu_weight: cpu::shares_to_weight(cpu::shares(resources.cpu_shares, charge)),
         cpuset_cpus: resources.cpuset_cpus.clone(),
@@ -1266,7 +1341,7 @@ pub(crate) fn cgroup_limits(
 /// boots and restores without it, since a cap below its vCPUs can stall a
 /// kernel boot past the agent's deadline.
 fn start_cpu_cap(vm: &Vm, limits: &burrow_vmm::Limits, sandbox: &str) {
-    if limits.cpu_max_millis == 0 {
+    if limits.cpu_cap_millis() == 0 {
         return;
     }
     if let Err(err) = vm.set_limits(limits) {
@@ -1967,6 +2042,9 @@ struct WarmOrigin {
 /// What a guest agent able to take public addresses names among its features.
 const PUBLIC_ADDRESSES: &str = "public-addresses";
 
+/// What a guest agent able to bring vCPUs online names among its features.
+const FEATURE_SET_CPUS: &str = "set-cpus";
+
 /// What the guest calls the feed of command output it keeps for the host.
 pub const OUTPUT_FEED: &str = "output-feed";
 
@@ -2327,20 +2405,17 @@ impl RunningSandbox {
     /// vCPUs this sandbox is promised, whether or not its VMM is running.
     /// The machine a restore of this sandbox's state comes back as.
     fn restored_shape(&self) -> RestoredShape {
-        let (max_vcpus, cpu_floor_millis) = {
+        let cpu_floor_millis = {
             let spec = self.spec.lock().unwrap();
-            (
-                spec.cpu.max_vcpus,
-                spec.limits
-                    .cpu_max_millis
-                    .max(spec.limits.cpu_reserve_millis),
-            )
+            spec.limits
+                .cpu_max_millis
+                .max(spec.limits.cpu_reserve_millis)
         };
         RestoredShape {
             hypervisor: self.hypervisor,
             guest_os: self.guest_os(),
             vcpus: self.vcpus(),
-            max_vcpus,
+            max_vcpus: self.max_vcpus(),
             mem_mib: self.mem_mib(),
             boot_mem_mib: self.boot_mem_mib(),
             max_mem_mib: self.max_mem_mib(),
@@ -2351,6 +2426,19 @@ impl RunningSandbox {
 
     pub fn vcpus(&self) -> u32 {
         self.spec.lock().unwrap().cpu.vcpus
+    }
+
+    /// What the vCPUs may go up to while the VM runs.
+    pub fn max_vcpus(&self) -> u32 {
+        let max = self
+            .base_record
+            .lock()
+            .unwrap()
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.resources.as_ref())
+            .map_or(0, |resources| resources.max_vcpus);
+        max.max(self.vcpus())
     }
 
     /// Host memory the running VM holds; 0 without one, or while a suspend
@@ -3770,6 +3858,7 @@ impl RunningSandbox {
             mem_mib: self.mem_mib(),
             boot_mem_mib: self.boot_mem_mib(),
             max_mem_mib: self.max_mem_mib(),
+            max_vcpus: self.max_vcpus(),
             is_nested_virt_enabled: self.is_nested_virt_enabled(),
             disk_mib: size_mib(&dest.join(crate::rootdisk::ROOT_DISK)),
             kernel,
@@ -3805,6 +3894,7 @@ impl RunningSandbox {
             mem_mib: self.mem_mib(),
             boot_mem_mib: self.boot_mem_mib(),
             max_mem_mib: self.max_mem_mib(),
+            max_vcpus: self.max_vcpus(),
             is_nested_virt_enabled: false,
             disk_mib: size_mib(&dest.join(burrow_vmm::VZ_DISK_FILE)),
             kernel: None,
@@ -4351,6 +4441,7 @@ struct ShapeKey {
     vcpus: u32,
     mem_mib: u32,
     max_mem_mib: u32,
+    max_vcpus: u32,
 }
 
 impl ShapeKey {
@@ -4361,6 +4452,7 @@ impl ShapeKey {
             vcpus: shape.vcpus,
             mem_mib: shape.mem_mib,
             max_mem_mib: shape.max_mem_mib,
+            max_vcpus: shape.max_vcpus,
         }
     }
 
@@ -4370,6 +4462,7 @@ impl ShapeKey {
             mem_mib: self.mem_mib,
             disk_mib: 0,
             max_mem_mib: self.max_mem_mib,
+            max_vcpus: self.max_vcpus,
         }
     }
 }
@@ -7948,12 +8041,12 @@ impl SandboxManager {
                     Ok(()) => match slot.as_ref() {
                         None => outcome(ResourceChange::NextBoot, current_vcpus, want),
                         Some(vm) => {
-                            let max_vcpus = sandbox.spec.lock().unwrap().cpu.max_vcpus;
-                            if !sandbox.hypervisor.capabilities().is_vcpu_hotplug_supported {
+                            let max_vcpus = sandbox.max_vcpus();
+                            if !can_resize_vcpus(sandbox.hypervisor, guest_os) {
                                 refuse(
                                     &format!(
-                                        "{} cannot change a running guest's vCPUs; shut {id} \
-                                     down, update it, and boot it",
+                                        "a {guest_os} guest under {} cannot change its vCPUs \
+                                         while it runs; shut {id} down, update it, and boot it",
                                         sandbox.hypervisor
                                     ),
                                     current_vcpus,
@@ -7961,21 +8054,16 @@ impl SandboxManager {
                             } else if want > max_vcpus {
                                 refuse(
                                     &format!(
-                                        "sandbox {id} was booted able to take up to {max_vcpus} \
-                                     vCPUs; shut it down, update it, and boot it for more"
+                                        "sandbox {id} was booted able to go up to {max_vcpus} \
+                                         vCPUs (its max_vcpus); shut it down, update it, and \
+                                         boot it for more"
                                     ),
                                     current_vcpus,
                                 )
                             } else {
-                                match vm.resize_vcpus(want).await {
+                                match self.resize_vcpus(sandbox, vm, guest_os, want).await {
                                     Ok(()) => outcome(ResourceChange::Live, current_vcpus, want),
-                                    Err(err) => refuse(
-                                        &format!(
-                                            "{} refused the change: {err}",
-                                            sandbox.hypervisor
-                                        ),
-                                        current_vcpus,
-                                    ),
+                                    Err(reason) => refuse(&reason, current_vcpus),
                                 }
                             }
                         }
@@ -8071,6 +8159,83 @@ impl SandboxManager {
             self.persist(sandbox).await;
         }
         Ok((vcpus, mem_mib))
+    }
+
+    /// Changes a running guest's vCPUs within its ceiling: a Linux guest's
+    /// agent brings parked ones online or parks them again, with its cgroup
+    /// following them, and a Windows guest is given more by ACPI hotplug.
+    async fn resize_vcpus(
+        &self,
+        sandbox: &RunningSandbox,
+        vm: &Vm,
+        guest_os: burrow_vmm::GuestOs,
+        want: u32,
+    ) -> Result<(), String> {
+        let is_acpi = guest_os.profile().vcpu_resize == Some(VcpuResize::Acpi);
+        if !is_acpi {
+            match sandbox.agent_has(FEATURE_SET_CPUS).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!(
+                        "the agent in sandbox {} cannot bring vCPUs online; boot it again to have \
+                         it upgraded",
+                        sandbox.id()
+                    ));
+                }
+                Err(err) => return Err(err.message().to_string()),
+            }
+        }
+        let limits = sandbox.spec.lock().unwrap().limits.clone();
+        let next = burrow_vmm::Limits {
+            cpu_online_millis: cpu_online_millis(want, sandbox.max_vcpus()),
+            ..limits.clone()
+        };
+        // A VMM the node runs without a cgroup has no cap to move.
+        let cap = |limits: &burrow_vmm::Limits| match vm.set_limits(limits) {
+            Err(burrow_vmm::Error::CgroupUnavailable { .. }) => Ok(()),
+            set => set,
+        };
+        let is_growing = want > sandbox.vcpus();
+        if is_growing && let Err(err) = cap(&next) {
+            return Err(format!("could not raise the host CPU cap: {err}"));
+        }
+        let online = match is_acpi {
+            true => vm
+                .resize_vcpus(want)
+                .await
+                .map(|()| want)
+                .map_err(|err| format!("{} refused the change: {err}", sandbox.hypervisor)),
+            false => match sandbox.reach_agent().await {
+                Ok(mut agent) => agent
+                    .set_cpus(burrow_proto::guest::v1::SetCpusRequest { online: want })
+                    .await
+                    .map(|response| response.into_inner().online)
+                    .map_err(|err| format!("the guest refused the change: {}", err.message())),
+                Err(err) => Err(err.message().to_string()),
+            },
+        };
+        match online {
+            Ok(online) if online == want => {
+                if !is_growing && let Err(err) = cap(&next) {
+                    tracing::warn!(sandbox = sandbox.id(), %err, "could not lower the host CPU cap");
+                }
+                sandbox.spec.lock().unwrap().limits = next;
+                Ok(())
+            }
+            outcome => {
+                let _ = cap(&limits);
+                if !is_acpi && let Ok(mut agent) = sandbox.reach_agent().await {
+                    let current = sandbox.vcpus();
+                    let _ = agent
+                        .set_cpus(burrow_proto::guest::v1::SetCpusRequest { online: current })
+                        .await;
+                }
+                Err(match outcome {
+                    Ok(online) => format!("the guest has {online} vCPUs online, not {want}"),
+                    Err(reason) => reason,
+                })
+            }
+        }
     }
 
     /// Plugs memory into a running guest or unplugs it, as far as the guest
@@ -8631,6 +8796,7 @@ impl SandboxManager {
             vcpus: shape.vcpus,
             mem_mib: shape.mem_mib,
             max_mem_mib: shape.max_mem_mib,
+            max_vcpus: shape.max_vcpus,
         };
         // Claimed before the task is spawned, so a burst of creates of one
         // shape queues one build rather than one each.
@@ -8711,6 +8877,13 @@ impl SandboxManager {
             true => shape,
             false => crate::warm::Shape {
                 max_mem_mib: shape.mem_mib,
+                ..shape
+            },
+        };
+        let shape = match can_resize_vcpus(hypervisor, guest_os) {
+            true => shape,
+            false => crate::warm::Shape {
+                max_vcpus: shape.vcpus,
                 ..shape
             },
         };
@@ -8944,6 +9117,7 @@ impl SandboxManager {
             vcpus: shape.vcpus,
             mem_mib: shape.mem_mib,
             max_mem_mib: shape.max_mem_mib,
+            max_vcpus: shape.max_vcpus,
         });
         let disk_mib = self.config.warm.pinned_disk_mib(shape).unwrap_or(0);
         self.warm_in_background(
@@ -8953,6 +9127,7 @@ impl SandboxManager {
                 mem_mib: shape.mem_mib,
                 disk_mib,
                 max_mem_mib: shape.max_mem_mib,
+                max_vcpus: shape.max_vcpus,
                 ..Default::default()
             },
         );
@@ -9042,6 +9217,7 @@ impl SandboxManager {
                 vcpus: warm.shape.vcpus,
                 mem_mib: warm.shape.mem_mib,
                 max_mem_mib: warm.shape.max_mem_mib,
+                max_vcpus: warm.shape.max_vcpus,
             });
             tracing::info!(
                 template,
@@ -9134,6 +9310,7 @@ impl SandboxManager {
                     vcpus: key.vcpus,
                     mem_mib: key.mem_mib,
                     max_mem_mib: key.max_mem_mib,
+                    max_vcpus: key.max_vcpus,
                     ..Default::default()
                 }),
                 is_pinned: self.config.warm.is_pinned(key.shape()),
@@ -10225,6 +10402,7 @@ impl SandboxManager {
             }
         };
         pin_boot_memory(&mut resources, hypervisor, guest_os)?;
+        pin_boot_vcpus(&mut resources, hypervisor, guest_os)?;
         // The record says the size the disk is, not the size it defaulted to.
         policy.resources = Some(resources.clone());
         let disk = Admitted {
@@ -11245,9 +11423,11 @@ impl SandboxManager {
                 mem_mib: snapshot.shape.mem_mib,
                 disk_mib: snapshot.shape.disk_mib,
                 max_mem_mib: snapshot.shape.max_mem_mib,
+                max_vcpus: snapshot.shape.max_vcpus,
                 ..Default::default()
             };
             pin_boot_memory(&mut resources, hypervisor, guest_os)?;
+            pin_boot_vcpus(&mut resources, hypervisor, guest_os)?;
             let mut spec = crate::spec::sandbox(
                 &self.config,
                 &crate::spec::Guest {
@@ -11623,13 +11803,11 @@ impl SandboxManager {
             &manifest.hypervisor_version,
             memory,
         )?;
-        // The vCPUs its VM booted able to take are in the snapshot's own
-        // state, which says nothing of them here, so none are added.
         let from = RestoredShape {
             hypervisor,
             guest_os: burrow_vmm::GuestOs::from_record(&manifest.guest_os).unwrap_or_default(),
             vcpus: manifest.vcpus,
-            max_vcpus: manifest.vcpus,
+            max_vcpus: manifest.max_vcpus,
             mem_mib: manifest.mem_mib,
             boot_mem_mib: manifest.boot_mem_mib,
             max_mem_mib: manifest.max_mem_mib,
@@ -11789,7 +11967,7 @@ impl SandboxManager {
                 .machine()
                 .map_or_else(|_| Default::default(), |(_, os)| os),
             vcpus: manifest.vcpus,
-            max_vcpus: manifest.vcpus,
+            max_vcpus: manifest.max_vcpus,
             mem_mib: manifest.mem_mib,
             boot_mem_mib: manifest.boot_mem_mib,
             max_mem_mib: manifest.max_mem_mib,
@@ -13215,7 +13393,9 @@ impl SandboxManager {
         let mut resources = policy.resources.clone().unwrap_or_default();
         let pending = sandbox.base_record.lock().unwrap().pending_resources.take();
         take_pending(&mut resources, pending);
-        if let Err(err) = pin_boot_memory(&mut resources, sandbox.hypervisor, guest_os) {
+        if let Err(err) = pin_boot_memory(&mut resources, sandbox.hypervisor, guest_os)
+            .and_then(|()| pin_boot_vcpus(&mut resources, sandbox.hypervisor, guest_os))
+        {
             self.volumes.release_all(id);
             return Err(err);
         }
@@ -13929,6 +14109,7 @@ impl SandboxManager {
             mem_mib: sandbox.mem_mib(),
             boot_mem_mib: sandbox.boot_mem_mib(),
             max_mem_mib: sandbox.max_mem_mib(),
+            max_vcpus: sandbox.max_vcpus(),
             is_nested_virt_enabled: sandbox.is_nested_virt_enabled(),
             disk_mib: size_mib(&sandbox.disk_path()),
             is_systemd,
@@ -16623,14 +16804,9 @@ pub(crate) mod tests {
                 ..Default::default()
             }
         );
-        let ch = restored(Hypervisor::CloudHypervisor);
-        let vcpus = plan_reshape("a fork", &ch, &wanted(4, 0, 0));
-        match Hypervisor::CloudHypervisor
-            .capabilities()
-            .is_vcpu_hotplug_supported
-        {
-            true => assert_eq!(vcpus.unwrap().vcpus, Some(4)),
-            false => assert_eq!(vcpus.unwrap_err().code(), tonic::Code::FailedPrecondition),
+        for hypervisor in [Hypervisor::Firecracker, Hypervisor::CloudHypervisor] {
+            let vcpus = plan_reshape("a fork", &restored(hypervisor), &wanted(4, 0, 0));
+            assert_eq!(vcpus.unwrap().vcpus, Some(4));
         }
     }
 
@@ -16642,7 +16818,7 @@ pub(crate) mod tests {
             plan_reshape("a fork", from, &want).unwrap_err().code()
         };
         let precondition = tonic::Code::FailedPrecondition;
-        assert_eq!(refused(&fc, wanted(2, 0, 0)), precondition);
+        assert_eq!(refused(&fc, wanted(5, 0, 0)), precondition);
         assert_eq!(refused(&fc, wanted(0, 8194, 0)), precondition);
         assert_eq!(refused(&fc, wanted(0, 256, 0)), precondition);
         assert_eq!(refused(&fc, wanted(0, 0, 1024)), precondition);
@@ -16757,6 +16933,38 @@ pub(crate) mod tests {
 
     /// A sandbox grows to 16 times its memory by default, within the node's
     /// cap, and its region is rounded up to what both backends size one in.
+    /// A sandbox can go up to twice its vCPUs within the node's CPUs,
+    /// and is held to those online while any are parked.
+    #[test]
+    fn vcpus_go_up_to_the_default_ceiling() {
+        use burrow_vmm::GuestOs;
+        let node = node_cpus();
+        assert_eq!(max_vcpus(1, 0), 2.min(node).max(1));
+        assert_eq!(max_vcpus(64, 0), 64);
+        assert_eq!(max_vcpus(2, 6), 6);
+        assert_eq!(max_vcpus(4, 2), 4);
+        assert_eq!(cpu_online_millis(2, 8), 3000);
+        assert_eq!(cpu_online_millis(2, 2), 0);
+
+        let mut linux = common::ResourcePolicy {
+            vcpus: 2,
+            max_vcpus: 8,
+            ..Default::default()
+        };
+        pin_boot_vcpus(&mut linux, Hypervisor::Firecracker, GuestOs::Linux).unwrap();
+        assert_eq!(linux.max_vcpus, 8);
+        linux.max_vcpus = 33;
+        assert!(pin_boot_vcpus(&mut linux, Hypervisor::Firecracker, GuestOs::Linux).is_err());
+        let mut mac = common::ResourcePolicy {
+            vcpus: 4,
+            ..Default::default()
+        };
+        pin_boot_vcpus(&mut mac, Hypervisor::Vz, GuestOs::MacOs).unwrap();
+        assert_eq!(mac.max_vcpus, 4);
+        mac.max_vcpus = 8;
+        assert!(pin_boot_vcpus(&mut mac, Hypervisor::Vz, GuestOs::MacOs).is_err());
+    }
+
     #[test]
     fn memory_grows_to_the_default_limit_through_a_rounded_region() {
         use burrow_vmm::GuestOs;
@@ -17757,8 +17965,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_broken_warm_snapshot_is_discarded_and_rebuilt() {
         let manager = manager().await;
-        let dir = crate::warm::warm_dir(&manager.config.builds_dir(), "app")
-            .join("firecracker-2x2048-16384");
+        let dir = crate::warm::warm_dir(&manager.config.builds_dir(), "app").join(match max_vcpus(
+            2, 0,
+        ) {
+            2 => "firecracker-2x2048-16384".to_string(),
+            ceiling => format!("firecracker-2x2048-16384-c{ceiling}"),
+        });
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let layout = Hypervisor::Firecracker.layout();
         for file in layout.files() {
@@ -19097,6 +19309,7 @@ pub(crate) mod tests {
                 mem_mib: 512,
                 disk_mib: 0,
                 max_mem_mib: 0,
+                max_vcpus: 0,
             },
         };
         let err = anyhow::anyhow!("agent did not accept");
@@ -19157,6 +19370,7 @@ pub(crate) mod tests {
                     mem_mib: 512,
                     disk_mib: 0,
                     max_mem_mib: 0,
+                    max_vcpus: 0,
                 },
             }),
         );
@@ -19583,16 +19797,21 @@ pub(crate) mod tests {
             mem_mib: 3072,
             disk_mib: 1025,
             max_mem_mib: 0,
+            max_vcpus: 0,
         }
         .resolved();
         let dir = crate::warm::warm_dir(&manager.config.builds_dir(), template)
             .join(existing.dir_name(Hypervisor::Firecracker));
         crate::warm::shape_tests::write_snapshot(
             &dir,
-            "10",
+            "11",
             &format!(
-                "{} {} {} {}",
-                existing.vcpus, existing.mem_mib, existing.disk_mib, existing.max_mem_mib
+                "{} {} {} {} {}",
+                existing.vcpus,
+                existing.mem_mib,
+                existing.disk_mib,
+                existing.max_mem_mib,
+                existing.max_vcpus
             ),
         );
 
@@ -19630,6 +19849,7 @@ pub(crate) mod tests {
             mem_mib: 3072,
             disk_mib: 30720,
             max_mem_mib: 0,
+            max_vcpus: 0,
         }
         .resolved();
         let unpinned = crate::warm::Shape {
@@ -19637,6 +19857,7 @@ pub(crate) mod tests {
             mem_mib: 2048,
             disk_mib: 1025,
             max_mem_mib: 0,
+            max_vcpus: 0,
         }
         .resolved();
         manager.config.warm = crate::warm::WarmPolicy {
@@ -19651,18 +19872,22 @@ pub(crate) mod tests {
         let unpinned_dir = warm_root.join(unpinned.dir_name(Hypervisor::Firecracker));
         crate::warm::shape_tests::write_snapshot(
             &pinned_dir,
-            "10",
+            "11",
             &format!(
-                "{} {} {} {}",
-                pinned.vcpus, pinned.mem_mib, 1025, pinned.max_mem_mib
+                "{} {} {} {} {}",
+                pinned.vcpus, pinned.mem_mib, 1025, pinned.max_mem_mib, pinned.max_vcpus
             ),
         );
         crate::warm::shape_tests::write_snapshot(
             &unpinned_dir,
-            "10",
+            "11",
             &format!(
-                "{} {} {} {}",
-                unpinned.vcpus, unpinned.mem_mib, unpinned.disk_mib, unpinned.max_mem_mib
+                "{} {} {} {} {}",
+                unpinned.vcpus,
+                unpinned.mem_mib,
+                unpinned.disk_mib,
+                unpinned.max_mem_mib,
+                unpinned.max_vcpus
             ),
         );
 

@@ -565,6 +565,12 @@ class Sandbox(ShutilMixin, SubprocessMixin):
         return self._info.policy.resources.max_memory_mib
 
     @property
+    def max_vcpus(self) -> int:
+        """How far `update_resources` can take the vCPUs while the sandbox
+        runs."""
+        return self._info.policy.resources.max_vcpus
+
+    @property
     def disk_mib(self) -> int:
         """The root disk's size, as of the last call that returned the sandbox
         record."""

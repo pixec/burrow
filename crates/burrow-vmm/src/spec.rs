@@ -142,12 +142,29 @@ pub struct MachineSpec {
 
 #[derive(Debug, Clone)]
 pub struct CpuSpec {
+    /// The vCPUs the guest has online.
     pub vcpus: u32,
-    /// vCPUs the guest is booted able to take, where
-    /// [`Capabilities::is_vcpu_hotplug_supported`]; never below `vcpus`.
+    /// The vCPUs the guest can go up to while it runs; 0 or `vcpus` for
+    /// none above them. A Linux guest is booted with all of them and those
+    /// above `vcpus` offline ([`Self::boot_arg`]); a Windows guest is given
+    /// them by ACPI hotplug, where
+    /// [`Capabilities::is_acpi_vcpu_hotplug_supported`].
     pub max_vcpus: u32,
     /// What the guest's CPU hides of the host's, applied at boot.
     pub template: crate::CpuTemplate,
+}
+
+impl CpuSpec {
+    /// The vCPUs the guest can go up to, never below those it has.
+    pub fn ceiling(&self) -> u32 {
+        self.max_vcpus.max(self.vcpus)
+    }
+
+    /// The kernel argument that keeps a Linux guest's vCPUs above `vcpus`
+    /// offline from boot, for its agent to bring online; none without any.
+    pub fn boot_arg(&self) -> Option<String> {
+        (self.ceiling() > self.vcpus).then(|| format!("maxcpus={}", self.vcpus))
+    }
 }
 
 #[derive(Debug, Clone)]

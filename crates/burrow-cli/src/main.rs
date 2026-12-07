@@ -384,8 +384,9 @@ enum Command {
         /// moved. Repeatable.
         #[arg(long = "node-label")]
         node_labels: Vec<String>,
-        /// vCPUs for the child, plugged in once it restores; only where the
-        /// hypervisor hotplugs them. Omitted keeps the source's.
+        /// vCPUs for the child, brought online or taken offline once it
+        /// restores, within the source's max vCPUs. Omitted keeps the
+        /// source's.
         #[arg(long)]
         vcpus: Option<u32>,
         /// Memory for the child: MiB, or a number with m or g. Plugged or
@@ -880,9 +881,10 @@ enum ConfigCommand {
     },
     /// Change a sandbox's vCPUs, memory, root disk and host limits.
     ///
-    /// A running sandbox takes what its hypervisor can hotplug: a bigger disk
-    /// and memory under Firecracker and Cloud Hypervisor, and vCPUs under
-    /// Cloud Hypervisor on x86_64. Memory moves between what the sandbox
+    /// A running sandbox takes what its hypervisor can hotplug: a bigger disk,
+    /// memory, and vCPUs up to its max vCPUs (`create --max-vcpus`) under
+    /// Firecracker and Cloud Hypervisor. A Windows guest takes more vCPUs
+    /// only, and only on x86_64. Memory moves between what the sandbox
     /// booted with and its max memory (`create --max-mem-mib`); a shrink stops
     /// short when the guest cannot empty enough memory, and says how far it
     /// got. A shut-down one (`burrow shutdown`) takes everything: vCPUs and
@@ -1227,6 +1229,11 @@ struct CreateFlags {
     /// room to grow.
     #[arg(long = "max-mem-mib", alias = "max-mem", value_parser = parse_size_mib)]
     max_mem_mib: Option<u32>,
+    /// How far `config resources --vcpus` can take the vCPUs while the
+    /// sandbox runs. Defaults to twice the vCPUs, within the node's CPUs;
+    /// the same as --vcpus gives it no room to grow.
+    #[arg(long = "max-vcpus")]
+    max_vcpus: Option<u32>,
     /// Root disk in MiB, as the guest sees it: at least the template's image.
     /// Defaults to the image plus 1024. Resized later with `burrow config
     /// resources --disk-mib`.
@@ -1363,6 +1370,7 @@ impl CreateFlags {
             || self.vcpus.is_some()
             || self.mem_mib.is_some()
             || self.max_mem_mib.is_some()
+            || self.max_vcpus.is_some()
             || self.disk_mib.is_some()
             || self.is_nested_virt_enabled
             || self.limits.is_stated()
@@ -4688,6 +4696,7 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
         vcpus,
         mem_mib,
         max_mem_mib,
+        max_vcpus,
         disk_mib,
         is_nested_virt_enabled,
         limits,
@@ -4744,6 +4753,7 @@ fn create_request(flags: CreateFlags) -> anyhow::Result<api::CreateSandboxReques
                 cpuset_cpus: limits.cpuset_cpus.unwrap_or_default(),
                 blkio_weight: limits.blkio_weight.unwrap_or(0),
                 max_mem_mib: max_mem_mib.unwrap_or(0),
+                max_vcpus: max_vcpus.unwrap_or(0),
                 is_nested_virt_enabled,
                 ..Default::default()
             }),
@@ -6838,6 +6848,9 @@ fn print_config(sandbox: &common::Sandbox) {
         // 0 is stored to mean "whatever the node gives out", so printing it
         // raw tells a reader nothing about the machine they actually have.
         field("vcpus", &shape_value(resources.vcpus as u64, 1));
+        if resources.max_vcpus > resources.vcpus {
+            field("max-vcpus", &resources.max_vcpus.to_string());
+        }
         field("cpus", &host_limits_text(resources));
         field("mem-mib", &shape_value(resources.mem_mib as u64, 512));
         if resources.max_mem_mib > resources.mem_mib {
@@ -7908,6 +7921,7 @@ fn sandbox_json(sandbox: &common::Sandbox) -> String {
             "vcpus": resources.vcpus,
             "mem_mib": resources.mem_mib,
             "max_mem_mib": resources.max_mem_mib,
+            "max_vcpus": resources.max_vcpus,
             "boot_mem_mib": resources.boot_mem_mib,
             "disk_mib": resources.disk_mib,
             "cpus": resources.cpus,
@@ -9282,6 +9296,7 @@ mod tests {
                 vcpus: None,
                 mem_mib: None,
                 max_mem_mib: None,
+                max_vcpus: None,
                 disk_mib: None,
                 is_nested_virt_enabled: false,
                 limits: Default::default(),

@@ -260,6 +260,12 @@ export interface ResourceOptions {
    */
   maxMemoryMib?: number;
   /**
+   * How far `vcpus` can go while the sandbox runs. 0 is the node's default,
+   * twice `vcpus` within the node's CPUs; set to `vcpus`, the sandbox gets
+   * no room to grow.
+   */
+  maxVcpus?: number;
+  /**
    * Give the guest a /dev/kvm of its own (x86_64 only, on a
    * node with nested virtualization). Fixed at create; always boots cold.
    */

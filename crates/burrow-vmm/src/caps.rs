@@ -50,7 +50,8 @@ impl HypervisorExt for Hypervisor {
                 is_tap_multi_queue: false,
                 is_disk_io_limited: true,
                 is_live_disk_growth_supported: true,
-                is_vcpu_hotplug_supported: false,
+                is_acpi_vcpu_hotplug_supported: false,
+                max_vcpus: 32,
                 is_memory_hotplug_supported: true,
                 is_acpi_memory_hotplug_supported: false,
                 // Burrow's build saves and restores the nested state.
@@ -84,7 +85,8 @@ impl HypervisorExt for Hypervisor {
                 is_live_disk_growth_supported: true,
                 // arm64 KVM creates every vCPU before the VM first runs, and
                 // refuses one created after with EBUSY.
-                is_vcpu_hotplug_supported: cfg!(target_arch = "x86_64"),
+                is_acpi_vcpu_hotplug_supported: cfg!(target_arch = "x86_64"),
+                max_vcpus: 254,
                 is_memory_hotplug_supported: true,
                 is_acpi_memory_hotplug_supported: cfg!(target_arch = "x86_64"),
                 is_nested_virt_supported: cfg!(target_arch = "x86_64"),
@@ -107,7 +109,9 @@ impl HypervisorExt for Hypervisor {
                 is_tap_multi_queue: false,
                 is_disk_io_limited: false,
                 is_live_disk_growth_supported: false,
-                is_vcpu_hotplug_supported: false,
+                is_acpi_vcpu_hotplug_supported: false,
+                // Fixed when the machine is configured.
+                max_vcpus: 0,
                 // A running machine's memory can only be ballooned below what
                 // it was configured with, never raised.
                 is_memory_hotplug_supported: false,
@@ -181,9 +185,15 @@ pub struct Capabilities {
     /// grow the filesystem on it. Without it a disk grows only while its
     /// sandbox is shut down.
     pub is_live_disk_growth_supported: bool,
-    /// A running guest can be given vCPUs up to [`crate::CpuSpec::max_vcpus`] and
-    /// have them taken away again ([`crate::Vm::resize_vcpus`]).
-    pub is_vcpu_hotplug_supported: bool,
+    /// A Windows guest, which cannot be booted with vCPUs parked, can be
+    /// given vCPUs up to [`crate::CpuSpec::max_vcpus`] through ACPI hotplug
+    /// while it runs ([`crate::Vm::resize_vcpus`]). A Linux guest is booted
+    /// with every vCPU up to that ceiling instead and brings them online
+    /// itself, under any backend.
+    pub is_acpi_vcpu_hotplug_supported: bool,
+    /// The most vCPUs a guest can be booted with, 0 where a running guest's
+    /// never change.
+    pub max_vcpus: u32,
     /// A Linux guest can be booted with a virtio-mem region of
     /// [`crate::MemorySpec::hotplug_mib`] and have memory plugged into it and
     /// unplugged from it while it runs ([`crate::Vm::resize_memory`]). The guest

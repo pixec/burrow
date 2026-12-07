@@ -113,7 +113,7 @@ test("memory grows live, and a shrink says where it stopped", async () => {
 
 test("a growth limit goes out with a create policy", async () => {
   const { toResourcePolicy } = await import("../dist/policy.js");
-  assert.deepEqual(toResourcePolicy({ memoryMib: 1024, maxMemoryMib: 16384 }), {
+  assert.deepEqual(toResourcePolicy({ memoryMib: 1024, maxMemoryMib: 16384, maxVcpus: 4 }), {
     vcpus: 0,
     memMib: 1024,
     diskMib: 0,
@@ -123,6 +123,7 @@ test("a growth limit goes out with a create policy", async () => {
     cpusetCpus: "",
     blkioWeight: 0,
     maxMemMib: 16384,
+    maxVcpus: 4,
     isNestedVirtEnabled: false,
   });
 });

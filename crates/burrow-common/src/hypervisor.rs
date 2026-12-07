@@ -181,6 +181,7 @@ impl GuestOs {
                 boots_firmware: false,
                 is_root_freezable: true,
                 memory_hotplug: Some(MemoryHotplug::VirtioMem),
+                vcpu_resize: Some(VcpuResize::Online),
                 can_shrink_running: true,
                 can_shrink_disk: true,
                 can_reshape_restored: true,
@@ -201,6 +202,7 @@ impl GuestOs {
                 boots_firmware: true,
                 is_root_freezable: false,
                 memory_hotplug: Some(MemoryHotplug::Acpi),
+                vcpu_resize: Some(VcpuResize::Acpi),
                 can_shrink_running: false,
                 can_shrink_disk: false,
                 can_reshape_restored: true,
@@ -215,6 +217,7 @@ impl GuestOs {
                 boots_firmware: false,
                 is_root_freezable: false,
                 memory_hotplug: None,
+                vcpu_resize: None,
                 can_shrink_running: true,
                 can_shrink_disk: true,
                 can_reshape_restored: false,
@@ -251,6 +254,8 @@ pub struct GuestProfile {
     pub is_root_freezable: bool,
     /// How memory reaches the running guest, if it can.
     pub memory_hotplug: Option<MemoryHotplug>,
+    /// How the running guest's vCPUs change, if they can.
+    pub vcpu_resize: Option<VcpuResize>,
     /// vCPUs and memory can be taken from the running guest.
     pub can_shrink_running: bool,
     /// The disk can be shrunk while the guest is shut down.
@@ -276,6 +281,17 @@ pub enum MemoryHotplug {
     /// Into a virtio-mem region, and out of it again.
     VirtioMem,
     /// As ACPI DIMMs, which the guest never gives back.
+    Acpi,
+}
+
+/// How a running guest's vCPUs change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VcpuResize {
+    /// The guest boots with every vCPU up to its ceiling and those above its
+    /// count offline, and its agent brings them online and offline.
+    Online,
+    /// The VMM hotplugs them through ACPI, and the guest never gives one
+    /// back.
     Acpi,
 }
 

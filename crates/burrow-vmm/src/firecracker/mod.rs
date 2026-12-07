@@ -269,7 +269,7 @@ impl MicroVm {
     async fn configure(&self) -> Result<()> {
         self.api
             .set_machine_config(&MachineConfig {
-                vcpu_count: self.spec.cpu.vcpus,
+                vcpu_count: self.spec.cpu.ceiling(),
                 mem_size_mib: self.spec.memory.mib,
                 smt: None,
                 // A booted guest's memory is anonymous, so firecracker finds
@@ -298,10 +298,14 @@ impl MicroVm {
         }
 
         let (kernel, cmdline) = kernel(&self.spec)?;
+        let boot_args = match self.spec.cpu.boot_arg() {
+            Some(arg) => format!("{cmdline} {arg}"),
+            None => cmdline.to_string(),
+        };
         self.api
             .set_boot_source(&BootSource {
                 kernel_image_path: kernel.into(),
-                boot_args: cmdline.into(),
+                boot_args,
                 initrd_path: None,
             })
             .await?;

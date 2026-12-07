@@ -9,7 +9,10 @@
 //! `cpu.max` is set only for a sandbox that asked for a cap: one at the vCPU
 //! count throttled the VMM's device threads along with the vCPUs, stalling a
 //! busy guest for the rest of each period, and kept no neighbour safer than
-//! the weight does. A VMM starts without it: a cap below its vCPUs stalls a
+//! the weight does. A guest booted with vCPUs parked offline is held to
+//! those it has online plus room for the device threads, which its vCPUs
+//! never use up unless it brings parked ones online behind the host's back.
+//! A VMM starts without either: a cap below its vCPUs stalls a
 //! kernel boot past the agent's deadline, so its owner writes the cap with
 //! [`Cgroup::set_limits`] once the guest has answered.
 //!
@@ -61,6 +64,11 @@ pub struct Limits {
     /// Host CPU the VMM may consume, in thousandths of a CPU (`cpu.max`). 0
     /// means unlimited.
     pub cpu_max_millis: u64,
+    /// For a guest with vCPUs parked that it could bring online itself: its
+    /// vCPUs online and room for the VMM's own threads, in thousandths of a
+    /// CPU. `cpu.max` takes the lower of it and `cpu_max_millis`. 0 means
+    /// none.
+    pub cpu_online_millis: u64,
     /// Host CPU reserved for the VM, in thousandths of a CPU: what its node
     /// is charged and what `cpu_weight` was derived from. Not a cgroup file of
     /// its own. 0 means none.
@@ -84,7 +92,18 @@ impl Limits {
     pub fn uncapped(&self) -> Self {
         Self {
             cpu_max_millis: 0,
+            cpu_online_millis: 0,
             ..self.clone()
+        }
+    }
+
+    /// What `cpu.max` holds the VMM to, in thousandths of a CPU. 0 means
+    /// unlimited.
+    pub fn cpu_cap_millis(&self) -> u64 {
+        match (self.cpu_max_millis, self.cpu_online_millis) {
+            (0, online) => online,
+            (cap, 0) => cap,
+            (cap, online) => cap.min(online),
         }
     }
 }
@@ -239,7 +258,10 @@ impl Cgroup {
     /// Writes the CPU and IO limits, on a new cgroup or a running VMM's. One
     /// left at 0 or empty is put back to the kernel's default.
     pub fn set_limits(&self, limits: &Limits) -> Result<()> {
-        write(&self.path.join("cpu.max"), &cpu_max(limits.cpu_max_millis))?;
+        write(
+            &self.path.join("cpu.max"),
+            &cpu_max(limits.cpu_cap_millis()),
+        )?;
         let weight = match limits.cpu_weight {
             0 => DEFAULT_WEIGHT,
             weight => weight,
@@ -706,6 +728,20 @@ mod tests {
         assert_eq!(read("cpu.weight"), "20");
         assert_eq!(read("cpuset.cpus"), "0-1");
         assert_eq!(read("io.weight"), "default 4950");
+        for (cap, online, written) in [
+            (0, 2000, "200000 100000"),
+            (1500, 2000, "150000 100000"),
+            (3000, 2000, "200000 100000"),
+        ] {
+            cgroup
+                .set_limits(&Limits {
+                    cpu_max_millis: cap,
+                    cpu_online_millis: online,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(read("cpu.max"), written);
+        }
         cgroup.set_limits(&Limits::default()).unwrap();
         assert_eq!(read("cpu.max"), "max 100000");
         assert_eq!(read("cpu.weight"), "100");

@@ -117,6 +117,10 @@ class ResourcePolicy:
     # default, 16 times `memory_mib` within the node's limit; set to
     # `memory_mib`, the sandbox gets no room to grow.
     max_memory_mib: int = 0
+    # How far `vcpus` can go while the sandbox runs. 0 is the node's default,
+    # twice `vcpus` within the node's CPUs; set to `vcpus`, the sandbox
+    # gets no room to grow.
+    max_vcpus: int = 0
     # Give the guest a /dev/kvm of its own (x86_64 only, on a
     # node with nested virtualization). Fixed at create; always boots cold.
     nested_virt: bool = False

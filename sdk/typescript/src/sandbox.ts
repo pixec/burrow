@@ -651,6 +651,11 @@ export class Sandbox {
     return this.info.policy.resources.maxMemoryMib;
   }
 
+  /** How far {@link updateResources} can take the vCPUs while it runs. */
+  get maxVcpus(): number {
+    return this.info.policy.resources.maxVcpus;
+  }
+
   /**
    * What the sandbox has consumed, as of the last call that returned its
    * record; {@link refresh} for a current reading. Accumulated across every VM

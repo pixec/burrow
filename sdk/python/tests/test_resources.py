@@ -116,9 +116,12 @@ def test_a_growth_limit_goes_out_with_a_create_policy():
     from burrow import ResourcePolicy
     from burrow._policy import from_resources, to_resources
 
-    raw = to_resources(ResourcePolicy(memory_mib=1024, max_memory_mib=16384, boot_memory_mib=9))
-    assert (raw.mem_mib, raw.max_mem_mib, raw.boot_mem_mib) == (1024, 16384, 0)
+    raw = to_resources(
+        ResourcePolicy(memory_mib=1024, max_memory_mib=16384, max_vcpus=4, boot_memory_mib=9)
+    )
+    assert (raw.mem_mib, raw.max_mem_mib, raw.max_vcpus, raw.boot_mem_mib) == (1024, 16384, 4, 0)
     assert from_resources(raw).max_memory_mib == 16384
+    assert from_resources(raw).max_vcpus == 4
 
 
 def test_a_field_not_asked_for_is_absent_on_the_wire_and_in_the_answer(transport, sandbox):

@@ -71,7 +71,7 @@ const STAGING_PREFIX: &str = ".staging-";
 /// A manifest this build does not understand describes files it cannot safely
 /// restore, so the snapshot is ignored rather than guessed at.
 /// 2 seals the guest data it stores under the snapshot's data key.
-const MANIFEST_FORMAT: u32 = 2;
+const MANIFEST_FORMAT: u32 = 3;
 
 /// How long a staging directory may sit before it is read as a crash rather
 /// than a create still copying. Far longer than any snapshot takes to write.
@@ -102,6 +102,9 @@ pub struct Manifest {
     /// What the VM booted with, of `mem_mib`, and what it could grow to.
     pub boot_mem_mib: u32,
     pub max_mem_mib: u32,
+    /// What the vCPUs could go up to, all of which the VM booted with where
+    /// its guest parks those above `vcpus`.
+    pub max_vcpus: u32,
     /// The guest was shown the host's virtualization extensions, and its
     /// restore must be too.
     pub is_nested_virt_enabled: bool,
@@ -212,6 +215,7 @@ impl Manifest {
             mem_mib: self.mem_mib,
             disk_mib: self.disk_mib,
             max_mem_mib: self.max_mem_mib,
+            max_vcpus: self.max_vcpus,
             boot_mem_mib: self.boot_mem_mib,
             is_nested_virt_enabled: self.is_nested_virt_enabled,
             ..base
@@ -363,6 +367,7 @@ pub struct Staged {
     pub mem_mib: u32,
     pub boot_mem_mib: u32,
     pub max_mem_mib: u32,
+    pub max_vcpus: u32,
     pub is_nested_virt_enabled: bool,
     pub disk_mib: u32,
     pub hypervisor: burrow_vmm::Hypervisor,
@@ -492,6 +497,7 @@ impl SnapshotStore {
             mem_mib: staged.mem_mib,
             boot_mem_mib: staged.boot_mem_mib,
             max_mem_mib: staged.max_mem_mib,
+            max_vcpus: staged.max_vcpus,
             is_nested_virt_enabled: staged.is_nested_virt_enabled,
             disk_mib: staged.disk_mib,
             created_unix_ms: burrow_common::unix_now_ms(),
@@ -1695,6 +1701,7 @@ pub(crate) mod tests {
             mem_mib: 3072,
             boot_mem_mib: 1024,
             max_mem_mib: 16384,
+            max_vcpus: 0,
             is_nested_virt_enabled: false,
             disk_mib: 2048,
             created_unix_ms: burrow_common::unix_from_rfc3339(created_at).unwrap_or(0) * 1_000,
@@ -2092,6 +2099,7 @@ pub(crate) mod tests {
             mem_mib: 8192,
             boot_mem_mib: 8192,
             max_mem_mib: 8192,
+            max_vcpus: 0,
             is_nested_virt_enabled: false,
             disk_mib: 4,
             hypervisor: burrow_vmm::Hypervisor::Vz,
@@ -2208,6 +2216,7 @@ pub(crate) mod tests {
             mem_mib: 512,
             boot_mem_mib: 512,
             max_mem_mib: 512,
+            max_vcpus: 0,
             is_nested_virt_enabled: false,
             disk_mib: 1024,
             hypervisor: burrow_vmm::Hypervisor::Firecracker,

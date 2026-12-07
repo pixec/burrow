@@ -192,7 +192,10 @@ pub(crate) fn vm_config(
     let payload = match (&spec.boot, spec.guest_os) {
         (Boot::Kernel { kernel, cmdline }, GuestOs::Linux) => json!({
             "kernel": kernel,
-            "cmdline": format!("{cmdline}{console_arg}"),
+            "cmdline": match spec.cpu.boot_arg() {
+                Some(arg) => format!("{cmdline} {arg}{console_arg}"),
+                None => format!("{cmdline}{console_arg}"),
+            },
         }),
         (Boot::Firmware { .. }, GuestOs::Linux) => {
             json!({ "firmware": firmware(&spec.boot, config) })
@@ -233,7 +236,7 @@ pub(crate) fn vm_config(
         .map(|drive| disk(drive, spec.guest_os, spec.cpu.vcpus, &spec.devices.disk_io))
         .collect();
     let mut vm = json!({
-        "cpus": { "boot_vcpus": spec.cpu.vcpus, "max_vcpus": spec.cpu.max_vcpus.max(spec.cpu.vcpus) },
+        "cpus": { "boot_vcpus": boot_vcpus(spec), "max_vcpus": spec.cpu.ceiling() },
         "memory": memory(spec),
         "payload": payload,
         // In the order given, which is the order the guest probes and names
@@ -345,6 +348,16 @@ const MAX_PHYS_BITS: u8 = 46;
 /// restore, so a spec asking for another one is refused here, with both
 /// shapes named, rather than deep inside the VMM. An ACPI hotplug counts
 /// what it added in the recorded memory size, which virtio-mem does not.
+/// The vCPUs the VMM creates at boot: every one up to the ceiling for a
+/// Linux guest, which keeps those above its count offline, and its count for
+/// a Windows guest, which is given the rest by ACPI hotplug.
+fn boot_vcpus(spec: &MachineSpec) -> u32 {
+    match spec.guest_os {
+        GuestOs::Linux => spec.cpu.ceiling(),
+        _ => spec.cpu.vcpus,
+    }
+}
+
 pub(crate) fn retarget(snapshot: &mut Value, spec: &MachineSpec) -> Result<()> {
     let vcpus = snapshot["cpus"]["boot_vcpus"].as_u64().unwrap_or(0);
     let memory = snapshot["memory"]["size"].as_u64().unwrap_or(0) / MIB;
@@ -353,17 +366,18 @@ pub(crate) fn retarget(snapshot: &mut Value, spec: &MachineSpec) -> Result<()> {
         Some("Acpi") => spec.memory.mib + spec.memory.plugged_mib,
         _ => spec.memory.mib,
     };
+    let boot_vcpus = boot_vcpus(spec);
     if (vcpus, memory, region)
         != (
-            u64::from(spec.cpu.vcpus),
+            u64::from(boot_vcpus),
             u64::from(expected),
             u64::from(spec.memory.hotplug_mib),
         )
     {
         return Err(Error::Snapshot(format!(
             "the snapshot is of {vcpus} vcpu / {memory} MiB with {region} MiB to plug and this \
-             VM is {} vcpu / {expected} MiB with {} MiB to plug",
-            spec.cpu.vcpus, spec.memory.hotplug_mib
+             VM is {boot_vcpus} vcpu / {expected} MiB with {} MiB to plug",
+            spec.memory.hotplug_mib
         )));
     }
     match (
@@ -476,6 +490,15 @@ mod tests {
     fn the_machine_is_the_spec_with_relative_paths() {
         let vm = vm_config(&spec(), &config(), "aarch64").unwrap();
         assert_eq!(vm["cpus"], json!({ "boot_vcpus": 2, "max_vcpus": 2 }));
+        let mut parked = spec();
+        parked.cpu.max_vcpus = 8;
+        let vm = vm_config(&parked, &config(), "x86_64").unwrap();
+        assert_eq!(vm["cpus"], json!({ "boot_vcpus": 8, "max_vcpus": 8 }));
+        assert_eq!(
+            vm["payload"]["cmdline"],
+            "console=ttyS0 root=/dev/vda ro maxcpus=2"
+        );
+        let vm = vm_config(&spec(), &config(), "aarch64").unwrap();
         assert_eq!(vm["memory"]["size"], 1024 * 1024 * 1024u64);
         assert_eq!(vm["payload"]["kernel"], "vmlinux");
         assert_eq!(

@@ -108,6 +108,7 @@ test("a snapshot surfaces where it can be restored", () => {
     cpusetCpus: "",
     blkioWeight: 0,
     maxMemoryMib: 16384,
+    maxVcpus: 0,
     bootMemoryMib: 1024,
     nestedVirt: false,
   });

@@ -481,9 +481,10 @@ impl Vm {
         dispatch!(self, vm => vm.resize_disk(id, bytes).await)
     }
 
-    /// Sets the running guest's vCPUs to `vcpus`, within the
-    /// [`CpuSpec::max_vcpus`] it was booted with.
-    /// Only where [`Capabilities::is_vcpu_hotplug_supported`].
+    /// Hotplugs vCPUs into a running Windows guest up to `vcpus`, within the
+    /// [`CpuSpec::max_vcpus`] it was booted with. Only where
+    /// [`Capabilities::is_acpi_vcpu_hotplug_supported`]; a Linux guest's
+    /// agent brings its parked vCPUs online instead.
     pub async fn resize_vcpus(&self, vcpus: u32) -> Result<()> {
         dispatch!(self, vm => vm.resize_vcpus(vcpus).await)
     }

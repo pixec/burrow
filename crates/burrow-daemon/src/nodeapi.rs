@@ -2529,6 +2529,21 @@ fn max_mem_mib(mem_mib: u32, requested: u32) -> Result<u32, Status> {
     }
 }
 
+/// A vCPU ceiling as asked for, 0 being the node's default: at least the
+/// vCPUs, and at most what any sandbox may have.
+fn max_vcpus(vcpus: u32, requested: u32) -> Result<u32, Status> {
+    match requested {
+        0 => Ok(0),
+        n if n < vcpus => Err(Status::invalid_argument(format!(
+            "max_vcpus {n} is less than vcpus {vcpus}"
+        ))),
+        n if n > MAX_VCPUS => Err(Status::invalid_argument(format!(
+            "max_vcpus {n} out of range (1..={MAX_VCPUS})"
+        ))),
+        n => Ok(n),
+    }
+}
+
 /// A disk size as asked for, 0 being the template's image plus headroom,
 /// which only the template can say.
 fn disk_mib(requested: u32) -> Result<u32, Status> {
@@ -2553,6 +2568,7 @@ pub(crate) fn warm_request(
         mem_mib: mem_mib(resources.mem_mib)?,
         disk_mib: disk_mib(resources.disk_mib)?,
         max_mem_mib: resources.max_mem_mib,
+        max_vcpus: max_vcpus(vcpus(resources.vcpus)?, resources.max_vcpus)?,
     }
     .resolved())
 }
@@ -2602,7 +2618,7 @@ fn validate_policy(policy: &common::Policy) -> Result<(), Status> {
     }
     // Same ceilings as warm builds: firecracker is handed these verbatim.
     if let Some(resources) = &policy.resources {
-        vcpus(resources.vcpus)?;
+        max_vcpus(vcpus(resources.vcpus)?, resources.max_vcpus)?;
         max_mem_mib(mem_mib(resources.mem_mib)?, resources.max_mem_mib)?;
         disk_mib(resources.disk_mib)?;
         burrow_common::cpu::validate(
@@ -4225,6 +4241,10 @@ mod policy_tests {
         assert!(max_mem_mib(1024, 512).is_err());
         assert!(max_mem_mib(1024, 16385).is_err());
         assert_eq!(max_mem_mib(32768, 32768).unwrap(), 32768);
+        assert_eq!(max_vcpus(2, 0).unwrap(), 0);
+        assert_eq!(max_vcpus(2, 8).unwrap(), 8);
+        assert!(max_vcpus(2, 1).is_err());
+        assert!(max_vcpus(2, MAX_VCPUS + 1).is_err());
     }
 
     fn fs_req(op: api::fs_request::Op) -> api::FsRequest {

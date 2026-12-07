@@ -83,6 +83,16 @@ message ResourcePolicy {
   // template needs no kernel. Fixed at create and kept by snapshots. Such a sandbox always boots
   // cold: warm snapshots are taken without it.
   bool is_nested_virt_enabled = 11;
+  // How far `vcpus` can go while the sandbox runs. A Linux guest boots with
+  // every vCPU up to this many and those above `vcpus` offline, parked in
+  // the hypervisor at no cost to the host; UpdateResources brings them
+  // online and takes them offline again. A Windows guest under Cloud
+  // Hypervisor on x86_64 is given vCPUs up to it by ACPI hotplug and never
+  // gives one back. 0 is the node's default, twice `vcpus` within the
+  // node's CPU count and 32; set to `vcpus`, the guest gets no room. Fixed
+  // while a VM runs and kept by its snapshots, so a restore, a fork or a
+  // move keeps it too.
+  uint32 max_vcpus = 12;
 }
 
 // How long a sandbox stays paid for. All three are read by the same reaper on

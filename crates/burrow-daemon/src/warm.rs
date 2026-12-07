@@ -80,8 +80,11 @@ pub async fn hold_builds() -> tokio::sync::MutexGuard<'static, ()> {
 /// it takes, measured once when it is built, and the size of each of its
 /// files, which a restore checks them against.
 ///
+/// 11 boots a Linux guest with every vCPU up to its ceiling, those above its
+/// count parked, and records the ceiling in its shape.
+///
 /// A snapshot in any other format is discarded.
-const WARM_FORMAT: &str = "10";
+const WARM_FORMAT: &str = "11";
 
 /// Whether a warm snapshot's `format` file names the format this build writes.
 fn is_current_format(text: &str) -> bool {
@@ -258,6 +261,9 @@ pub struct Shape {
     /// What the memory can grow to, which sizes the snapshot's hotplug
     /// region. 0 is the node's default, which [`Self::resolved`] fills in.
     pub max_mem_mib: u32,
+    /// What the vCPUs can go up to, all of which a Linux guest boots with.
+    /// 0 is the node's default, which [`Self::resolved`] fills in.
+    pub max_vcpus: u32,
 }
 
 impl Shape {
@@ -272,14 +278,16 @@ impl Shape {
             },
             disk_mib: resources.disk_mib,
             max_mem_mib: resources.max_mem_mib,
+            max_vcpus: resources.max_vcpus,
         }
         .resolved()
     }
 
-    /// With the node's default for a growth limit left unset.
+    /// With the node's defaults for growth limits left unset.
     pub fn resolved(self) -> Self {
         Self {
             max_mem_mib: crate::sandbox::max_mem_mib(self.mem_mib, self.max_mem_mib),
+            max_vcpus: crate::sandbox::max_vcpus(self.vcpus, self.max_vcpus),
             ..self
         }
     }
@@ -288,18 +296,24 @@ impl Shape {
     /// in. The disk is left out: a create asking for a larger one restores
     /// the snapshot and grows it.
     pub(crate) fn dir_name(self, hypervisor: Hypervisor) -> String {
-        match self.max_mem_mib > self.mem_mib {
-            true => format!(
-                "{hypervisor}-{}x{}-{}",
-                self.vcpus, self.mem_mib, self.max_mem_mib
-            ),
-            false => format!("{hypervisor}-{}x{}", self.vcpus, self.mem_mib),
+        let mut name = format!("{hypervisor}-{}x{}", self.vcpus, self.mem_mib);
+        if self.max_mem_mib > self.mem_mib {
+            name.push_str(&format!("-{}", self.max_mem_mib));
         }
+        if self.max_vcpus > self.vcpus {
+            name.push_str(&format!("-c{}", self.max_vcpus));
+        }
+        name
     }
 
     pub(crate) fn is_machine(self, other: Shape) -> bool {
-        (self.vcpus, self.mem_mib, self.max_mem_mib)
-            == (other.vcpus, other.mem_mib, other.max_mem_mib)
+        (self.vcpus, self.mem_mib, self.max_mem_mib, self.max_vcpus)
+            == (
+                other.vcpus,
+                other.mem_mib,
+                other.max_mem_mib,
+                other.max_vcpus,
+            )
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -311,6 +325,7 @@ impl Shape {
             mem_mib: fields.next()?.parse().ok()?,
             disk_mib: fields.next()?.parse().ok()?,
             max_mem_mib: fields.next()?.parse().ok()?,
+            max_vcpus: fields.next()?.parse().ok()?,
         };
         // Another field means a format this build does not understand; cold
         // booting is the safe answer.
@@ -319,8 +334,8 @@ impl Shape {
 
     fn render(self) -> String {
         format!(
-            "{} {} {} {}",
-            self.vcpus, self.mem_mib, self.disk_mib, self.max_mem_mib
+            "{} {} {} {} {}",
+            self.vcpus, self.mem_mib, self.disk_mib, self.max_mem_mib, self.max_vcpus
         )
     }
 }
@@ -366,6 +381,7 @@ pub fn parse_shape(text: &str) -> Result<Shape, String> {
             .map_err(|_| format!("{text:?}: {mem_mib:?} is not MiB of memory"))?,
         disk_mib,
         max_mem_mib: 0,
+        max_vcpus: 0,
     })
 }
 
@@ -501,6 +517,7 @@ impl Warm {
                 mem_mib: self.shape.mem_mib,
                 disk_mib: self.shape.disk_mib,
                 max_mem_mib: self.shape.max_mem_mib,
+                max_vcpus: self.shape.max_vcpus,
                 ..Default::default()
             }),
             size_bytes: self.bytes,
@@ -1625,6 +1642,7 @@ pub(crate) mod shape_tests {
                 mem_mib: 512,
                 disk_mib: 0,
                 max_mem_mib: 8192,
+                max_vcpus: crate::sandbox::max_vcpus(1, 0),
             }
         );
     }
@@ -1636,6 +1654,7 @@ pub(crate) mod shape_tests {
             mem_mib: 2048,
             disk_mib: 4096,
             max_mem_mib: 4096,
+            max_vcpus: 8,
             ..Default::default()
         });
         assert_eq!(
@@ -1645,6 +1664,7 @@ pub(crate) mod shape_tests {
                 mem_mib: 2048,
                 disk_mib: 4096,
                 max_mem_mib: 4096,
+                max_vcpus: 8,
             }
         );
     }
@@ -1656,9 +1676,10 @@ pub(crate) mod shape_tests {
             mem_mib: 1024,
             disk_mib: 1324,
             max_mem_mib: 16384,
+            max_vcpus: 4,
         };
         assert_eq!(Shape::parse(&shape.render()), Some(shape));
-        assert_eq!(Shape::parse("  2   1024 1324 16384 \n"), Some(shape));
+        assert_eq!(Shape::parse("  2   1024 1324 16384 4 \n"), Some(shape));
     }
 
     #[test]
@@ -1670,9 +1691,10 @@ pub(crate) mod shape_tests {
             "2",
             "2 1024",
             "2 1024 1324",
-            "two 1024 1 1",
-            "2 lots 1 1",
-            "2 1024 1 1 1",
+            "2 1024 1324 16384",
+            "two 1024 1 1 1",
+            "2 lots 1 1 1",
+            "2 1024 1 1 1 1",
             "\n",
         ] {
             assert_eq!(Shape::parse(bad), None, "{bad:?} should not parse");
@@ -1681,10 +1703,10 @@ pub(crate) mod shape_tests {
 
     #[test]
     fn only_the_current_format_is_warm() {
-        assert_eq!(WARM_FORMAT, "10");
-        assert!(is_current_format("10"));
-        assert!(is_current_format("10\n"));
-        for other in ["", "9", "11"] {
+        assert_eq!(WARM_FORMAT, "11");
+        assert!(is_current_format("11"));
+        assert!(is_current_format("11\n"));
+        for other in ["", "10", "12"] {
             assert!(!is_current_format(other), "{other:?} is not current");
         }
     }
@@ -1698,6 +1720,7 @@ pub(crate) mod shape_tests {
                 mem_mib: 2048,
                 disk_mib: 0,
                 max_mem_mib: 0,
+                max_vcpus: 0,
             })
         );
         assert_eq!(
@@ -1707,6 +1730,7 @@ pub(crate) mod shape_tests {
                 mem_mib: 2048,
                 disk_mib: 30720,
                 max_mem_mib: 0,
+                max_vcpus: 0,
             })
         );
         for bad in [
@@ -1733,6 +1757,7 @@ pub(crate) mod shape_tests {
             mem_mib,
             disk_mib,
             max_mem_mib: mem_mib,
+            max_vcpus: 0,
         };
         assert_eq!(
             shape(2, 2048, 1324).dir_name(Hypervisor::Firecracker),
@@ -1772,6 +1797,7 @@ pub(crate) mod shape_tests {
                     mem_mib,
                     disk_mib: 1324,
                     max_mem_mib: 0,
+                    max_vcpus: 0,
                 }
                 .resolved(),
                 cpu: "none".into(),
@@ -1920,7 +1946,7 @@ pub(crate) mod shape_tests {
     #[test]
     fn a_snapshot_of_a_guest_shown_another_cpu_is_stale() {
         let dir = temp("cpu").join("firecracker-2x2048");
-        write_snapshot(&dir, WARM_FORMAT, "2 2048 1324 0");
+        write_snapshot(&dir, WARM_FORMAT, "2 2048 1324 0 0");
         assert_eq!(read_warm_now(&dir, None).unwrap().cpu, "none");
         std::fs::write(dir.join(CPU_FILE), "cb1-0123456789abcdef").unwrap();
         assert!(read_warm_now(&dir, None).is_none());
@@ -1978,12 +2004,12 @@ pub(crate) mod shape_tests {
         write_snapshot(
             &warm.join("firecracker-2x2048"),
             WARM_FORMAT,
-            "2 2048 1324 2048",
+            "2 2048 1324 2048 0",
         );
         write_snapshot(
             &warm.join("firecracker-1x512"),
             WARM_FORMAT,
-            "1 512 1324 512",
+            "1 512 1324 512 0",
         );
         std::fs::write(warm.join("firecracker-2x2048").join(USED_FILE), "1234").unwrap();
 
@@ -1992,6 +2018,7 @@ pub(crate) mod shape_tests {
             mem_mib,
             disk_mib: 4096,
             max_mem_mib: mem_mib,
+            max_vcpus: 0,
         };
         let found = find(&templates, "app", Hypervisor::Firecracker, wanted(2, 2048))
             .await
@@ -2025,7 +2052,7 @@ pub(crate) mod shape_tests {
         let templates = temp("broken");
         let wanted = parse_shape("2x2048").unwrap();
         let live = warm_dir(&templates, "app").join("firecracker-2x2048");
-        write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0");
+        write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0 0");
         assert!(
             find_broken(&templates, "app", Hypervisor::Firecracker, wanted)
                 .await
@@ -2043,7 +2070,7 @@ pub(crate) mod shape_tests {
             .unwrap();
         assert_eq!(broken, live);
 
-        write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0");
+        write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0 0");
         assert!(!discard_broken(&broken).await.unwrap());
         assert!(live.exists());
 
@@ -2067,11 +2094,11 @@ pub(crate) mod shape_tests {
             std::fs::hard_link(snapshot.join(state), sandbox.join(state)).unwrap();
         };
 
-        write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0");
+        write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0 0");
         link(&live);
         let restored = Restored::of(&sandbox.join(state)).unwrap();
         std::fs::remove_dir_all(&live).unwrap();
-        write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0");
+        write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0 0");
         assert!(!discard_restored(&live, &restored).await.unwrap());
         assert!(live.exists());
 
@@ -2093,7 +2120,7 @@ pub(crate) mod shape_tests {
         let live = warm_dir(&templates, "app").join("firecracker-2x2048");
         let layout = Hypervisor::Firecracker.layout();
         for file in layout.files().chain([ROOT_DISK]) {
-            write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0");
+            write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0 0");
             assert!(
                 find(&templates, "app", Hypervisor::Firecracker, wanted)
                     .await
@@ -2111,7 +2138,7 @@ pub(crate) mod shape_tests {
                 Some(live.clone())
             );
         }
-        write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0");
+        write_snapshot(&live, WARM_FORMAT, "2 2048 1324 0 0");
         std::fs::remove_file(live.join(SIZES_FILE)).unwrap();
         assert!(read_warm(&live, None).await.is_none());
         let _ = std::fs::remove_dir_all(templates.parent().unwrap());
@@ -2133,7 +2160,7 @@ pub(crate) mod shape_tests {
     async fn a_snapshot_with_another_agent_is_stale() {
         let templates = temp("agent");
         let dir = warm_dir(&templates, "app").join("firecracker-1x512");
-        write_snapshot(&dir, WARM_FORMAT, "1 512 1324 512");
+        write_snapshot(&dir, WARM_FORMAT, "1 512 1324 512 0");
         let agents = |linux: &str| {
             Agents::from([
                 (burrow_vmm::GuestOs::Linux, linux.to_string()),
@@ -2161,9 +2188,9 @@ pub(crate) mod shape_tests {
         write_snapshot(
             &warm.join("firecracker-1x512"),
             WARM_FORMAT,
-            "1 512 1324 512",
+            "1 512 1324 512 0",
         );
-        write_snapshot(&warm.join("firecracker-4x4096"), "6", "4 4096 1324 4096");
+        write_snapshot(&warm.join("firecracker-4x4096"), "6", "4 4096 1324 4096 0");
         assert_eq!(
             stale(&templates, "app").await,
             vec![warm.join("firecracker-4x4096")]
@@ -2179,7 +2206,7 @@ pub(crate) mod shape_tests {
     async fn a_snapshot_carrying_its_firmware_needs_no_template_kernel() {
         let templates = temp("firmware");
         let live = warm_dir(&templates, "win").join("firecracker-2x4096");
-        write_snapshot(&live, WARM_FORMAT, "2 4096 25600 4096");
+        write_snapshot(&live, WARM_FORMAT, "2 4096 25600 4096 0");
         std::fs::create_dir_all(templates.join("win")).unwrap();
         std::fs::write(live.join(crate::boot::FIRMWARE), b"edk2").unwrap();
         std::fs::write(templates.join("win").join(IMAGE), b"image").unwrap();
@@ -2188,6 +2215,7 @@ pub(crate) mod shape_tests {
             mem_mib: 4096,
             disk_mib: 25600,
             max_mem_mib: 4096,
+            max_vcpus: 0,
         };
         let warm = find(&templates, "win", Hypervisor::Firecracker, wanted)
             .await
@@ -2266,6 +2294,7 @@ pub(crate) mod shape_tests {
             mem_mib: 512,
             disk_mib: 0,
             max_mem_mib: 8192,
+            max_vcpus: 0,
         };
         let asked = Shape::wanted(&common::ResourcePolicy {
             mem_mib: 2048,
