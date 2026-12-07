@@ -3,6 +3,7 @@
 //! Runs as PID 1 inside the microVM and serves the node daemon over vsock,
 //! alone or with the template's systemd under it (see [`systemd`]).
 
+mod cpus;
 mod identity;
 mod init;
 mod netconf;
@@ -35,6 +36,7 @@ pub fn features() -> Vec<String> {
         "public-addresses".to_string(),
         crate::unix::untar::FEATURE_EXTRACT_TAR.to_string(),
         "set-password".to_string(),
+        cpus::FEATURE_SET_CPUS.to_string(),
     ]
 }
 
@@ -98,6 +100,10 @@ pub async fn clear_network() -> Result<(), Status> {
     netconf::clear()
         .await
         .map_err(|err| Status::internal(format!("clearing the network: {err}")))
+}
+
+pub async fn set_cpus(online: u32) -> Result<u32, Status> {
+    cpus::set(online).await
 }
 
 pub async fn root_disk(req: guestpb::RootDiskRequest) -> Result<guestpb::RootDiskResponse, Status> {

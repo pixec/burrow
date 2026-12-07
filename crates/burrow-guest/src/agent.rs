@@ -85,6 +85,15 @@ impl Guest for AgentService {
         Ok(Response::new(os::root_disk(req.into_inner()).await?))
     }
 
+    async fn set_cpus(
+        &self,
+        req: Request<guestpb::SetCpusRequest>,
+    ) -> Result<Response<guestpb::SetCpusResponse>, Status> {
+        Ok(Response::new(guestpb::SetCpusResponse {
+            online: os::set_cpus(req.into_inner().online).await?,
+        }))
+    }
+
     async fn sync_clock(
         &self,
         req: Request<guestpb::SyncClockRequest>,

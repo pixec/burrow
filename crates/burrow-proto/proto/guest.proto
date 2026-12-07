@@ -28,6 +28,11 @@ service Guest {
   // pausing it, a paravirtual clock that does not catch up. The host calls it
   // on a timer, measuring first and stepping in a second call.
   rpc SyncClock(SyncClockRequest) returns (SyncClockResponse);
+  // Brings the guest's vCPUs online or takes them offline until the lowest
+  // `online` of them are online. A Linux guest boots with every vCPU its
+  // sandbox can grow to and `maxcpus=` keeping those above its count
+  // offline, where they stay parked in the hypervisor. Linux guests only.
+  rpc SetCpus(SetCpusRequest) returns (SetCpusResponse);
   // Mirrors the public Exec RPC. Deliberately a separate message set from
   // burrow.api.v1 so the guest protocol can version independently of the
   // public API (guests outlive deploys: a paused sandbox resumes with the
@@ -672,6 +677,15 @@ message SyncClockResponse {
   bool is_disciplined = 3;
 }
 
+message SetCpusRequest {
+  uint32 online = 1;
+}
+
+message SetCpusResponse {
+  // The vCPUs online afterwards.
+  uint32 online = 1;
+}
+
 message GuestHealthRequest {}
 message GuestHealthResponse {
   // What this agent does beyond the original protocol, so the host can tell
@@ -679,6 +693,7 @@ message GuestHealthResponse {
   // it. "files-as-user": the `user` fields on file transfers.
   // "attach-input": Attach, exit_signal and lost_bytes.
   // "output-feed": Feed, and command output kept on the host.
+  // "set-cpus": SetCpus.
   repeated string features = 1;
   // SHA-256 of the running agent binary, as the handshake reports it.
   string agent_digest = 2;

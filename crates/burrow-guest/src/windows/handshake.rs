@@ -477,6 +477,12 @@ pub async fn set_public_addresses(network: guestpb::NetworkConfig) -> Result<(),
         .map_err(|err| Status::internal(format!("applying public addresses: {err}")))
 }
 
+pub async fn set_cpus(_online: u32) -> Result<u32, Status> {
+    Err(Status::unimplemented(
+        "a Windows guest takes vCPUs by ACPI hotplug and never gives them back",
+    ))
+}
+
 pub async fn clear_network() -> Result<(), Status> {
     Err(Status::unimplemented(
         "a Windows guest is not stripped for a warm snapshot",

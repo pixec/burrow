@@ -232,6 +232,7 @@ fn start() {
     }
     ensure_machine_id();
     listen_for_notify();
+    super::cpus::keep_current();
     ready().send_replace(false);
     let _gate = reaper::hold();
     match spawn(binary) {
@@ -303,6 +304,7 @@ fn listen_for_notify() {
             let message = String::from_utf8_lossy(&buf[..len]);
             if message.lines().any(|line| line == "READY=1") {
                 tracing::debug!("systemd reported ready");
+                super::cpus::reassert();
                 ready().send_replace(true);
             }
         }

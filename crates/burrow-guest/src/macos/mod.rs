@@ -139,6 +139,12 @@ pub async fn set_public_addresses(_network: guestpb::NetworkConfig) -> Result<()
     ))
 }
 
+pub async fn set_cpus(_online: u32) -> Result<u32, Status> {
+    Err(Status::unimplemented(
+        "a macOS guest keeps the vCPUs its machine was configured with",
+    ))
+}
+
 pub async fn clear_network() -> Result<(), Status> {
     Err(Status::unimplemented(
         "a macOS guest sits behind its node's userspace network and holds no address to clear",

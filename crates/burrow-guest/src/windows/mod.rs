@@ -41,7 +41,8 @@ mod win;
 
 #[cfg(windows)]
 pub use handshake::{
-    clear_network, handshake, is_clock_disciplined, root_disk, set_clock, set_public_addresses,
+    clear_network, handshake, is_clock_disciplined, root_disk, set_clock, set_cpus,
+    set_public_addresses,
 };
 #[cfg(windows)]
 pub use machine::{activate, enable_remote_desktop};
