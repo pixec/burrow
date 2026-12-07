@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 use tonic::{Status, transport::Channel};
+use tracing::Instrument as _;
 
 use burrow_common::cpu::cpus_text;
 use burrow_common::hypervisor::MemoryHotplug;
@@ -1665,180 +1666,198 @@ fn spawn_handshake(
     let guest_os = sandbox.guest_os();
     let upgrade = manager.config.upgrade_for(guest_os).cloned();
     let console = sandbox.workdir.clone();
-    tokio::spawn(async move {
-        let began = std::time::Instant::now();
-        // Which step the deadline caught, so a guest that never came up says
-        // whether its vsock never accepted or its agent never answered.
-        let step = std::sync::Mutex::new("waiting for the guest's vsock to accept");
-        // An upgrade has its own bound on top, for the new agent's first
-        // launch.
-        let phases = std::sync::Mutex::new(burrow_vmm::Phases::start());
-        let guest_timing = std::sync::Mutex::new(None);
-        let reached = std::sync::Mutex::new(Reached::Nothing);
-        let mut bound = timeout + guestconn::UPGRADE_TIMEOUT;
-        // A guest restarting for its name boots again, on top.
-        if guest_os.profile().restarts_for_name {
-            bound += guestconn::RESTART_TIMEOUT + timeout;
-        }
-        let dial = dialing.as_ref().map(guestconn::Dialing::abort_handle);
-        let handshaking = tokio::time::timeout(bound, async {
-            let (agent, accepted_at) = match dialing {
-                Some(dialing) => dialing.await??,
-                None => guestconn::connect_when_ready(guest.clone(), timeout).await?,
-            };
-            if let Some(accepted_at) = accepted_at {
-                phases
-                    .lock()
-                    .unwrap()
-                    .add("vsock", accepted_at.duration_since(began));
+    tokio::spawn(
+        async move {
+            let began = std::time::Instant::now();
+            // Which step the deadline caught, so a guest that never came up says
+            // whether its vsock never accepted or its agent never answered.
+            let step = std::sync::Mutex::new("waiting for the guest's vsock to accept");
+            // An upgrade has its own bound on top, for the new agent's first
+            // launch.
+            let phases = std::sync::Mutex::new(burrow_vmm::Phases::start());
+            let guest_timing = std::sync::Mutex::new(None);
+            let reached = std::sync::Mutex::new(Reached::Nothing);
+            let mut bound = timeout + guestconn::UPGRADE_TIMEOUT;
+            // A guest restarting for its name boots again, on top.
+            if guest_os.profile().restarts_for_name {
+                bound += guestconn::RESTART_TIMEOUT + timeout;
             }
-            phases.lock().unwrap().mark("dial");
-            *reached.lock().unwrap() = Reached::Accepted;
-            *step.lock().unwrap() = "waiting for the agent to answer the handshake";
-            let (mut agent, response) =
-                guestconn::handshake_upgrading(agent, guest, request, upgrade.as_ref(), timeout)
-                    .await?;
-            *reached.lock().unwrap() = Reached::Answered;
-            phases.lock().unwrap().mark("handshake");
-            *guest_timing.lock().unwrap() = response.timing;
-            let features = response.features;
-            if let Some(size_bytes) = grow_to {
-                *step.lock().unwrap() = "waiting for the guest to grow its filesystem";
-                agent
-                    .root_disk(burrow_proto::guest::v1::RootDiskRequest {
-                        op: burrow_proto::guest::v1::root_disk_request::Op::Grow as i32,
-                        size_bytes,
-                        ..Default::default()
-                    })
-                    .await?;
-            }
-            Ok::<_, anyhow::Error>((agent, features))
-        });
-        // A guest whose kernel crashed will never answer, so it is given up on
-        // at once rather than at the deadline.
-        let outcome = tokio::select! {
-            handshook = handshaking => match handshook {
-                Ok(outcome) => outcome,
-                Err(_) => Err(anyhow::anyhow!(
-                    "stalled {} after {timeout:?}",
-                    step.lock().unwrap()
-                )),
-            },
-            crashed = guestconn::kernel_crashed(&console) => Err(crashed),
-        };
-        if let Some(dial) = dial {
-            dial.abort();
-        }
-
-        let is_snapshot_suspect = outcome
-            .as_ref()
-            .is_err_and(|err| warm.is_some() && is_snapshot_suspect(*reached.lock().unwrap(), err));
-        let outcome = match (outcome, warm.as_ref().filter(|_| is_snapshot_suspect)) {
-            (Err(err), Some(origin)) => match weak.upgrade() {
-                Some(sandbox) => match manager.boot_cold_after_warm(&sandbox, origin, &err).await {
-                    ColdFallback::NotTried => Err(err),
-                    ColdFallback::Booted => return,
-                    ColdFallback::Failed(reason) => Err(anyhow::anyhow!(reason)),
-                },
-                None => Err(err),
-            },
-            (outcome, _) => outcome,
-        };
-        let (state, ready) = match outcome {
-            Ok(ready) => (Handshake::Done, Some(ready)),
-            Err(err) => (Handshake::Failed(error_chain(&*err)), None),
-        };
-        let sandbox = weak.upgrade();
-        // The channel this was made on is the one the first exec would
-        // otherwise have to dial for itself, so it is in place before anything
-        // waiting on the verdict wakes and looks for one.
-        let mut channel = match &sandbox {
-            Some(sandbox) => Some(sandbox.agent_channel.lock().await),
-            None => None,
-        };
-        // The sandbox may have been resumed under this task, and a resume
-        // handshakes for itself, so a verdict on the VM this task was watching
-        // is only recorded while that VM's handshake is still the open one.
-        // Checked and written together, or the resume's verdict could be
-        // overwritten by this one.
-        let recorded = signal.send_if_modified(|current| {
-            if *current != Handshake::Pending {
-                return false;
-            }
-            *current = state.clone();
-            true
-        });
-        if recorded
-            && let (Some(sandbox), Some(channel), Some((agent, features))) =
-                (&sandbox, channel.as_mut(), ready)
-        {
-            **channel = Some(agent);
-            *sandbox.agent_features.lock().await = Some(features);
-        }
-        drop(channel);
-
-        let Some(sandbox) = sandbox else {
-            return;
-        };
-        match state {
-            Handshake::Done if recorded => {
-                if let Some(vm) = &*sandbox.vm.lock().await {
-                    let limits = sandbox.spec.lock().unwrap().limits.clone();
-                    start_cpu_cap(vm, &limits, &id);
-                }
-                manager.emit(&sandbox, EVENT_AGENT_READY, "").await;
-                let mut phases = phases.into_inner().unwrap();
-                phases.mark("ready");
-                let guest = guest_timing.into_inner().unwrap().unwrap_or_default();
-                tracing::info!(
-                    sandbox = id,
-                    total_ms = began.elapsed().as_millis() as u64,
-                    %phases,
-                    guest_parked_us = guest.parked_us,
-                    guest_accept_to_call_us = guest.accept_to_call_us,
-                    guest_reseed_us = guest.reseed_us,
-                    guest_clock_us = guest.clock_us,
-                    guest_trust_us = guest.trust_us,
-                    guest_network_us = guest.network_us,
-                    guest_handshake_us = guest.total_us,
-                    "handshake timing"
-                );
-            }
-            Handshake::Failed(err) if recorded => {
-                // A sandbox deleted under its handshake lost its VM to the
-                // delete, which says nothing about the guest or the snapshot.
-                // One still registering is not deleted, and is reclaimed once
-                // it is registered.
-                let is_registered = manager.sandboxes.lock().await.contains_key(&id);
-                let is_deleted = !is_registered && !manager.creating.lock().await.contains_key(&id);
-                if is_deleted {
-                    tracing::info!(sandbox = id, err, "deleted before its guest handshook");
-                    return;
-                }
-                // Loud, and with the console, because nothing else will report
-                // it: the create it belonged to has already returned.
-                let (reason, has_vm) = match &mut *sandbox.vm.lock().await {
-                    Some(vm) => (no_agent_reason(vm, NoAgent::Stalled(err)).await, true),
-                    None => (err, false),
+            let dial = dialing.as_ref().map(guestconn::Dialing::abort_handle);
+            let handshaking = tokio::time::timeout(bound, async {
+                let (agent, accepted_at) = match dialing {
+                    Some(dialing) => dialing.await??,
+                    None => guestconn::connect_when_ready(guest.clone(), timeout).await?,
                 };
-                tracing::error!(sandbox = id, reason, "the guest agent never came up");
-                if let Some(warm) = warm.as_ref().filter(|_| is_snapshot_suspect && has_vm)
-                    && let Ok(restored) =
-                        crate::warm::Restored::of(&sandbox.workdir.join(sandbox.layout().state))
-                {
-                    manager
-                        .discard_failed_warm(warm, &restored, "its restored guest never came up")
-                        .await;
+                if let Some(accepted_at) = accepted_at {
+                    phases
+                        .lock()
+                        .unwrap()
+                        .add("vsock", accepted_at.duration_since(began));
                 }
-                // This task is the one place that knows the guest has been
-                // given up on: nothing else is waiting to fail the create,
-                // which returned as soon as the VM was up.
-                drop(sandbox);
-                manager.stop_unconfirmed(&id).await;
+                phases.lock().unwrap().mark("dial");
+                *reached.lock().unwrap() = Reached::Accepted;
+                *step.lock().unwrap() = "waiting for the agent to answer the handshake";
+                let (mut agent, response) = guestconn::handshake_upgrading(
+                    agent,
+                    guest,
+                    request,
+                    upgrade.as_ref(),
+                    timeout,
+                )
+                .await?;
+                *reached.lock().unwrap() = Reached::Answered;
+                phases.lock().unwrap().mark("handshake");
+                *guest_timing.lock().unwrap() = response.timing;
+                let features = response.features;
+                if let Some(size_bytes) = grow_to {
+                    *step.lock().unwrap() = "waiting for the guest to grow its filesystem";
+                    let grow = tracing::info_span!("grow_root_disk", sandbox = %id, size_bytes);
+                    agent
+                        .root_disk(burrow_proto::guest::v1::RootDiskRequest {
+                            op: burrow_proto::guest::v1::root_disk_request::Op::Grow as i32,
+                            size_bytes,
+                            ..Default::default()
+                        })
+                        .instrument(grow)
+                        .await?;
+                    phases.lock().unwrap().mark("grow");
+                }
+                Ok::<_, anyhow::Error>((agent, features))
+            });
+            // A guest whose kernel crashed will never answer, so it is given up on
+            // at once rather than at the deadline.
+            let outcome = tokio::select! {
+                handshook = handshaking => match handshook {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "stalled {} after {timeout:?}",
+                        step.lock().unwrap()
+                    )),
+                },
+                crashed = guestconn::kernel_crashed(&console) => Err(crashed),
+            };
+            if let Some(dial) = dial {
+                dial.abort();
             }
-            _ => {}
+
+            let is_snapshot_suspect = outcome.as_ref().is_err_and(|err| {
+                warm.is_some() && is_snapshot_suspect(*reached.lock().unwrap(), err)
+            });
+            let outcome = match (outcome, warm.as_ref().filter(|_| is_snapshot_suspect)) {
+                (Err(err), Some(origin)) => match weak.upgrade() {
+                    Some(sandbox) => {
+                        match manager.boot_cold_after_warm(&sandbox, origin, &err).await {
+                            ColdFallback::NotTried => Err(err),
+                            ColdFallback::Booted => return,
+                            ColdFallback::Failed(reason) => Err(anyhow::anyhow!(reason)),
+                        }
+                    }
+                    None => Err(err),
+                },
+                (outcome, _) => outcome,
+            };
+            let (state, ready) = match outcome {
+                Ok(ready) => (Handshake::Done, Some(ready)),
+                Err(err) => (Handshake::Failed(error_chain(&*err)), None),
+            };
+            let sandbox = weak.upgrade();
+            // The channel this was made on is the one the first exec would
+            // otherwise have to dial for itself, so it is in place before anything
+            // waiting on the verdict wakes and looks for one.
+            let mut channel = match &sandbox {
+                Some(sandbox) => Some(sandbox.agent_channel.lock().await),
+                None => None,
+            };
+            // The sandbox may have been resumed under this task, and a resume
+            // handshakes for itself, so a verdict on the VM this task was watching
+            // is only recorded while that VM's handshake is still the open one.
+            // Checked and written together, or the resume's verdict could be
+            // overwritten by this one.
+            let recorded = signal.send_if_modified(|current| {
+                if *current != Handshake::Pending {
+                    return false;
+                }
+                *current = state.clone();
+                true
+            });
+            if recorded
+                && let (Some(sandbox), Some(channel), Some((agent, features))) =
+                    (&sandbox, channel.as_mut(), ready)
+            {
+                **channel = Some(agent);
+                *sandbox.agent_features.lock().await = Some(features);
+            }
+            drop(channel);
+
+            let Some(sandbox) = sandbox else {
+                return;
+            };
+            match state {
+                Handshake::Done if recorded => {
+                    if let Some(vm) = &*sandbox.vm.lock().await {
+                        let limits = sandbox.spec.lock().unwrap().limits.clone();
+                        start_cpu_cap(vm, &limits, &id);
+                    }
+                    manager.emit(&sandbox, EVENT_AGENT_READY, "").await;
+                    let mut phases = phases.into_inner().unwrap();
+                    phases.mark("ready");
+                    let guest = guest_timing.into_inner().unwrap().unwrap_or_default();
+                    tracing::info!(
+                        sandbox = id,
+                        total_ms = began.elapsed().as_millis() as u64,
+                        %phases,
+                        guest_parked_us = guest.parked_us,
+                        guest_accept_to_call_us = guest.accept_to_call_us,
+                        guest_reseed_us = guest.reseed_us,
+                        guest_clock_us = guest.clock_us,
+                        guest_trust_us = guest.trust_us,
+                        guest_network_us = guest.network_us,
+                        guest_handshake_us = guest.total_us,
+                        "handshake timing"
+                    );
+                }
+                Handshake::Failed(err) if recorded => {
+                    // A sandbox deleted under its handshake lost its VM to the
+                    // delete, which says nothing about the guest or the snapshot.
+                    // One still registering is not deleted, and is reclaimed once
+                    // it is registered.
+                    let is_registered = manager.sandboxes.lock().await.contains_key(&id);
+                    let is_deleted =
+                        !is_registered && !manager.creating.lock().await.contains_key(&id);
+                    if is_deleted {
+                        tracing::info!(sandbox = id, err, "deleted before its guest handshook");
+                        return;
+                    }
+                    // Loud, and with the console, because nothing else will report
+                    // it: the create it belonged to has already returned.
+                    let (reason, has_vm) = match &mut *sandbox.vm.lock().await {
+                        Some(vm) => (no_agent_reason(vm, NoAgent::Stalled(err)).await, true),
+                        None => (err, false),
+                    };
+                    tracing::error!(sandbox = id, reason, "the guest agent never came up");
+                    if let Some(warm) = warm.as_ref().filter(|_| is_snapshot_suspect && has_vm)
+                        && let Ok(restored) =
+                            crate::warm::Restored::of(&sandbox.workdir.join(sandbox.layout().state))
+                    {
+                        manager
+                            .discard_failed_warm(
+                                warm,
+                                &restored,
+                                "its restored guest never came up",
+                            )
+                            .await;
+                    }
+                    // This task is the one place that knows the guest has been
+                    // given up on: nothing else is waiting to fail the create,
+                    // which returned as soon as the VM was up.
+                    drop(sandbox);
+                    manager.stop_unconfirmed(&id).await;
+                }
+                _ => {}
+            }
         }
-    });
+        .in_current_span(),
+    );
 }
 
 /// How far a handshake got before it failed.
@@ -8529,6 +8548,8 @@ impl SandboxManager {
                 common::ResourcePolicy {
                     vcpus: shape.vcpus,
                     mem_mib: shape.mem_mib,
+                    disk_mib: shape.disk_mib,
+                    max_mem_mib: shape.max_mem_mib,
                     ..Default::default()
                 },
             );
@@ -8655,6 +8676,7 @@ impl SandboxManager {
                         template,
                         vcpus = shape.vcpus,
                         mem_mib = shape.mem_mib,
+                        disk_mib = warm.shape.disk_mib,
                         bytes = warm.bytes,
                         "warmed a template automatically"
                     );
@@ -8701,15 +8723,15 @@ impl SandboxManager {
                 ..shape
             },
         };
-        // It may already be warm: a pinned shape kept across a restart, or one
-        // create's build finishing while another was queued.
+        let shape = crate::warm::resolve_disk(&templates_dir, template, shape).await?;
+        // It may already be warm at this disk size: a pinned shape kept across
+        // a restart, or one create's build finishing while another was queued.
         if crate::warm::find(&templates_dir, template, hypervisor, shape)
             .await
-            .is_some()
+            .is_some_and(|warm| warm.shape.disk_mib == shape.disk_mib)
         {
             return Ok(None);
         }
-        let shape = crate::warm::resolve_disk(&templates_dir, template, shape).await?;
         let policy = &self.config.warm;
         // The snapshot's disk is a clone of the image: free where the
         // filesystem shares blocks, and the image's data where it copies, but
@@ -8932,11 +8954,13 @@ impl SandboxManager {
             mem_mib: shape.mem_mib,
             max_mem_mib: shape.max_mem_mib,
         });
+        let disk_mib = self.config.warm.pinned_disk_mib(shape).unwrap_or(0);
         self.warm_in_background(
             template.to_string(),
             common::ResourcePolicy {
                 vcpus: shape.vcpus,
                 mem_mib: shape.mem_mib,
+                disk_mib,
                 max_mem_mib: shape.max_mem_mib,
                 ..Default::default()
             },
@@ -8986,8 +9010,15 @@ impl SandboxManager {
         incoming: Option<(&str, Hypervisor, crate::warm::Shape, u64)>,
     ) -> bool {
         let mut entries = crate::warm::list_all(&self.config.builds_dir()).await;
-        let incoming_index = incoming.is_some().then_some(entries.len());
-        if let Some((template, hypervisor, shape, bytes)) = incoming {
+        let incoming_index = if let Some((template, hypervisor, shape, bytes)) = incoming {
+            // Rebuilding an existing snapshot replaces it in place rather than
+            // adding a second one beside it.
+            entries.retain(|(existing_template, warm)| {
+                !(existing_template == template
+                    && warm.hypervisor == hypervisor
+                    && warm.shape.is_machine(shape))
+            });
+            let index = entries.len();
             entries.push((
                 template.to_string(),
                 crate::warm::Warm {
@@ -8999,7 +9030,10 @@ impl SandboxManager {
                     used_at: i64::MAX,
                 },
             ));
-        }
+            Some(index)
+        } else {
+            None
+        };
         let wanted = self.warm_wanted.lock().unwrap().clone();
         let evictions = self.config.warm.evictions(&entries, wanted.as_ref());
         if incoming_index.is_some_and(|incoming| evictions.contains(&incoming)) {
@@ -10877,13 +10911,17 @@ impl SandboxManager {
                 }
             };
             if let Some(size_bytes) = grow_to {
+                let grow_began = std::time::Instant::now();
+                let grow = tracing::info_span!("grow_root_disk", sandbox = %id, size_bytes);
                 let grown = tokio::time::timeout(
                     self.config.agent_timeout(guest_os),
-                    agent.root_disk(burrow_proto::guest::v1::RootDiskRequest {
-                        op: burrow_proto::guest::v1::root_disk_request::Op::Grow as i32,
-                        size_bytes,
-                        ..Default::default()
-                    }),
+                    agent
+                        .root_disk(burrow_proto::guest::v1::RootDiskRequest {
+                            op: burrow_proto::guest::v1::root_disk_request::Op::Grow as i32,
+                            size_bytes,
+                            ..Default::default()
+                        })
+                        .instrument(grow),
                 )
                 .await;
                 let failed = match grown {
@@ -10898,6 +10936,7 @@ impl SandboxManager {
                         )))
                         .await);
                 }
+                phases.add("grow", grow_began.elapsed());
             }
             let (guest_timing, features) = (response.timing.unwrap_or_default(), response.features);
             if let Err(err) = crate::diskio::apply(guard.vm_mut(), &deferred_disk_io).await {
@@ -19570,6 +19609,128 @@ pub(crate) mod tests {
         assert!(
             policy.fs.is_none(),
             "an unnamed section must stay absent rather than become permissive"
+        );
+    }
+
+    /// Re-configuring a pinned shape with a larger disk must not be treated as
+    /// already warm by an older snapshot built at the template's default disk,
+    /// while a snapshot already at the requested disk is kept as is.
+    #[tokio::test]
+    async fn build_warm_rebuilds_only_when_existing_snapshot_disk_differs() {
+        let manager = manager().await;
+        let template = "app";
+        let template_dir = manager.config.builds_dir().join(template);
+        tokio::fs::create_dir_all(&template_dir).await.unwrap();
+        // 1 MiB image -> default resolved disk is 1 + 1024 = 1025 MiB.
+        tokio::fs::write(template_dir.join(TEMPLATE_ROOTFS), vec![0u8; 1024 * 1024])
+            .await
+            .unwrap();
+
+        let existing = crate::warm::Shape {
+            vcpus: 3,
+            mem_mib: 3072,
+            disk_mib: 1025,
+            max_mem_mib: 0,
+        }
+        .resolved();
+        let dir = crate::warm::warm_dir(&manager.config.builds_dir(), template).join(format!(
+            "firecracker-{}x{}-{}",
+            existing.vcpus, existing.mem_mib, existing.max_mem_mib
+        ));
+        crate::warm::shape_tests::write_snapshot(
+            &dir,
+            "10",
+            &format!(
+                "{} {} {} {}",
+                existing.vcpus, existing.mem_mib, existing.disk_mib, existing.max_mem_mib
+            ),
+        );
+
+        // Default disk (0 -> resolves to 1025) matches the existing snapshot.
+        let default_shape = crate::warm::Shape {
+            disk_mib: 0,
+            ..existing
+        };
+        assert!(
+            manager
+                .build_warm(template, default_shape)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Explicit 30720 MiB does not match the 1025 MiB snapshot, so build_warm
+        // proceeds past the already-warm check and fails only once it tries to
+        // reserve a VM slot/IPAM pool in this unit test manager.
+        let larger = crate::warm::Shape {
+            disk_mib: 30720,
+            ..existing
+        };
+        let err = manager.build_warm(template, larger).await.unwrap_err();
+        assert_ne!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        assert_ne!(err.code(), tonic::Code::NotFound, "{err}");
+    }
+
+    /// Replacing an existing snapshot of the same machine shape at a new disk
+    /// size must not double-count it and evict an unrelated unpinned snapshot.
+    #[tokio::test]
+    async fn replacing_a_warm_snapshot_does_not_double_count_against_caps() {
+        let mut manager = manager().await;
+        let pinned = crate::warm::Shape {
+            vcpus: 3,
+            mem_mib: 3072,
+            disk_mib: 30720,
+            max_mem_mib: 0,
+        }
+        .resolved();
+        let unpinned = crate::warm::Shape {
+            vcpus: 2,
+            mem_mib: 2048,
+            disk_mib: 1025,
+            max_mem_mib: 0,
+        }
+        .resolved();
+        manager.config.warm = crate::warm::WarmPolicy {
+            per_template: 2,
+            per_node: 2,
+            pinned: vec![pinned],
+            ..Default::default()
+        };
+
+        let warm_root = crate::warm::warm_dir(&manager.config.builds_dir(), "app");
+        let pinned_dir = warm_root.join(format!(
+            "firecracker-{}x{}-{}",
+            pinned.vcpus, pinned.mem_mib, pinned.max_mem_mib
+        ));
+        let unpinned_dir = warm_root.join(format!(
+            "firecracker-{}x{}-{}",
+            unpinned.vcpus, unpinned.mem_mib, unpinned.max_mem_mib
+        ));
+        crate::warm::shape_tests::write_snapshot(
+            &pinned_dir,
+            "10",
+            &format!(
+                "{} {} {} {}",
+                pinned.vcpus, pinned.mem_mib, 1025, pinned.max_mem_mib
+            ),
+        );
+        crate::warm::shape_tests::write_snapshot(
+            &unpinned_dir,
+            "10",
+            &format!(
+                "{} {} {} {}",
+                unpinned.vcpus, unpinned.mem_mib, unpinned.disk_mib, unpinned.max_mem_mib
+            ),
+        );
+
+        assert!(
+            manager
+                .enforce_warm_limits(Some(("app", Hypervisor::Firecracker, pinned, 1)))
+                .await
+        );
+        assert!(
+            tokio::fs::try_exists(&unpinned_dir).await.unwrap(),
+            "replacing the pinned snapshot must not evict the unpinned snapshot"
         );
     }
 }

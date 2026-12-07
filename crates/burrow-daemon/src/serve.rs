@@ -467,9 +467,12 @@ pub struct ServeArgs {
     /// meanwhile, `fail` refuses them.
     #[arg(long, value_enum, default_value_t = crate::delivery::Policy::Proceed, env = "BURROW_EVENT_DELIVERY")]
     pub event_delivery: crate::delivery::Policy,
-    /// Shapes, as `VCPUSxMEM_MIB`, every template here keeps warm whatever is
-    /// asked for, e.g. `2x2048,4x4096`. Built as each template lands and at
-    /// startup, and never evicted. The default shape, 1x512, always is.
+    /// Shapes, as `VCPUSxMEM_MIB` or `VCPUSxMEM_MIBxDISK_MIB`, every template
+    /// here keeps warm whatever is asked for, e.g. `2x2048,4x4096x30720`.
+    /// Built as each template lands and at startup, and never evicted. The
+    /// default shape, 1x512, always is; naming it here with a disk size
+    /// pre-sizes its root disk so creates asking for that size restore without
+    /// growing the filesystem.
     #[arg(long, value_delimiter = ',', value_parser = crate::warm::parse_shape, env = "BURROWD_WARM_SHAPES")]
     pub warm_shapes: Vec<crate::warm::Shape>,
     /// The most a sandbox's memory grows to while it runs, in MiB. A Linux
@@ -1163,7 +1166,13 @@ fn warm_policy(args: &ServeArgs) -> crate::warm::WarmPolicy {
     };
     for shape in &args.warm_shapes {
         let shape = shape.resolved();
-        if !policy.is_pinned(shape) {
+        if let Some(existing) = policy
+            .pinned
+            .iter_mut()
+            .find(|pinned| pinned.is_machine(shape))
+        {
+            *existing = shape;
+        } else {
             policy.pinned.push(shape);
         }
     }
@@ -3215,5 +3224,34 @@ mod tests {
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "directory is {mode:o}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_policy_keeps_explicit_disk_sizes_including_for_the_default_shape() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+        let args = <Cli as clap::Parser>::parse_from([
+            "burrowd",
+            "--warm-shapes",
+            "1x512x30720,3x3072x30720,4x8192",
+        ])
+        .serve;
+        let policy = warm_policy(&args);
+        assert_eq!(policy.pinned.len(), 3);
+        assert_eq!(
+            policy.pinned_disk_mib(crate::warm::Shape::wanted(&Default::default())),
+            Some(30720)
+        );
+        assert_eq!(
+            policy.pinned_disk_mib(crate::warm::parse_shape("3x3072").unwrap().resolved()),
+            Some(30720)
+        );
+        assert_eq!(
+            policy.pinned_disk_mib(crate::warm::parse_shape("4x8192").unwrap().resolved()),
+            Some(0)
+        );
     }
 }

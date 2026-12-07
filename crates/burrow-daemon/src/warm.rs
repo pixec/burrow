@@ -297,7 +297,7 @@ impl Shape {
         }
     }
 
-    fn is_machine(self, other: Shape) -> bool {
+    pub(crate) fn is_machine(self, other: Shape) -> bool {
         (self.vcpus, self.mem_mib, self.max_mem_mib)
             == (other.vcpus, other.mem_mib, other.max_mem_mib)
     }
@@ -340,11 +340,29 @@ pub async fn resolve_disk(
     })
 }
 
-/// `--warm-shapes`: `VCPUSxMEM_MIB`, e.g. `2x2048`.
+/// `--warm-shapes`: `VCPUSxMEM_MIB` or `VCPUSxMEM_MIBxDISK_MIB`, e.g. `2x2048`
+/// or `2x2048x30720`.
 pub fn parse_shape(text: &str) -> Result<Shape, String> {
-    let (vcpus, mem_mib) = text
-        .split_once('x')
-        .ok_or_else(|| format!("{text:?} is not VCPUSxMEM_MIB, e.g. 2x2048"))?;
+    let mut parts = text.split('x');
+    let vcpus = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .ok_or_else(|| format!("{text:?} is not VCPUSxMEM_MIB[xDISK_MIB], e.g. 2x2048"))?;
+    let mem_mib = parts
+        .next()
+        .ok_or_else(|| format!("{text:?} is not VCPUSxMEM_MIB[xDISK_MIB], e.g. 2x2048"))?;
+    let disk_mib = match parts.next() {
+        Some(disk) => {
+            if parts.next().is_some() {
+                return Err(format!(
+                    "{text:?} is not VCPUSxMEM_MIB[xDISK_MIB], e.g. 2x2048 or 2x2048x30720"
+                ));
+            }
+            disk.parse()
+                .map_err(|_| format!("{text:?}: {disk:?} is not MiB of disk"))?
+        }
+        None => 0,
+    };
     Ok(Shape {
         vcpus: vcpus
             .parse()
@@ -352,7 +370,7 @@ pub fn parse_shape(text: &str) -> Result<Shape, String> {
         mem_mib: mem_mib
             .parse()
             .map_err(|_| format!("{text:?}: {mem_mib:?} is not MiB of memory"))?,
-        disk_mib: 0,
+        disk_mib,
         max_mem_mib: 0,
     })
 }
@@ -389,6 +407,14 @@ impl Default for WarmPolicy {
 impl WarmPolicy {
     pub fn is_pinned(&self, shape: Shape) -> bool {
         self.pinned.iter().any(|pinned| pinned.is_machine(shape))
+    }
+
+    /// The disk size pinned for `shape`'s machine, if any.
+    pub fn pinned_disk_mib(&self, shape: Shape) -> Option<u32> {
+        self.pinned
+            .iter()
+            .find(|pinned| pinned.is_machine(shape))
+            .map(|pinned| pinned.disk_mib)
     }
 
     /// Which of `entries` to evict, least recently used first, so that every
@@ -1002,7 +1028,12 @@ pub async fn build_warm_snapshot(
     crate::rootdisk::clone(&run_dir.join(IMAGE), &run_dir.join(ROOT_DISK))
         .await
         .map_err(|err| Status::internal(format!("warm root disk: {err}")))?;
-    crate::rootdisk::grow(&run_dir.join(ROOT_DISK), shape.disk_mib).await?;
+    crate::rootdisk::grow_filled(
+        &run_dir.join(ROOT_DISK),
+        shape.disk_mib,
+        guest_os == burrow_vmm::GuestOs::Linux,
+    )
+    .await?;
     let lease = pool.warm_lease();
     if let Some(owner) = config.jail_owner(hypervisor, lease.block) {
         // The kernel and image are hard links into the template's own
@@ -1586,7 +1617,7 @@ const SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[cfg(test)]
-mod shape_tests {
+pub(crate) mod shape_tests {
     use super::*;
     use burrow_proto::common::v1 as common;
 
@@ -1675,7 +1706,26 @@ mod shape_tests {
                 max_mem_mib: 0,
             })
         );
-        for bad in ["", "2", "2x", "x2048", "2x2048x1", "twox2048", "2*2048"] {
+        assert_eq!(
+            parse_shape("2x2048x30720"),
+            Ok(Shape {
+                vcpus: 2,
+                mem_mib: 2048,
+                disk_mib: 30720,
+                max_mem_mib: 0,
+            })
+        );
+        for bad in [
+            "",
+            "2",
+            "2x",
+            "x2048",
+            "2x2048x",
+            "2x2048xbig",
+            "2x2048x30720x1",
+            "twox2048",
+            "2*2048",
+        ] {
             assert!(parse_shape(bad).is_err(), "{bad:?} should not parse");
         }
     }
@@ -1852,7 +1902,7 @@ mod shape_tests {
         dir
     }
 
-    fn write_snapshot(dir: &Path, format: &str, shape: &str) {
+    pub(crate) fn write_snapshot(dir: &Path, format: &str, shape: &str) {
         std::fs::create_dir_all(dir).unwrap();
         for file in Hypervisor::Firecracker.layout().files().chain([ROOT_DISK]) {
             std::fs::write(dir.join(file), b"x").unwrap();

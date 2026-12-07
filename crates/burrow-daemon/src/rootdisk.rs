@@ -371,6 +371,15 @@ pub async fn fill(path: &Path) {
     }
 }
 
+/// Grows a disk no guest has booted yet to `mib` and, for an ext4 one,
+/// [`fill`]s its filesystem to it.
+pub async fn grow_filled(path: &Path, mib: u32, is_ext4: bool) -> Result<(), Status> {
+    if grow(path, mib).await? && is_ext4 {
+        fill(path).await;
+    }
+    Ok(())
+}
+
 /// Cuts a disk to `mib`, once its guest has shrunk the filesystem on it to
 /// fit.
 pub async fn cut(path: &Path, mib: u32) -> Result<(), Status> {
@@ -688,8 +697,8 @@ impl Spares {
                 (None, Some(made))
             }
         };
-        if made_mib != Some(wanted.mib) && grow(dest, wanted.mib).await? && wanted.is_linux {
-            fill(dest).await;
+        if made_mib != Some(wanted.mib) {
+            grow_filled(dest, wanted.mib, wanted.is_linux).await?;
         }
         if let Some(made) = refill {
             self.refill(template.to_string(), made, image);
@@ -726,12 +735,9 @@ impl Spares {
                     tracing::warn!(base = template, %err, "could not put the node's agent in a base disk");
                     made.is_agent_installed = false;
                 }
-                if grow(&temp, made.mib)
+                grow_filled(&temp, made.mib, true)
                     .await
-                    .map_err(|err| std::io::Error::other(err.message().to_string()))?
-                {
-                    fill(&temp).await;
-                }
+                    .map_err(|err| std::io::Error::other(err.message().to_string()))?;
                 tokio::fs::rename(&temp, &path).await?;
                 Ok::<_, std::io::Error>(made)
             }
