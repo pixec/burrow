@@ -1,4 +1,4 @@
-# The burrow node image: firecracker + jailer, cloud-hypervisor, and the
+# The burrow node image: firecracker + jailer, cloud-hypervisor, qemu, and the
 # tooling burrowd shells out to. Not specific to any orchestrator -- the compose harness and the k8s
 # manifests both build from this file, as two stages of it.
 #
@@ -61,6 +61,26 @@ RUN set -eu; \
     echo "${FC_SRC_SHA256}  /build/src.tar.gz" | sha256sum -c -; \
     sh /build/firecracker/build.sh /build/src.tar.gz /build/burrow-display /build/firecracker-bin; \
     rm -rf /build/src.tar.gz /usr/local/cargo/registry /usr/local/cargo/git
+
+# QEMU, built from its release source as one static system emulator for the
+# image's architecture, with only the accelerators, devices and backends
+# burrowd uses configured in (deploy/qemu). Alpine, for the static libraries
+# a static QEMU links. Bump QEMU_VERSION and QEMU_SRC_SHA256 together; the
+# binary reports the release and a digest of the build script and any
+# patches, which every snapshot records.
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS qemu
+ARG QEMU_VERSION=11.1.4
+ARG QEMU_SRC_SHA256=2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
+RUN apk add --no-cache bash bison build-base bzip2 bzip2-static curl flex git glib-dev \
+        glib-static libseccomp-dev libseccomp-static linux-headers meson ninja pcre2-dev \
+        pcre2-static perl pixman-dev pixman-static python3 py3-setuptools xz zlib-dev \
+        zlib-static
+COPY deploy/qemu /build/qemu
+RUN set -eu; \
+    curl -fsSL -o /build/src.tar.xz "https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz"; \
+    echo "${QEMU_SRC_SHA256}  /build/src.tar.xz" | sha256sum -c -; \
+    sh /build/qemu/build.sh /build/src.tar.xz /build/qemu-bin; \
+    rm -f /build/src.tar.xz
 
 # The Burrow guest kernel, built from Cloud Hypervisor's Linux release source
 # with the configuration committed in deploy/kernel/configs: Cloud
@@ -192,6 +212,10 @@ RUN set -eu; \
 COPY --from=cloud-hypervisor /build/cloud-hypervisor-bin /usr/local/bin/cloud-hypervisor
 RUN cloud-hypervisor --version
 
+COPY --from=qemu /build/qemu-bin/share /usr/local/share/qemu
+COPY --from=qemu /build/qemu-bin/qemu-system-* /usr/local/bin/
+RUN /usr/local/bin/qemu-system-* --version
+
 RUN set -eu; \
     arch="$FC_ARCH"; \
     if [ -z "$arch" ]; then \
@@ -219,6 +243,7 @@ COPY --from=kernel /build/burrow-linux /usr/local/share/burrow/kernels/
 # publishes these (`--target assets --output type=local`).
 FROM scratch AS assets
 COPY --from=base /usr/local/bin/cloud-hypervisor /usr/local/bin/firecracker /usr/local/bin/jailer /
+COPY --from=qemu /build/qemu-bin/ /qemu/
 COPY --from=base /usr/local/share/burrow/kernels/ /kernels/
 COPY --from=base /usr/local/share/cloud-hypervisor/ /firmware/
 COPY --from=kernel /build/kernel/configs/ /kernel-configs/
