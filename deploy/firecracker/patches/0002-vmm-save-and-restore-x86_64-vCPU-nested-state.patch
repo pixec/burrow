@@ -1,0 +1,347 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pixec <noreply@pixec.net>
+Subject: [PATCH] vmm: save and restore x86_64 vCPU nested state
+
+---
+ .../seccomp/x86_64-unknown-linux-musl.json    |  12 ++
+ src/vmm/src/arch/x86_64/msr.rs                |   3 +
+ src/vmm/src/arch/x86_64/vcpu.rs               | 126 +++++++++++++++++-
+ src/vmm/src/arch/x86_64/vm.rs                 |  10 ++
+ src/vmm/src/persist.rs                        |   2 +-
+ 5 files changed, 149 insertions(+), 4 deletions(-)
+
+diff --git a/resources/seccomp/x86_64-unknown-linux-musl.json b/resources/seccomp/x86_64-unknown-linux-musl.json
+index 935a632..b610f58 100644
+--- a/resources/seccomp/x86_64-unknown-linux-musl.json
++++ b/resources/seccomp/x86_64-unknown-linux-musl.json
+@@ -1418,6 +1418,18 @@
+                     }
+                 ]
+             },
++            {
++                "syscall": "ioctl",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 3229658814,
++                        "comment": "KVM_GET_NESTED_STATE"
++                    }
++                ]
++            },
+             {
+                 "syscall": "ioctl",
+                 "args": [
+diff --git a/src/vmm/src/arch/x86_64/msr.rs b/src/vmm/src/arch/x86_64/msr.rs
+index 9af3a71..8775b6f 100644
+--- a/src/vmm/src/arch/x86_64/msr.rs
++++ b/src/vmm/src/arch/x86_64/msr.rs
+@@ -224,6 +224,8 @@ static SERIALIZABLE_MSR_RANGES: &[MsrRange] = &[
+     MSR_RANGE!(MSR_TSC_AUX),
+     MSR_RANGE!(MSR_MISC_FEATURES_ENABLES),
+     MSR_RANGE!(MSR_K7_HWCR),
++    // KVM refuses VMRUN while MSR_VM_HSAVE_PA is zero, so a guest's own hypervisor needs it back.
++    MSR_RANGE!(MSR_VM_HSAVE_PA),
+     MSR_RANGE!(MSR_IA32_TSX_CTRL),
+     // IA32_XSS controls which supervisor XSTATE components are enabled. Without it, the guest
+     // kernel's XRSTORS of process FPU state containing CET/PT supervisor components triggers #GP.
+@@ -471,6 +473,7 @@ mod tests {
+                 assert_eq!(msr_should_serialize(msr), should);
+             }
+         }
++        assert!(msr_should_serialize(MSR_VM_HSAVE_PA));
+     }
+ 
+     #[test]
+diff --git a/src/vmm/src/arch/x86_64/vcpu.rs b/src/vmm/src/arch/x86_64/vcpu.rs
+index 27648a9..e96e9c5 100644
+--- a/src/vmm/src/arch/x86_64/vcpu.rs
++++ b/src/vmm/src/arch/x86_64/vcpu.rs
+@@ -10,10 +10,12 @@ use std::fmt::Debug;
+ use std::sync::Arc;
+ 
+ use kvm_bindings::{
+-    CpuId, KVM_MAX_CPUID_ENTRIES, KVM_MAX_MSR_ENTRIES, Msrs, Xsave, kvm_debugregs, kvm_lapic_state,
+-    kvm_mp_state, kvm_regs, kvm_sregs, kvm_vcpu_events, kvm_xcrs, kvm_xsave, kvm_xsave2,
++    CpuId, KVM_MAX_CPUID_ENTRIES, KVM_MAX_MSR_ENTRIES, KVM_STATE_NESTED_FORMAT_SVM,
++    KVM_STATE_NESTED_FORMAT_VMX, KVM_STATE_NESTED_GIF_SET, Msrs, Xsave, kvm_debugregs,
++    kvm_lapic_state, kvm_mp_state, kvm_nested_state, kvm_regs, kvm_sregs, kvm_vcpu_events,
++    kvm_xcrs, kvm_xsave, kvm_xsave2,
+ };
+-use kvm_ioctls::{VcpuExit, VcpuFd};
++use kvm_ioctls::{KvmNestedStateBuffer, VcpuExit, VcpuFd};
+ use serde::{Deserialize, Serialize};
+ use vmm_sys_util::fam::{self, FamStruct};
+ 
+@@ -63,6 +65,8 @@ pub enum KvmVcpuError {
+     VcpuGetLapic(kvm_ioctls::Error),
+     /// Failed to get KVM vcpu mp state: {0}
+     VcpuGetMpState(kvm_ioctls::Error),
++    /// Failed to get KVM vcpu nested state: {0}
++    VcpuGetNestedState(kvm_ioctls::Error),
+     /// Failed to get KVM vcpu msr: {0:#x}
+     VcpuGetMsr(u32),
+     /// Failed to get KVM vcpu msrs: {0}
+@@ -91,6 +95,8 @@ pub enum KvmVcpuError {
+     VcpuSetLapic(kvm_ioctls::Error),
+     /// Failed to set KVM vcpu mp state: {0}
+     VcpuSetMpState(kvm_ioctls::Error),
++    /// Failed to set KVM vcpu nested state: {0}
++    VcpuSetNestedState(kvm_ioctls::Error),
+     /// Failed to set KVM vcpu msrs: {0}
+     VcpuSetMsrs(kvm_ioctls::Error),
+     /// Failed to set all KVM MSRs for this vCPU. Only a partial write was done.
+@@ -154,6 +160,8 @@ pub struct KvmVcpu {
+     ///
+     /// `None` if `KVM_CAP_XSAVE2` not supported.
+     xsave2_size: Option<usize>,
++    /// Whether KVM can get and set the vCPU's nested state.
++    has_nested_state: bool,
+ }
+ 
+ /// Vcpu peripherals
+@@ -184,6 +192,7 @@ impl KvmVcpu {
+             peripherals: Default::default(),
+             msrs_to_save: vm.msrs_to_save().to_vec(),
+             xsave2_size: vm.xsave2_size(),
++            has_nested_state: vm.has_nested_state(),
+         })
+     }
+ 
+@@ -559,6 +568,19 @@ impl KvmVcpu {
+         Ok(msrs)
+     }
+ 
++    /// Gets the state of a guest's own hypervisor, or `None` where it has none: no VMXON region
++    /// on Intel, and on AMD no guest mode and GIF set.
++    fn get_nested_state(&self) -> Result<Option<KvmNestedStateBuffer>, KvmVcpuError> {
++        if !self.has_nested_state {
++            return Ok(None);
++        }
++        let mut state = KvmNestedStateBuffer::empty();
++        self.fd
++            .nested_state(&mut state)
++            .map_err(KvmVcpuError::VcpuGetNestedState)?;
++        Ok(holds_nested_state(&state).then_some(state))
++    }
++
+     /// Save the KVM internal state.
+     pub fn save_state(&self) -> Result<VcpuState, KvmVcpuError> {
+         // Ordering requirements:
+@@ -592,6 +614,7 @@ impl KvmVcpu {
+             .get_debug_regs()
+             .map_err(KvmVcpuError::VcpuGetDebugRegs)?;
+         let lapic = self.fd.get_lapic().map_err(KvmVcpuError::VcpuGetLapic)?;
++        let nested_state = self.get_nested_state()?;
+         let tsc_khz = self.get_tsc_khz().ok().or_else(|| {
+             warn!("TSC freq not available. Snapshot cannot be loaded on a different CPU model.");
+             None
+@@ -615,6 +638,7 @@ impl KvmVcpu {
+             xcrs,
+             xsave,
+             tsc_khz,
++            nested_state,
+         })
+     }
+ 
+@@ -674,6 +698,11 @@ impl KvmVcpu {
+         //
+         // SET_LAPIC must come before SET_MSRS, because the TSC deadline MSR
+         // only restores successfully, when the LAPIC is correctly configured.
++        //
++        // SET_NESTED_STATE must come after SET_SREGS, which restores EFER.SVME, and after
++        // SET_MSRS, as KVM refuses some MSRs once the vCPU is in VMX operation. The registers
++        // set before it are the nested guest's if the vCPU was running one, and KVM moves them
++        // there. It must come before SET_VCPU_EVENTS, whose events are that guest's.
+ 
+         self.fd
+             .set_cpuid2(&state.cpuid)
+@@ -713,6 +742,11 @@ impl KvmVcpu {
+                 return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
+             }
+         }
++        if let Some(nested_state) = &state.nested_state {
++            self.fd
++                .set_nested_state(nested_state)
++                .map_err(KvmVcpuError::VcpuSetNestedState)?;
++        }
+         self.fd
+             .set_vcpu_events(&state.vcpu_events)
+             .map_err(KvmVcpuError::VcpuSetVcpuEvents)?;
+@@ -722,6 +756,23 @@ impl KvmVcpu {
+     }
+ }
+ 
++/// Whether nested state from `KVM_GET_NESTED_STATE` records anything a restore needs: a VMCS or
++/// VMCB, a VMXON region, or GIF clear.
++fn holds_nested_state(state: &KvmNestedStateBuffer) -> bool {
++    if state.size as usize > std::mem::size_of::<kvm_nested_state>() {
++        return true;
++    }
++    match u32::from(state.format) {
++        KVM_STATE_NESTED_FORMAT_VMX => {
++            // SAFETY: Every bit pattern is a valid VMX header.
++            let vmxon_pa = unsafe { state.hdr.vmx.vmxon_pa };
++            vmxon_pa != u64::MAX
++        }
++        KVM_STATE_NESTED_FORMAT_SVM => u32::from(state.flags) & KVM_STATE_NESTED_GIF_SET == 0,
++        _ => false,
++    }
++}
++
+ impl Peripherals {
+     /// Runs the vCPU in KVM context and handles the kvm exit reason.
+     ///
+@@ -786,6 +837,8 @@ pub struct VcpuState {
+     pub xsave: Xsave,
+     /// Tsc khz.
+     pub tsc_khz: Option<u32>,
++    /// The state of the guest's own hypervisor, if it had any.
++    pub nested_state: Option<KvmNestedStateBuffer>,
+ }
+ 
+ impl Debug for VcpuState {
+@@ -807,6 +860,12 @@ impl Debug for VcpuState {
+             .field("xcrs", &self.xcrs)
+             .field("xsave", &self.xsave)
+             .field("tsc_khz", &self.tsc_khz)
++            .field(
++                "nested_state",
++                &self
++                    .nested_state
++                    .map(|state| (state.format, state.flags, state.size)),
++            )
+             .finish()
+     }
+ }
+@@ -845,6 +904,7 @@ mod tests {
+                 xcrs: Default::default(),
+                 xsave: Xsave::new(0).unwrap(),
+                 tsc_khz: Some(0),
++                nested_state: None,
+             }
+         }
+     }
+@@ -1149,6 +1209,66 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn test_holds_nested_state() {
++        let header = u32::try_from(std::mem::size_of::<kvm_nested_state>()).unwrap();
++
++        let mut vmx = KvmNestedStateBuffer::empty();
++        vmx.size = header;
++        vmx.format = u16::try_from(KVM_STATE_NESTED_FORMAT_VMX).unwrap();
++        vmx.hdr.vmx.vmxon_pa = u64::MAX;
++        assert!(!holds_nested_state(&vmx));
++        vmx.hdr.vmx.vmxon_pa = 0x1000;
++        assert!(holds_nested_state(&vmx));
++
++        let mut svm = KvmNestedStateBuffer::empty();
++        svm.size = header;
++        svm.format = u16::try_from(KVM_STATE_NESTED_FORMAT_SVM).unwrap();
++        svm.flags = u16::try_from(KVM_STATE_NESTED_GIF_SET).unwrap();
++        assert!(!holds_nested_state(&svm));
++        svm.flags = 0;
++        assert!(holds_nested_state(&svm));
++        svm.flags = u16::try_from(KVM_STATE_NESTED_GIF_SET).unwrap();
++        svm.size = header + 4096;
++        assert!(holds_nested_state(&svm));
++    }
++
++    #[test]
++    fn test_nested_state_serialization() {
++        let mut nested_state = KvmNestedStateBuffer::empty();
++        nested_state.format = u16::try_from(KVM_STATE_NESTED_FORMAT_SVM).unwrap();
++        nested_state.size = 4224;
++        // SAFETY: Every bit pattern is a valid VMCB.
++        unsafe { nested_state.data.svm.vmcb12[7] = 0x42 };
++        let state = VcpuState {
++            nested_state: Some(nested_state),
++            ..Default::default()
++        };
++        let restored: VcpuState =
++            bitcode::deserialize(&bitcode::serialize(&state).unwrap()).unwrap();
++        let restored = restored.nested_state.unwrap();
++        assert_eq!(restored.size, 4224);
++        assert_eq!(
++            restored.format,
++            u16::try_from(KVM_STATE_NESTED_FORMAT_SVM).unwrap()
++        );
++        // SAFETY: Every bit pattern is a valid VMCB.
++        assert_eq!(unsafe { restored.data.svm.vmcb12[7] }, 0x42);
++
++        let plain: VcpuState =
++            bitcode::deserialize(&bitcode::serialize(&VcpuState::default()).unwrap()).unwrap();
++        assert!(plain.nested_state.is_none());
++    }
++
++    #[test]
++    fn test_no_nested_state_without_nested_guest() {
++        let (vm, vcpu) = setup_vcpu(0x10000);
++        vcpu.fd.set_cpuid2(&vm.kvm().supported_cpuid).unwrap();
++        let state = vcpu.save_state().unwrap();
++        assert!(state.nested_state.is_none());
++        vcpu.restore_state(&state).unwrap();
++    }
++
+     #[test]
+     fn test_get_msrs_with_msrs_to_save() {
+         // Test `get_msrs()` with the MSR indices that should be serialized into snapshots.
+diff --git a/src/vmm/src/arch/x86_64/vm.rs b/src/vmm/src/arch/x86_64/vm.rs
+index 2146777..9bddd5b 100644
+--- a/src/vmm/src/arch/x86_64/vm.rs
++++ b/src/vmm/src/arch/x86_64/vm.rs
+@@ -63,6 +63,8 @@ pub struct KvmVm {
+     ///
+     /// `None` if `KVM_CAP_XSAVE2` not supported.
+     xsave2_size: Option<usize>,
++    /// Whether KVM can get and set a vCPU's nested state (`KVM_CAP_NESTED_STATE`).
++    has_nested_state: bool,
+     /// Port IO bus
+     pub pio_bus: Arc<Bus>,
+ }
+@@ -96,6 +98,8 @@ impl KvmVm {
+             ret => Some(usize::try_from(ret).unwrap()),
+         };
+ 
++        let has_nested_state = common.fd.check_extension_int(Cap::NestedState) > 0;
++
+         common
+             .fd
+             .set_tss_address(u64_to_usize(crate::arch::x86_64::layout::KVM_TSS_ADDRESS))
+@@ -107,6 +111,7 @@ impl KvmVm {
+             common,
+             msrs_to_save,
+             xsave2_size,
++            has_nested_state,
+             pio_bus,
+         })
+     }
+@@ -230,6 +235,11 @@ impl KvmVm {
+     pub fn xsave2_size(&self) -> Option<usize> {
+         self.xsave2_size
+     }
++
++    /// Whether KVM can get and set a vCPU's nested state.
++    pub fn has_nested_state(&self) -> bool {
++        self.has_nested_state
++    }
+ }
+ 
+ #[derive(Default, Deserialize, Serialize)]
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index 638961f..fa0e5f5 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -176,7 +176,7 @@ pub enum CreateSnapshotError {
+ }
+ 
+ /// Snapshot version
+-pub const SNAPSHOT_VERSION: Version = Version::new(11, 0, 0);
++pub const SNAPSHOT_VERSION: Version = Version::new(12, 0, 0);
+ 
+ /// Creates a Microvm snapshot.
+ pub fn create_snapshot(
