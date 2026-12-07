@@ -1530,9 +1530,13 @@ impl NodeService for NodeApi {
 
     async fn build_template(
         &self,
-        req: Request<api::BuildTemplateRequest>,
+        req: Request<nodepb::NodeBuildRequest>,
     ) -> Result<Response<Self::BuildTemplateStream>, Status> {
-        self.sandboxes.require_lessee(&req.get_ref().lessee)?;
+        let req = req.into_inner();
+        let build = req
+            .build
+            .ok_or_else(|| Status::invalid_argument("a build request names its build"))?;
+        self.sandboxes.require_lessee(&build.lessee)?;
         // Bounded: a chatty build must not let log production outrun the
         // client reading it.
         let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -1540,7 +1544,9 @@ impl NodeService for NodeApi {
         let data_dir = self.data_dir.clone();
         let node_id = self.node_id();
         let guest_binary = self.guest_binary.clone();
-        let credentials = self.registry_credentials.clone();
+        let credentials = self
+            .registry_credentials
+            .for_build(req.registry_credentials);
         let insecure = self.insecure_registries.clone();
         tokio::spawn(async move {
             let announce = manager.clone();
@@ -1548,7 +1554,7 @@ impl NodeService for NodeApi {
                 manager,
                 data_dir,
                 node_id,
-                req.into_inner(),
+                build,
                 guest_binary,
                 credentials,
                 insecure,

@@ -31,6 +31,14 @@ pub const MAX_FILE_CHUNK: usize = 4 << 20;
 /// room to spare. gRPC's own default is 4 MiB, which a full chunk overruns.
 pub const MAX_MESSAGE_BYTES: usize = 8 << 20;
 
+impl std::fmt::Debug for node::v1::NodeRegistryCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeRegistryCredential")
+            .field("registry", &self.registry)
+            .finish_non_exhaustive()
+    }
+}
+
 impl common::v1::EventKind {
     /// The name the event log and the CLI show.
     pub fn label(self) -> &'static str {

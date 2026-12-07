@@ -200,7 +200,7 @@ service NodeService {
   // gone.
   rpc PurgeVolume(burrow.api.v1.VolumeRef) returns (burrow.api.v1.DeleteVolumeResponse);
 
-  rpc BuildTemplate(burrow.api.v1.BuildTemplateRequest) returns (stream burrow.api.v1.BuildLog);
+  rpc BuildTemplate(NodeBuildRequest) returns (stream burrow.api.v1.BuildLog);
   rpc ListTemplates(burrow.api.v1.ListTemplatesRequest) returns (burrow.api.v1.ListTemplatesResponse);
   rpc DeleteTemplate(burrow.api.v1.DeleteTemplateRequest) returns (burrow.api.v1.DeleteTemplateResponse);
 
@@ -307,6 +307,21 @@ message NodeCreateRequest {
   // cannot see for itself. The node boots the snapshot's disk cold instead,
   // or refuses when `is_memory_required`.
   string memory_unrestorable = 18;
+}
+
+message NodeBuildRequest {
+  burrow.api.v1.BuildTemplateRequest build = 1;
+  // Read from the build's `registry_secrets` by the orchestrator. The node
+  // presents them for this build's pulls only, ahead of its own registry
+  // auth file, and keeps them nowhere.
+  repeated NodeRegistryCredential registry_credentials = 2;
+}
+
+message NodeRegistryCredential {
+  // The registry host, as the secret names it.
+  string registry = 1;
+  string username = 2;
+  string password = 3;
 }
 
 message NodeActivation {

@@ -3354,6 +3354,7 @@ async fn main() -> anyhow::Result<()> {
                     allowed_sandboxes,
                     allowed_tags,
                     is_product_key,
+                    ..Default::default()
                 })
                 .await?;
             println!("stored {name}");

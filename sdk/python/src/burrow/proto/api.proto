@@ -101,7 +101,8 @@ service Burrow {
 
   // Secrets: credentials Kits ask for by service name. Held by the
   // orchestrator and handed to a node only as header-injection rules for the
-  // sandbox that needs them, so a guest never sees a value.
+  // sandbox that needs them, so a guest never sees a value, or as registry
+  // credentials for the one build that names them.
   rpc SetSecret(SetSecretRequest) returns (SetSecretResponse);
   rpc ListSecrets(ListSecretsRequest) returns (ListSecretsResponse);
   rpc DeleteSecret(DeleteSecretRequest) returns (DeleteSecretResponse);
@@ -722,6 +723,13 @@ message BuildTemplateRequest {
   // rule for a node's own CPU (see `CpuFingerprint`). Recorded with the
   // build, so everything built on it keeps it.
   bool is_host_cpu = 20;
+  // Secrets holding registry credentials, by name, for the build's image
+  // pulls: `from_image` and every Kit in `kits`. Each must be stored with
+  // `is_registry_credential` and the build's `lessee`, and applies to the
+  // one registry host its value names; a pull from any other host uses the
+  // node's own registry auth. The values reach the build's node for this
+  // build only and are kept in no build record, manifest, event or log.
+  repeated string registry_secrets = 21;
 }
 
 message BuildDone {
@@ -1631,6 +1639,17 @@ message SetSecretRequest {
   // handed to the guest, so anyone who can create a sandbox it is scoped to
   // can read it there.
   bool is_product_key = 5;
+  // The secret holds credentials for one container registry, which a build
+  // names in `registry_secrets`. The value is either a Docker config with one
+  // entry, `{"auths": {"ghcr.io": {"auth": "<base64 user:token>"}}}`, or
+  // `{"registry": "ghcr.io", "username": "u", "password": "token"}`, and is
+  // refused when it is neither. A registry credential is never injected into
+  // a sandbox's traffic, takes no `allowed_sandboxes` or `allowed_tags`, and
+  // is not a product key.
+  bool is_registry_credential = 6;
+  // For a registry credential only: the lessee whose builds may use it.
+  // Empty admits only builds with no lessee.
+  string lessee = 7;
 }
 message SetSecretResponse {}
 message ListSecretsRequest {}
@@ -1643,6 +1662,8 @@ message SecretInfo {
   repeated string allowed_sandboxes = 2;
   repeated string allowed_tags = 3;
   bool is_product_key = 4;
+  bool is_registry_credential = 5;
+  string lessee = 6;
 }
 message DeleteSecretRequest {
   string name = 1;

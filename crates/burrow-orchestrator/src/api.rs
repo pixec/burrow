@@ -1266,6 +1266,44 @@ impl ApiService {
         apply_secrets(network, subject, &stored)
     }
 
+    /// The registry credentials a build names, read for its node.
+    ///
+    /// Each must be a registry credential stored for the build's own lessee,
+    /// so one lessee's build can never pull with another's, and no two may
+    /// name the same registry.
+    async fn registry_credentials_for(
+        &self,
+        names: &[String],
+        lessee: &str,
+    ) -> Result<Vec<nodepb::NodeRegistryCredential>, Status> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        if names.len() > MAX_REGISTRY_SECRETS {
+            return Err(Status::invalid_argument(format!(
+                "a build names at most {MAX_REGISTRY_SECRETS} registry secrets"
+            )));
+        }
+        let secrets = self.secrets()?;
+        let mut credentials: Vec<nodepb::NodeRegistryCredential> = Vec::new();
+        for name in names {
+            validate_secret_name(name)?;
+            let secret = secrets.get_scoped(name).await.map_err(internal)?;
+            let credential = registry_credential(name, secret, lessee)?;
+            if credentials
+                .iter()
+                .any(|held| held.registry == credential.registry)
+            {
+                return Err(Status::invalid_argument(format!(
+                    "two registry secrets name {}; a build takes one per registry",
+                    credential.registry
+                )));
+            }
+            credentials.push(credential);
+        }
+        Ok(credentials)
+    }
+
     /// What a node is told to activate a Windows guest with: the product key
     /// read out of the secret the request names, which must be scoped to the
     /// sandbox, and the KMS host as given.
@@ -3198,9 +3236,34 @@ impl Burrow for ApiService {
         if req.value.is_empty() {
             return Err(Status::invalid_argument("a secret needs a value"));
         }
-        let scope = crate::secrets::Scope {
-            is_product_key: req.is_product_key,
-            ..validate_secret_scope(req.allowed_sandboxes, req.allowed_tags)?
+        let scope = match req.is_registry_credential {
+            true => {
+                if req.is_product_key
+                    || !req.allowed_sandboxes.is_empty()
+                    || !req.allowed_tags.is_empty()
+                {
+                    return Err(Status::invalid_argument(
+                        "a registry credential is scoped by lessee alone, and is not a product key",
+                    ));
+                }
+                leases::validate_lessee(&req.lessee)?;
+                burrow_common::registry::RegistryCredential::parse(&req.value).map_err(|err| {
+                    Status::invalid_argument(format!(
+                        "secret {} is not a registry credential: {err}",
+                        req.name
+                    ))
+                })?;
+                crate::secrets::Scope::registry(&req.lessee)
+            }
+            false if !req.lessee.is_empty() => {
+                return Err(Status::invalid_argument(
+                    "lessee scopes a registry credential; set is_registry_credential",
+                ));
+            }
+            false => crate::secrets::Scope {
+                is_product_key: req.is_product_key,
+                ..validate_secret_scope(req.allowed_sandboxes, req.allowed_tags)?
+            },
         };
         self.secrets()?
             .set_scoped(&req.name, &req.value, &scope)
@@ -3222,6 +3285,8 @@ impl Burrow for ApiService {
                     allowed_sandboxes: scope.sandboxes,
                     allowed_tags: scope.tags,
                     is_product_key: scope.is_product_key,
+                    is_registry_credential: scope.is_registry_credential,
+                    lessee: scope.lessee,
                 })
                 .collect(),
         }))
@@ -4324,6 +4389,9 @@ impl Burrow for ApiService {
     ) -> Result<Response<Self::BuildTemplateStream>, Status> {
         let mut req = req.into_inner();
         leases::validate_lessee(&req.lessee)?;
+        let registry_credentials = self
+            .registry_credentials_for(&req.registry_secrets, &req.lessee)
+            .await?;
         let store = Arc::clone(crate::builds::store(&self.0)?);
         let (name, tag) = match req.name.is_empty() && !req.kits.is_empty() {
             true => (String::new(), burrow_common::build::DEFAULT_TAG.to_string()),
@@ -4417,7 +4485,11 @@ impl Burrow for ApiService {
                 return Err(err);
             }
         };
-        let mut stream = match client.build_template(req).await {
+        let request = nodepb::NodeBuildRequest {
+            build: Some(req),
+            registry_credentials,
+        };
+        let mut stream = match client.build_template(request).await {
             Ok(stream) => stream.into_inner(),
             Err(err) => {
                 recorder.fail(err.message()).await;
@@ -5441,6 +5513,42 @@ fn validate_secret_scope(
         }
     }
     Ok(crate::secrets::Scope::new(sandboxes, tags))
+}
+
+/// Most registry secrets one build may name.
+const MAX_REGISTRY_SECRETS: usize = 16;
+
+/// The credential a stored secret gives a build of `lessee`, refused unless
+/// the secret is a registry credential scoped to that lessee.
+fn registry_credential(
+    name: &str,
+    secret: Option<crate::secrets::Secret>,
+    lessee: &str,
+) -> Result<nodepb::NodeRegistryCredential, Status> {
+    let secret = secret.ok_or_else(|| {
+        Status::failed_precondition(format!(
+            "no secret {name}; store one with `burrow secret set-registry {name}`"
+        ))
+    })?;
+    if !secret.scope.is_registry_credential {
+        return Err(Status::permission_denied(format!(
+            "secret {name} is not a registry credential; store one with \
+             `burrow secret set-registry {name}`"
+        )));
+    }
+    if !secret.scope.admits_build(lessee) {
+        return Err(Status::permission_denied(match lessee {
+            "" => format!("secret {name} is scoped to a lessee, and this build has none"),
+            lessee => format!("secret {name} is not scoped to lessee {lessee}"),
+        }));
+    }
+    let parsed = burrow_common::registry::RegistryCredential::parse(&secret.value)
+        .map_err(|err| Status::failed_precondition(format!("secret {name}: {err}")))?;
+    Ok(nodepb::NodeRegistryCredential {
+        registry: parsed.registry,
+        username: parsed.username,
+        password: parsed.password,
+    })
 }
 
 fn validate_secret_name(name: &str) -> Result<(), Status> {
@@ -6822,6 +6930,155 @@ pub(crate) mod tests {
                 .code(),
             tonic::Code::FailedPrecondition
         );
+    }
+
+    async fn with_secrets() -> ApiService {
+        let store = Arc::new(burrow_store::Store::open_in_memory().await.unwrap());
+        let mut api = replica(
+            crate::sandboxes::SandboxRegistry::open(Arc::clone(&store))
+                .await
+                .unwrap(),
+        );
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("burrow-regsec-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets =
+            crate::secrets::Secrets::open(Arc::clone(&store), &dir.join("secrets.key")).unwrap();
+        let state = Arc::get_mut(&mut api.0).unwrap();
+        state.store = Some(store);
+        state.secrets = Some(secrets);
+        api
+    }
+
+    const REGISTRY_PASSWORD: &str = "reg-pass-7f3a9c";
+
+    fn registry_secret(name: &str, registry: &str, lessee: &str) -> api::SetSecretRequest {
+        api::SetSecretRequest {
+            name: name.into(),
+            value: format!(
+                r#"{{"registry":"{registry}","username":"bot","password":"{REGISTRY_PASSWORD}"}}"#
+            ),
+            is_registry_credential: true,
+            lessee: lessee.into(),
+            ..Default::default()
+        }
+    }
+
+    /// A registry credential takes a lessee and nothing else for scope, and a
+    /// value that is not one is refused without being quoted back.
+    #[tokio::test]
+    async fn a_registry_credential_is_checked_when_stored() {
+        let api = with_secrets().await;
+        api.set_secret(Request::new(registry_secret("ghcr", "ghcr.io", "acme")))
+            .await
+            .unwrap();
+        let listed = api
+            .list_secrets(Request::new(api::ListSecretsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(listed.secrets[0].is_registry_credential);
+        assert_eq!(listed.secrets[0].lessee, "acme");
+
+        let refusals = [
+            api::SetSecretRequest {
+                allowed_tags: vec!["team=ml".into()],
+                ..registry_secret("a", "r.io", "")
+            },
+            api::SetSecretRequest {
+                is_product_key: true,
+                ..registry_secret("a", "r.io", "")
+            },
+            api::SetSecretRequest {
+                is_registry_credential: false,
+                ..registry_secret("a", "r.io", "acme")
+            },
+            api::SetSecretRequest {
+                value: format!(r#"{{"username":"bot","password":"{REGISTRY_PASSWORD}"}}"#),
+                ..registry_secret("a", "r.io", "")
+            },
+        ];
+        for request in refusals {
+            let err = api.set_secret(Request::new(request)).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert!(
+                !err.message().contains(REGISTRY_PASSWORD),
+                "{}",
+                err.message()
+            );
+        }
+    }
+
+    /// A build may use a registry credential stored for its own lessee and
+    /// nothing else: not another lessee's, not one scoped to sandboxes, not an
+    /// unknown one. Each is refused before any node is asked.
+    #[tokio::test]
+    async fn a_build_uses_only_registry_credentials_scoped_to_its_lessee() {
+        let api = with_secrets().await;
+        for request in [
+            registry_secret("acme-ghcr", "ghcr.io", "acme"),
+            registry_secret("acme-ghcr-again", "GHCR.io", "acme"),
+            registry_secret("globex-ghcr", "ghcr.io", "globex"),
+            registry_secret("unleased", "r.io", ""),
+            api::SetSecretRequest {
+                name: "plain".into(),
+                value: "token".into(),
+                ..Default::default()
+            },
+        ] {
+            api.set_secret(Request::new(request)).await.unwrap();
+        }
+
+        let held = api
+            .registry_credentials_for(&["acme-ghcr".into()], "acme")
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].registry, "ghcr.io");
+        assert_eq!(held[0].password, REGISTRY_PASSWORD);
+        assert!(!format!("{held:?}").contains(REGISTRY_PASSWORD));
+        assert_eq!(
+            api.registry_credentials_for(&["unleased".into()], "")
+                .await
+                .unwrap()[0]
+                .registry,
+            "r.io"
+        );
+
+        for (names, lessee, code) in [
+            (vec!["globex-ghcr"], "acme", tonic::Code::PermissionDenied),
+            (vec!["acme-ghcr"], "", tonic::Code::PermissionDenied),
+            (vec!["unleased"], "acme", tonic::Code::PermissionDenied),
+            (vec!["plain"], "", tonic::Code::PermissionDenied),
+            (vec!["missing"], "acme", tonic::Code::FailedPrecondition),
+            (
+                vec!["acme-ghcr", "acme-ghcr-again"],
+                "acme",
+                tonic::Code::InvalidArgument,
+            ),
+        ] {
+            let names: Vec<String> = names.into_iter().map(String::from).collect();
+            let build = api::BuildTemplateRequest {
+                name: "private".into(),
+                from_image: "ghcr.io/acme/app:1".into(),
+                lessee: lessee.into(),
+                registry_secrets: names.clone(),
+                ..Default::default()
+            };
+            let err = match api.build_template(Request::new(build)).await {
+                Ok(_) => panic!("{names:?} for {lessee:?} should be refused"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code(), code, "{names:?}: {}", err.message());
+            assert!(!err.message().contains(REGISTRY_PASSWORD));
+        }
+        // Nothing was recorded for a refused build.
+        let store = crate::builds::store(&api.0).unwrap();
+        assert!(crate::builds::resolve(store, "private").await.is_err());
     }
 
     #[test]

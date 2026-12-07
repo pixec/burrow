@@ -622,7 +622,9 @@ impl Registry {
         {
             let Some(credential) = self.credential.clone() else {
                 return Err(Status::permission_denied(format!(
-                    "{url} needs credentials; none configured for this registry"
+                    "{url} needs credentials; name a registry secret for {} with the build, \
+                     or add {} to the node's registry auth",
+                    self.host, self.host
                 )));
             };
             // An identity token is redeemed at a token service, so there is
@@ -643,13 +645,29 @@ impl Registry {
                 .send()
                 .await
                 .map_err(|err| Status::unavailable(format!("GET {url}: {err}")))?;
-            return check(retried, url).await;
+            return check(retried, url).await.map_err(|err| self.refused(err));
         }
 
         self.token = Some(self.fetch_token(&challenge).await?);
 
         let retried = self.send(url, accept).await?;
-        check(retried, url).await
+        check(retried, url).await.map_err(|err| self.refused(err))
+    }
+
+    /// A denial of a request that carried credentials, said as such. The
+    /// credentials themselves are never part of it.
+    fn refused(&self, err: Status) -> Status {
+        match &self.credential {
+            Some(credential) if err.code() == tonic::Code::PermissionDenied => {
+                Status::permission_denied(format!(
+                    "{} refused the credentials from {}: {}",
+                    self.host,
+                    credential.origin,
+                    err.message()
+                ))
+            }
+            _ => err,
+        }
     }
 
     async fn send(&self, url: &str, accept: Option<&str>) -> Result<reqwest::Response, Status> {
@@ -717,7 +735,9 @@ impl Registry {
             .send()
             .await
             .map_err(|err| Status::unavailable(format!("token request: {err}")))?;
-        let response = check(response, realm).await?;
+        let response = check(response, realm)
+            .await
+            .map_err(|err| self.refused(err))?;
 
         #[derive(Deserialize)]
         struct TokenResponse {
@@ -2164,10 +2184,37 @@ pub mod auth {
     /// object; whatever a helper is producing past this, it is not that.
     const MAX_HELPER_OUTPUT: u64 = 64 * 1024;
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq)]
     pub struct Credential {
         pub username: String,
         pub password: String,
+        pub origin: Origin,
+    }
+
+    impl std::fmt::Debug for Credential {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Credential")
+                .field("origin", &self.origin)
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// Where a credential came from, for a refusal to name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Origin {
+        /// The node's registry auth file or a helper it names.
+        Node,
+        /// A registry secret the build named.
+        Build,
+    }
+
+    impl std::fmt::Display for Origin {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(match self {
+                Self::Node => "this node's registry auth",
+                Self::Build => "the build's registry secret",
+            })
+        }
     }
 
     impl Credential {
@@ -2223,6 +2270,9 @@ pub mod auth {
     /// Credentials per registry host, and the helpers to ask for the rest.
     #[derive(Debug, Default, Clone)]
     pub struct Store {
+        /// One build's own, from the registry secrets it named. They beat
+        /// everything the node holds, and live only as long as this copy.
+        build: HashMap<String, Credential>,
         by_registry: HashMap<String, Credential>,
         /// Keyed by normalised host, from `credHelpers`.
         helpers: HashMap<String, Helper>,
@@ -2266,6 +2316,7 @@ pub mod auth {
                     (Some(username), Some(password), _) => Credential {
                         username: username.clone(),
                         password: password.clone(),
+                        origin: Origin::Node,
                     },
                     (_, _, Some(encoded)) => {
                         let decoded = base64::engine::general_purpose::STANDARD
@@ -2279,6 +2330,7 @@ pub mod auth {
                         Credential {
                             username: username.to_string(),
                             password: password.to_string(),
+                            origin: Origin::Node,
                         }
                     }
                     // An entry with no usable credential is skipped rather than
@@ -2319,17 +2371,44 @@ pub mod auth {
                     });
 
             Ok(Self {
+                build: HashMap::new(),
                 by_registry,
                 helpers,
                 default_helper,
             })
         }
 
+        /// This store for one build, with the credentials it brought ahead of
+        /// the node's own.
+        pub fn for_build(
+            &self,
+            credentials: Vec<burrow_proto::node::v1::NodeRegistryCredential>,
+        ) -> Self {
+            let build = credentials
+                .into_iter()
+                .map(|credential| {
+                    (
+                        normalise(&credential.registry),
+                        Credential {
+                            username: credential.username,
+                            password: credential.password,
+                            origin: Origin::Build,
+                        },
+                    )
+                })
+                .collect();
+            Self {
+                build,
+                ..self.clone()
+            }
+        }
+
         /// The credential to pull `registry` with, asking a helper if one is
         /// configured for it.
         ///
-        /// Precedence follows docker: `credHelpers[registry]` beats
-        /// `credsStore`, which beats an inline `auths` entry.
+        /// A credential the build brought comes first. Past that, precedence
+        /// follows docker: `credHelpers[registry]` beats `credsStore`, which
+        /// beats an inline `auths` entry.
         ///
         /// A helper that fails, times out or answers with something
         /// unrecognisable is a warning and nothing more: the pull falls through
@@ -2337,6 +2416,9 @@ pub mod auth {
         /// keychain must not turn a public image into an outage.
         pub async fn resolve(&self, registry: &str) -> Option<Credential> {
             let key = normalise(registry);
+            if let Some(credential) = self.build.get(&key) {
+                return Some(credential.clone());
+            }
             if let Some(helper) = self.helper_for(&key) {
                 let server = helper
                     .server
@@ -2545,6 +2627,7 @@ pub mod auth {
         Ok(Some(Credential {
             username,
             password: secret,
+            origin: Origin::Node,
         }))
     }
 
@@ -2906,5 +2989,276 @@ pub mod auth {
             std::fs::write(path, body).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod registry_auth_tests {
+    use std::sync::{Arc, Mutex};
+
+    use base64::Engine as _;
+    use burrow_proto::node::v1::NodeRegistryCredential;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    const PASSWORD: &str = "build-pw-51c0de";
+    const NODE_PASSWORD: &str = "node-pw-77aa01";
+
+    /// A registry on loopback serving one image, `app:1`, that asks for
+    /// basic auth with the credentials it expects, and records the
+    /// Authorization header of every request it receives.
+    struct MockRegistry {
+        host: String,
+        seen: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl MockRegistry {
+        async fn start(user: &str, pass: &str) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = listener.local_addr().unwrap().to_string();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let expected = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+            );
+            let layer = b"not really a tarball".to_vec();
+            let config = br#"{"config":{"Env":["PATH=/bin"]}}"#.to_vec();
+            let digest = |bytes: &[u8]| format!("sha256:{}", sha256_hex(bytes));
+            let manifest = serde_json::json!({
+                "schemaVersion": 2,
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                           "digest": digest(&config), "size": config.len()},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar",
+                            "digest": digest(&layer), "size": layer.len()}],
+            })
+            .to_string()
+            .into_bytes();
+            let blobs: HashMap<String, Vec<u8>> = [
+                ("/v2/app/manifests/1".to_string(), manifest),
+                (format!("/v2/app/blobs/{}", digest(&config)), config),
+                (format!("/v2/app/blobs/{}", digest(&layer)), layer),
+            ]
+            .into();
+            let recorded = Arc::clone(&seen);
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).to_string();
+                    let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                    let auth = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+                        .map(|(_, value)| value.trim().to_string());
+                    recorded.lock().unwrap().push(auth.clone());
+                    let (status, extra, body) = if auth.as_ref() != Some(&expected) {
+                        (
+                            "401 Unauthorized",
+                            "WWW-Authenticate: Basic realm=\"test\"\r\n",
+                            br#"{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}"#
+                                .to_vec(),
+                        )
+                    } else {
+                        match blobs.get(&path) {
+                            Some(body) => ("200 OK", "", body.clone()),
+                            None => ("404 Not Found", "", Vec::new()),
+                        }
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            Self { host, seen }
+        }
+
+        fn reference(&self) -> Reference {
+            Reference::parse(&format!("{}/app:1", self.host)).unwrap()
+        }
+
+        fn seen(&self) -> Vec<Option<String>> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    fn build_credential(registry: &str, password: &str) -> NodeRegistryCredential {
+        NodeRegistryCredential {
+            registry: registry.to_string(),
+            username: "bot".to_string(),
+            password: password.to_string(),
+        }
+    }
+
+    fn node_file(host: &str) -> auth::Store {
+        auth::Store::parse(&format!(
+            r#"{{"auths":{{"{host}":{{"username":"bot","password":"{NODE_PASSWORD}"}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// Runs a pull with every tracing event at every level captured, and
+    /// returns its outcome with the captured log, progress and error text.
+    async fn pull_logged(
+        reference: &Reference,
+        store: &auth::Store,
+        insecure: &[String],
+    ) -> (Result<PulledImage, Status>, String) {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = Vec::new();
+        let result = pull(reference, dir.path(), store, insecure, &mut |line| {
+            lines.push(line)
+        })
+        .await;
+        let mut log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        log.push_str(&lines.join("\n"));
+        if let Err(err) = &result {
+            log.push_str(err.message());
+        }
+        (result, log)
+    }
+
+    fn assert_no_secret(text: &str) {
+        for secret in [PASSWORD, NODE_PASSWORD] {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(format!("bot:{secret}"));
+            assert!(!text.contains(secret), "{text}");
+            assert!(!text.contains(&encoded), "{text}");
+        }
+    }
+
+    /// The build's credential is presented to the registry it names, and
+    /// appears in no log line, progress line or Debug output.
+    #[tokio::test]
+    async fn a_build_credential_pulls_from_its_registry_and_is_never_logged() {
+        let registry = MockRegistry::start("bot", PASSWORD).await;
+        let store =
+            auth::Store::default().for_build(vec![build_credential(&registry.host, PASSWORD)]);
+        let (pulled, log) = pull_logged(
+            &registry.reference(),
+            &store,
+            std::slice::from_ref(&registry.host),
+        )
+        .await;
+        assert!(pulled.is_ok(), "{log}");
+        assert!(registry.seen().iter().any(Option::is_some));
+        assert_no_secret(&log);
+        assert_no_secret(&format!("{store:?}"));
+    }
+
+    /// A credential for one registry is never sent to another: the other is
+    /// asked without any, and refuses saying how to supply them.
+    #[tokio::test]
+    async fn a_build_credential_is_sent_to_its_own_host_only() {
+        let named = MockRegistry::start("bot", PASSWORD).await;
+        let other = MockRegistry::start("bot", "other").await;
+        let store = auth::Store::default().for_build(vec![build_credential(&named.host, PASSWORD)]);
+        let insecure = [named.host.clone(), other.host.clone()];
+        let (pulled, log) = pull_logged(&other.reference(), &store, &insecure).await;
+        let err = pulled
+            .err()
+            .expect("the other registry needs its own credentials");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(
+            err.message().contains("registry secret"),
+            "{}",
+            err.message()
+        );
+        assert!(other.seen().iter().all(Option::is_none));
+        assert!(named.seen().is_empty());
+        assert_no_secret(&log);
+    }
+
+    /// With no credential from the build for a registry, the node's own
+    /// registry auth is used for it.
+    #[tokio::test]
+    async fn the_node_file_is_the_fallback() {
+        let registry = MockRegistry::start("bot", NODE_PASSWORD).await;
+        let store =
+            node_file(&registry.host).for_build(vec![build_credential("ghcr.io", PASSWORD)]);
+        let (pulled, log) = pull_logged(
+            &registry.reference(),
+            &store,
+            std::slice::from_ref(&registry.host),
+        )
+        .await;
+        assert!(pulled.is_ok(), "{log}");
+        assert_no_secret(&log);
+    }
+
+    /// The build's credential beats the node's for the same registry, and the
+    /// node's store is left without it.
+    #[tokio::test]
+    async fn a_build_credential_beats_the_node_file() {
+        let registry = MockRegistry::start("bot", PASSWORD).await;
+        let node = node_file(&registry.host);
+        let store = node.for_build(vec![build_credential(&registry.host, PASSWORD)]);
+        let (pulled, log) = pull_logged(
+            &registry.reference(),
+            &store,
+            std::slice::from_ref(&registry.host),
+        )
+        .await;
+        assert!(pulled.is_ok(), "{log}");
+        assert_no_secret(&log);
+        let (after, _) = pull_logged(
+            &registry.reference(),
+            &node,
+            std::slice::from_ref(&registry.host),
+        )
+        .await;
+        assert!(after.is_err());
+    }
+
+    /// Wrong credentials are reported as refused, naming where they came from
+    /// and not what they were.
+    #[tokio::test]
+    async fn refused_credentials_say_so_without_echoing_them() {
+        let registry = MockRegistry::start("bot", "the-right-one").await;
+        let store =
+            auth::Store::default().for_build(vec![build_credential(&registry.host, PASSWORD)]);
+        let (pulled, log) = pull_logged(
+            &registry.reference(),
+            &store,
+            std::slice::from_ref(&registry.host),
+        )
+        .await;
+        let err = pulled.err().expect("a wrong password is refused");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert!(
+            err.message()
+                .contains("refused the credentials from the build's registry secret"),
+            "{}",
+            err.message()
+        );
+        assert_no_secret(&log);
     }
 }

@@ -725,7 +725,8 @@ class BurrowServicer:
     def SetSecret(self, request, context):
         """Secrets: credentials Kits ask for by service name. Held by the
         orchestrator and handed to a node only as header-injection rules for the
-        sandbox that needs them, so a guest never sees a value.
+        sandbox that needs them, so a guest never sees a value, or as registry
+        credentials for the one build that names them.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

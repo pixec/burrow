@@ -29,6 +29,14 @@ pub struct Scope {
     /// Holds a Windows product key, which a create may hand to a guest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_product_key: bool,
+    /// Holds credentials for a container registry, which only a build of
+    /// `lessee` may use, and which no sandbox is ever admitted to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_registry_credential: bool,
+    /// The lessee whose builds may use a registry credential; empty is builds
+    /// with no lessee.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lessee: String,
 }
 
 /// The sandbox a secret is being resolved for.
@@ -50,7 +58,16 @@ impl Scope {
         Self {
             sandboxes,
             tags,
-            is_product_key: false,
+            ..Self::default()
+        }
+    }
+
+    /// A registry credential for builds of `lessee`.
+    pub fn registry(lessee: &str) -> Self {
+        Self {
+            is_registry_credential: true,
+            lessee: lessee.to_string(),
+            ..Self::default()
         }
     }
 
@@ -60,7 +77,11 @@ impl Scope {
 
     /// Whether `subject` may use a secret with this scope: any sandbox when
     /// unscoped, otherwise one named by id or name, or carrying a listed tag.
+    /// A registry credential admits no sandbox.
     pub fn admits(&self, subject: &Subject<'_>) -> bool {
+        if self.is_registry_credential {
+            return false;
+        }
         self.is_unscoped()
             || self.sandboxes.iter().any(|entry| {
                 entry == subject.id || (!subject.name.is_empty() && entry == subject.name)
@@ -70,6 +91,11 @@ impl Scope {
                     .split_once('=')
                     .is_some_and(|(key, value)| subject.tags.get(key).is_some_and(|v| v == value))
             })
+    }
+
+    /// Whether a build of `lessee` may pull with this secret.
+    pub fn admits_build(&self, lessee: &str) -> bool {
+        self.is_registry_credential && self.lessee == lessee
     }
 
     /// As stored: empty when unscoped.
@@ -197,6 +223,30 @@ mod tests {
         assert!(marked.is_unscoped());
         assert_eq!(Scope::decode(&marked.encode()).unwrap(), marked);
         assert_eq!(Scope::default().encode(), "");
+    }
+
+    /// A registry credential is a build's alone: no sandbox, scoped or not,
+    /// is admitted to it, and only a build of its own lessee is.
+    #[test]
+    fn a_registry_credential_admits_only_builds_of_its_lessee() {
+        let none = tags(&[]);
+        let anyone = Subject {
+            id: "sbx_1",
+            name: "",
+            tags: &none,
+        };
+        let acme = Scope::registry("acme");
+        assert!(acme.is_unscoped());
+        assert!(!acme.admits(&anyone));
+        assert!(acme.admits_build("acme"));
+        assert!(!acme.admits_build("globex"));
+        assert!(!acme.admits_build(""));
+
+        let unleased = Scope::registry("");
+        assert!(unleased.admits_build(""));
+        assert!(!unleased.admits_build("acme"));
+        assert!(!Scope::default().admits_build(""));
+        assert_eq!(Scope::decode(&acme.encode()).unwrap(), acme);
     }
 
     async fn secrets() -> Secrets {
