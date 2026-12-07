@@ -17,6 +17,7 @@ pub mod keep;
 pub mod kit;
 pub mod nodecall;
 pub mod nodecred;
+pub mod registry;
 pub mod tags;
 pub mod telemetry;
 pub mod vault;
