@@ -18,16 +18,49 @@
 //! word on a holderless one being swept, so each listing replaces them.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use burrow_proto::common::v1 as common;
 
 #[derive(Default)]
 pub struct SnapshotRegistry {
-    snapshots: Mutex<HashMap<String, common::Snapshot>>,
+    snapshots: Arc<Mutex<HashMap<String, common::Snapshot>>>,
 }
 
 impl SnapshotRegistry {
+    /// Publishes every known snapshot's age and durability on the global meter.
+    ///
+    /// The console reads the same record, so a snapshot stuck in `taking` or
+    /// left not durable shows up here instead of only in a log. Without an
+    /// exporter the global meter is a no-op and nothing is read.
+    pub fn register(&self) {
+        let meter = opentelemetry::global::meter("burrow-orchestrator");
+        let snapshots = Arc::clone(&self.snapshots);
+        meter
+            .u64_observable_gauge("burrow.snapshot.age_s")
+            .with_description("Seconds since the snapshot was taken")
+            .with_callback(move |observer| {
+                let now_ms = unix_ms();
+                for snapshot in snapshots.lock().unwrap().values() {
+                    let age_s = (now_ms - snapshot.created_at_unix_ms).max(0) / 1000;
+                    observer.observe(age_s as u64, &snapshot_attributes(snapshot));
+                }
+            })
+            .build();
+        let snapshots = Arc::clone(&self.snapshots);
+        meter
+            .u64_observable_gauge("burrow.snapshot.durable")
+            .with_description("1 when the snapshot is in the fleet's object store")
+            .with_callback(move |observer| {
+                for snapshot in snapshots.lock().unwrap().values() {
+                    observer.observe(
+                        u64::from(snapshot.is_durable),
+                        &snapshot_attributes(snapshot),
+                    );
+                }
+            })
+            .build();
+    }
     /// Records a snapshot a node reported, stamped with the node holding it.
     pub fn insert(&self, node_id: &str, mut snapshot: common::Snapshot) {
         // The node cannot know its own id in a record it built for itself.
@@ -168,6 +201,21 @@ impl SnapshotRegistry {
     }
 }
 
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+fn snapshot_attributes(snapshot: &common::Snapshot) -> [opentelemetry::KeyValue; 4] {
+    [
+        opentelemetry::KeyValue::new("snapshot_id", snapshot.id.clone()),
+        opentelemetry::KeyValue::new("sandbox_id", snapshot.sandbox_id.clone()),
+        opentelemetry::KeyValue::new("node_id", snapshot.node_id.clone()),
+        opentelemetry::KeyValue::new("durable", snapshot.is_durable.to_string()),
+    ]
+}
+
 /// Detaches a node's snapshots other than those `is_kept`: a durable one loses
 /// its holder, anything else is forgotten. Returns those forgotten.
 fn release_node(
@@ -202,6 +250,21 @@ mod tests {
             created_at_unix_ms: burrow_common::unix_from_rfc3339(created_at).unwrap() * 1000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_snapshot_metric_carries_its_identity_and_durability() {
+        let mut value = snapshot("snap-1", "sbx-1", "2026-12-01T00:00:00Z");
+        value.node_id = "node-1".into();
+        value.is_durable = true;
+        let pairs: Vec<(String, String)> = snapshot_attributes(&value)
+            .iter()
+            .map(|kv| (kv.key.as_str().to_string(), kv.value.to_string()))
+            .collect();
+        assert!(pairs.contains(&("snapshot_id".into(), "snap-1".into())));
+        assert!(pairs.contains(&("sandbox_id".into(), "sbx-1".into())));
+        assert!(pairs.contains(&("node_id".into(), "node-1".into())));
+        assert!(pairs.contains(&("durable".into(), "true".into())));
     }
 
     #[test]

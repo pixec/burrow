@@ -4688,6 +4688,10 @@ impl SandboxManager {
     pub async fn set_drain(&self, drain: bool, suspend: bool) -> u32 {
         self.draining
             .store(drain, std::sync::atomic::Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        self.metrics.publish_drain(drain, now);
         tracing::info!(drain, suspend, "drain state changed");
         if !(drain && suspend) {
             return 0;
@@ -9162,6 +9166,9 @@ impl SandboxManager {
         // The reaper's tick is also what keeps the usage figures on a read
         // fresh: nothing else runs regularly with every sandbox in hand.
         self.sample_usage().await;
+        let (committed_cpu_millis, sleeping_cpu_millis) = self.cpu_ledger().await;
+        self.metrics
+            .publish_cpu_ledger(committed_cpu_millis, sleeping_cpu_millis);
         let candidates: Vec<_> = self.sandboxes.lock().await.values().cloned().collect();
         self.metrics.publish(
             candidates

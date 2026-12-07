@@ -1746,6 +1746,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         node_expiry_secs = args.node_expiry_secs,
         "burrow-orchestrator starting"
     );
+    state.snapshots.register();
 
     let expiry = match args.node_expiry_secs {
         0 => {
