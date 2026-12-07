@@ -138,6 +138,7 @@ impl SandboxMetrics {
             self.drain_started.store(0, Ordering::Relaxed);
         }
     }
+
     pub fn publish(&self, mut readings: Vec<Reading>) {
         let now = std::time::Instant::now();
         let mut marks = self.cpu_marks.lock().unwrap();
@@ -232,12 +233,12 @@ impl SandboxMetrics {
                 .build();
         }
 
-        let node = |pick: fn(&Collector) -> u64| {
-            let collector = Arc::clone(&self.collector);
+        let node = |pick: fn(&SandboxMetrics) -> u64| {
+            let metrics = self.clone();
             let node_id = Arc::clone(&node_id);
             move |observer: &dyn opentelemetry::metrics::AsyncInstrument<u64>| {
                 let node_id = node_id.lock().unwrap().clone();
-                observer.observe(pick(&collector), &[KeyValue::new("node_id", node_id)]);
+                observer.observe(pick(&metrics), &[KeyValue::new("node_id", node_id)]);
             }
         };
         meter
@@ -245,12 +246,12 @@ impl SandboxMetrics {
             .with_description(
                 "When the node's object-store collector last finished a pass; 0 before the first",
             )
-            .with_callback(node(|c| c.succeeded_at().max(0) as u64))
+            .with_callback(node(|m| m.collector.succeeded_at().max(0) as u64))
             .build();
         meter
             .u64_observable_gauge("burrow.node.gc_stalled")
             .with_description("1 while the node's latest object-store collection failed")
-            .with_callback(node(|c| u64::from(c.error().is_some())))
+            .with_callback(node(|m| u64::from(m.collector.error().is_some())))
             .build();
 
         let boots = |pick: fn(&crate::coldboot::ColdBoots) -> u64| {
@@ -272,42 +273,28 @@ impl SandboxMetrics {
             .with_callback(boots(crate::coldboot::ColdBoots::running))
             .build();
 
-        let ledger = Arc::clone(&self.cpu_ledger);
-        let ledger_node = Arc::clone(&node_id);
         meter
             .u64_observable_gauge("burrow.node.committed_cpu_millis")
             .with_description(
-                "Host CPU promised to this node's sandboxes, running or suspended, in millicores",
+                "Host CPU committed on this node, in millicores: its running sandboxes, creates \
+                 and standbys, and its suspended sandboxes unless --cpu-suspend-release is on",
             )
-            .with_callback(move |observer| {
-                let (committed, _) = *ledger.lock().unwrap();
-                let node_id = ledger_node.lock().unwrap().clone();
-                observer.observe(committed, &[KeyValue::new("node_id", node_id)]);
-            })
+            .with_callback(node(|m| m.cpu_ledger.lock().unwrap().0))
             .build();
-        let ledger = Arc::clone(&self.cpu_ledger);
-        let ledger_node = Arc::clone(&node_id);
         meter
             .u64_observable_gauge("burrow.node.sleeping_cpu_millis")
             .with_description(
                 "Host CPU this node's suspended sandboxes would need if they all woke, in millicores",
             )
-            .with_callback(move |observer| {
-                let (_, sleeping) = *ledger.lock().unwrap();
-                let node_id = ledger_node.lock().unwrap().clone();
-                observer.observe(sleeping, &[KeyValue::new("node_id", node_id)]);
-            })
+            .with_callback(node(|m| m.cpu_ledger.lock().unwrap().1))
             .build();
-        let drain = Arc::clone(&self.drain_started);
-        let drain_node = Arc::clone(&node_id);
         meter
             .u64_observable_gauge("burrow.node.drain_started_unix_s")
             .with_description("When the node's current drain began; 0 when it is not draining")
-            .with_callback(move |observer| {
-                let started = drain.load(std::sync::atomic::Ordering::Relaxed).max(0) as u64;
-                let node_id = drain_node.lock().unwrap().clone();
-                observer.observe(started, &[KeyValue::new("node_id", node_id)]);
-            })
+            .with_callback(node(|m| {
+                u64::try_from(m.drain_started.load(std::sync::atomic::Ordering::Relaxed))
+                    .unwrap_or(0)
+            }))
             .build();
     }
 }

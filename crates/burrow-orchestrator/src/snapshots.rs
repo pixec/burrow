@@ -28,11 +28,8 @@ pub struct SnapshotRegistry {
 }
 
 impl SnapshotRegistry {
-    /// Publishes every known snapshot's age and durability on the global meter.
-    ///
-    /// The console reads the same record, so a snapshot stuck in `taking` or
-    /// left not durable shows up here instead of only in a log. Without an
-    /// exporter the global meter is a no-op and nothing is read.
+    /// Publishes every known snapshot's age and durability on the global
+    /// meter, which without an exporter reads nothing.
     pub fn register(&self) {
         let meter = opentelemetry::global::meter("burrow-orchestrator");
         let snapshots = Arc::clone(&self.snapshots);
@@ -40,17 +37,17 @@ impl SnapshotRegistry {
             .u64_observable_gauge("burrow.snapshot.age_s")
             .with_description("Seconds since the snapshot was taken")
             .with_callback(move |observer| {
-                let now_ms = unix_ms();
+                let now_ms = burrow_common::unix_now_ms();
                 for snapshot in snapshots.lock().unwrap().values() {
-                    let age_s = (now_ms - snapshot.created_at_unix_ms).max(0) / 1000;
-                    observer.observe(age_s as u64, &snapshot_attributes(snapshot));
+                    let age_ms = u64::try_from(now_ms - snapshot.created_at_unix_ms).unwrap_or(0);
+                    observer.observe(age_ms / 1000, &snapshot_attributes(snapshot));
                 }
             })
             .build();
         let snapshots = Arc::clone(&self.snapshots);
         meter
             .u64_observable_gauge("burrow.snapshot.durable")
-            .with_description("1 when the snapshot is in the fleet's object store")
+            .with_description("1 once the snapshot is stored in the object store")
             .with_callback(move |observer| {
                 for snapshot in snapshots.lock().unwrap().values() {
                     observer.observe(
@@ -61,6 +58,7 @@ impl SnapshotRegistry {
             })
             .build();
     }
+
     /// Records a snapshot a node reported, stamped with the node holding it.
     pub fn insert(&self, node_id: &str, mut snapshot: common::Snapshot) {
         // The node cannot know its own id in a record it built for itself.
@@ -199,12 +197,6 @@ impl SnapshotRegistry {
     pub fn forget_node(&self, node_id: &str) {
         release_node(&mut self.snapshots.lock().unwrap(), node_id, |_| false);
     }
-}
-
-fn unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as i64)
 }
 
 fn snapshot_attributes(snapshot: &common::Snapshot) -> [opentelemetry::KeyValue; 4] {

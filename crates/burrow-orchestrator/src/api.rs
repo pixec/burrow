@@ -2244,9 +2244,8 @@ impl ApiService {
     /// has the sandbox moved to a node with room and woken there, once.
     async fn wake(&self, id: &str, wake: Wake) -> Result<common::Sandbox, Status> {
         let node = self.placed_on(id).await?;
-        // A failed wake is what the BurrowWakeFailed rule reads. The node and
-        // the reason are in the error text; carry them as fields so the alert
-        // can say where and why without parsing it.
+        // The node and the reason are in the error text too; as fields they
+        // can be read without parsing it.
         let failed = |err: &Status| {
             tracing::warn!(
                 sandbox = %id,
