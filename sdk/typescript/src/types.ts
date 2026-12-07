@@ -1593,7 +1593,8 @@ export interface AuditQuery extends CallOptions {
 /**
  * What happened to a sandbox. `recovered` is one a node found on restart;
  * `ip_attached` and `ip_detached` carry the address as their detail, and
- * `memory_discarded` why saved memory could not be restored.
+ * `memory_discarded` why saved memory could not be restored. `resized` is a
+ * running sandbox's vCPUs or memory changing, with the new shape.
  */
 export type EventKind =
   | "created"
@@ -1606,6 +1607,7 @@ export type EventKind =
   | "ip_attached"
   | "ip_detached"
   | "memory_discarded"
+  | "resized"
   | "unknown";
 
 /**

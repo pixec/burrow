@@ -769,6 +769,9 @@ const EVENT_RECOVERED: common::EventKind = common::EventKind::Recovered;
 const EVENT_IP_ATTACHED: common::EventKind = common::EventKind::IpAttached;
 const EVENT_IP_DETACHED: common::EventKind = common::EventKind::IpDetached;
 const EVENT_MEMORY_DISCARDED: common::EventKind = common::EventKind::MemoryDiscarded;
+/// Logged when a running sandbox's vCPUs or memory change, so its usage is
+/// billed at the new shape from then on.
+const EVENT_RESIZED: common::EventKind = common::EventKind::Resized;
 /// The detail of an event recovery logs for a VM that was gone when it
 /// looked: its figures are the last the node recorded, not a reading.
 const DETAIL_LOST: &str = "lost";
@@ -8119,6 +8122,7 @@ impl SandboxManager {
                 (next != common::PendingResources::default()).then_some(next);
         }
         if new_vcpus.is_some() || new_mem.is_some() {
+            let is_live = slot.is_some();
             {
                 let mut spec = sandbox.spec.lock().unwrap();
                 if let Some(n) = new_vcpus {
@@ -8148,6 +8152,9 @@ impl SandboxManager {
             }
             drop(slot);
             self.persist(sandbox).await;
+            if is_live {
+                self.emit(sandbox, EVENT_RESIZED, "").await;
+            }
             tracing::info!(
                 sandbox = id,
                 vcpus = new_vcpus,

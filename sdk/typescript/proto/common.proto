@@ -1234,6 +1234,9 @@ enum EventKind {
   // Saved memory the sandbox was to start from could not be restored, so it
   // was discarded and the guest booted cold on its disk; the detail is why.
   EVENT_KIND_MEMORY_DISCARDED = 10;
+  // A running sandbox's vCPUs or memory changed; the event carries the new
+  // shape, which the usage ledger bills from here on.
+  EVENT_KIND_RESIZED = 11;
 }
 
 // One thing that happened to a sandbox, as the node that did it recorded it.

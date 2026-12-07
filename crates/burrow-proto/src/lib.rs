@@ -54,6 +54,7 @@ impl common::v1::EventKind {
             Self::IpAttached => "ip_attached",
             Self::IpDetached => "ip_detached",
             Self::MemoryDiscarded => "memory_discarded",
+            Self::Resized => "resized",
         }
     }
 }

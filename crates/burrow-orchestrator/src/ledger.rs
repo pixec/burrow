@@ -822,6 +822,25 @@ mod tests {
         assert_eq!(sums(&rows), (40_000_000, 9_000, 4_500, 149_005));
     }
 
+    /// vCPUs brought online while a sandbox runs are billed from the resize.
+    #[test]
+    fn a_live_resize_starts_a_row_at_the_new_shape() {
+        use SandboxState::*;
+        let (rows, open) = replay(&[
+            event(EventKind::Created, Running, 1_000, 0, 0),
+            EventRow {
+                vcpus: 4,
+                ..event(EventKind::Resized, Running, 30_000, 10_000_000, 0)
+            },
+            event(EventKind::Destroyed, Running, 60_000, 50_000_000, 0),
+        ]);
+        assert!(open.is_none());
+        let shapes: Vec<_> = rows.iter().map(|row| (row.vcpus, row.state)).collect();
+        assert_eq!(shapes, [(2, RUNNING), (4, RUNNING)]);
+        assert_eq!(rows[0].ended_at_ms, 30_000);
+        assert_eq!(rows[1].cpu_usage_usec, 40_000_000);
+    }
+
     #[test]
     fn a_replayed_event_changes_nothing() {
         let mut events = life();
