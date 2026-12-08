@@ -562,9 +562,6 @@ impl NodeService for NodeApi {
         req: Request<nodepb::NodeCreateRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         self.sandboxes.admit()?;
-        // The server's TraceContextLayer has already made this request's trace
-        // context current, so this span is the orchestrator's child and the
-        // node's share of a create shows against the request that caused it.
         let req = req.into_inner();
         tracing::Span::current().record("sandbox_id", req.sandbox_id.as_str());
         tracing::Span::current().record("template", req.template.as_str());

@@ -423,9 +423,7 @@ pub fn init(
     if let Some(provider) = &traces {
         // Both ends must agree on the header format before either can join a
         // trace the other started.
-        opentelemetry::global::set_text_map_propagator(
-            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
-        );
+        propagation::install();
         layers.push(
             tracing_opentelemetry::layer()
                 .with_tracer(provider.tracer(service_name))
@@ -465,10 +463,11 @@ pub fn init(
     }
 }
 
-/// W3C trace-context propagation across the orchestrator-to-node hop.
+/// W3C trace-context propagation from a caller to the orchestrator and from
+/// the orchestrator to nodes.
 ///
-/// Without it every process starts a fresh trace, so no span on the node is
-/// linked to the request that caused it.
+/// Without it every process starts a fresh trace, so no span is linked to the
+/// request that caused it.
 pub mod propagation;
 
 #[cfg(test)]

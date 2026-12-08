@@ -1297,6 +1297,7 @@ fn serve_access(
     }
     tracing::info!(listen = %listen, advertised, "Access service listening");
     Ok(builder
+        .layer(burrow_common::telemetry::propagation::TraceContextLayer)
         .add_service(crate::access::service(access))
         .serve(listen))
 }

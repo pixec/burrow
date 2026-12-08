@@ -18,8 +18,6 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
 tonic = { workspace = true }
-# The request-context layer sits in front of every gRPC service, so it is
-# written against the transport types tonic itself builds on.
 http = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }
@@ -40,5 +38,5 @@ jsonwebtoken = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# `ServiceExt::oneshot` drives the layer once per test request.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tower = { workspace = true, features = ["util"] }
