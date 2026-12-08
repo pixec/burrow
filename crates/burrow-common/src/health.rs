@@ -160,6 +160,34 @@ fn response(status: u16, body: &str) -> String {
     )
 }
 
+/// How often the gRPC health service's status follows readiness.
+const GRPC_FOLLOW: Duration = Duration::from_secs(5);
+
+/// The standard `grpc.health.v1.Health` service, answering for the whole
+/// server: serving while `readiness` reports ready, not serving otherwise.
+pub fn grpc<F, Fut>(
+    readiness: F,
+) -> tonic_health::pb::health_server::HealthServer<impl tonic_health::pb::health_server::Health>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Report> + Send,
+{
+    let (reporter, server) = tonic_health::server::health_reporter();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(GRPC_FOLLOW);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let status = match readiness().await.is_ready() {
+                true => tonic_health::ServingStatus::Serving,
+                false => tonic_health::ServingStatus::NotServing,
+            };
+            reporter.set_service_status("", status).await;
+        }
+    });
+    server
+}
+
 /// A value refreshed at most once per `ttl`, for checks that reach outside
 /// the process.
 pub struct Cached<T> {

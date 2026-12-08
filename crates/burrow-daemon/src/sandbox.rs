@@ -5458,9 +5458,11 @@ impl SandboxManager {
             Ok(rows) => self.undo_recreations(rows).await,
             Err(err) => {
                 tracing::error!(%err, "cannot read sandbox store; starting empty");
+                crate::health::recovery_finished();
                 return;
             }
         };
+        crate::health::recovery_started(rows.len());
         // A VMM does not survive its parent, so every session still open
         // belongs to a VM that is already gone. Closed here rather than left
         // open forever, and without an end time: nothing observed when those
@@ -5480,6 +5482,7 @@ impl SandboxManager {
                 Recovery::Held => held += 1,
                 Recovery::Gone => discarded += 1,
             }
+            crate::health::recovered_one();
         }
 
         self.collect_orphan_workdirs().await;
@@ -5498,6 +5501,7 @@ impl SandboxManager {
         if let Err(err) = self.sync_firewall().await {
             tracing::error!(%err, "recovered sandboxes have no firewall rules");
         }
+        crate::health::recovery_finished();
     }
 
     async fn recover_one(&self, mut row: burrow_store::SandboxRow) -> Recovery {

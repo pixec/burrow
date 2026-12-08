@@ -18,6 +18,7 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
 tonic = { workspace = true }
+tonic-health = { workspace = true }
 http = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }

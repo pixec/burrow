@@ -28,6 +28,10 @@ pub struct ServeArgs {
     /// Address the orchestrator should dial us at; defaults to --listen.
     #[arg(long, env = "BURROWD_ADVERTISE")]
     pub advertise: Option<String>,
+    /// Address to serve the /livez and /readyz probes on, over plain HTTP.
+    /// They carry check names and failure reasons, nothing else.
+    #[arg(long, default_value = "127.0.0.1:7079", env = "BURROWD_HEALTH_LISTEN")]
+    pub health_listen: std::net::SocketAddr,
     /// TLS certificate for the node gRPC API, PEM, with --tls-key. It is
     /// also the client certificate this node presents to the orchestrator.
     /// Without it the API is plaintext.
@@ -1423,6 +1427,7 @@ async fn registration_loop(
             sandboxes.rewarm_for_cpu();
         }
         let interval = Duration::from_secs(resp.heartbeat_interval_secs.max(1) as u64);
+        crate::health::heard_from_orchestrator(interval);
         let heartbeat_timeout = heartbeat_timeout(interval);
         tracing::info!(
             node_id = info.id,
@@ -1445,9 +1450,13 @@ async fn registration_loop(
             let reports = sandboxes.state_reports().await;
             let swept = sandboxes.snapshots().take_swept();
             let reported: Vec<String> = reports.iter().map(|r| r.sandbox_id.clone()).collect();
+            let status = NodeStatus {
+                readiness: crate::health::readiness(&credentials),
+                ..current_status(&sandboxes, &args.data_dir).await
+            };
             let beat = client.heartbeat(nodepb::HeartbeatRequest {
                 node_id: info.id.clone(),
-                status: Some(current_status(&sandboxes, &args.data_dir).await),
+                status: Some(status),
                 sandboxes: reports,
                 report_seq: report_seq.next().await,
                 swept_snapshots: swept.clone(),
@@ -1480,6 +1489,7 @@ async fn registration_loop(
                     if !resp.is_report_applied {
                         sandboxes.snapshots().return_swept(swept);
                     } else {
+                        crate::health::heard_from_orchestrator(interval);
                         sandboxes.renew_lease(resp.sandbox_lease_secs);
                         let unlisted: std::collections::HashSet<&str> = resp
                             .destroyed_sandboxes
@@ -2153,6 +2163,17 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
              BURROW_NODE_TOKEN, or BURROW_NODE_TOKEN_FILE) with the orchestrator's node token"
         );
     }
+    let health_listener = tokio::net::TcpListener::bind(args.health_listen)
+        .await
+        .map_err(|err| anyhow::anyhow!("--health-listen {}: {err}", args.health_listen))?;
+    tracing::info!(listen = %args.health_listen, "health probes listening on /livez and /readyz");
+    {
+        let credentials = Arc::clone(&credentials);
+        tokio::spawn(burrow_common::health::serve_on(
+            health_listener,
+            move || std::future::ready(crate::health::report(&credentials)),
+        ));
+    }
     // The id the orchestrator assigned, kept with the credential it issued.
     if node_info.id.is_empty()
         && let Some(id) = credentials.node_id()
@@ -2371,6 +2392,32 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
              Pass --object-store and --object-store-endpoint"
         ),
     };
+    if let Some(store) = &object_store {
+        let mut binaries = Vec::new();
+        for hypervisor in &hypervisors {
+            match hypervisor {
+                burrow_vmm::Hypervisor::Firecracker => {
+                    binaries.push(("firecracker".to_string(), args.firecracker.clone()));
+                    if let Some(jailer) = &args.jailer {
+                        binaries.push(("jailer".to_string(), jailer.clone()));
+                    }
+                }
+                burrow_vmm::Hypervisor::CloudHypervisor => binaries.push((
+                    "cloud-hypervisor".to_string(),
+                    args.cloud_hypervisor.clone(),
+                )),
+                burrow_vmm::Hypervisor::Vz => {}
+            }
+        }
+        crate::health::Prober {
+            data_dir: args.data_dir.clone(),
+            is_kvm_needed: cfg!(target_os = "linux")
+                && hypervisors.iter().any(|h| *h != burrow_vmm::Hypervisor::Vz),
+            binaries,
+            object_store: store.clone(),
+        }
+        .spawn();
+    }
     let store_vault = match &args.object_store_key_file {
         Some(path) => {
             if !path.exists() {
@@ -2741,6 +2788,10 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         credentials: Arc::clone(&credentials),
         node_id: Arc::clone(&node_id),
     };
+    let grpc_health = {
+        let credentials = Arc::clone(&credentials);
+        burrow_common::health::grpc(move || std::future::ready(crate::health::report(&credentials)))
+    };
     sandboxes
         .metrics()
         .register(Arc::clone(&node_id), sandboxes.cold_boots());
@@ -2834,6 +2885,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
                 .max_encoding_message_size(burrow_proto::MAX_MESSAGE_BYTES),
             auth,
         ))
+        .add_service(grpc_health)
         .serve(args.listen);
 
     tokio::select! {

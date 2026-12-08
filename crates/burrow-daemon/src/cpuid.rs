@@ -73,6 +73,11 @@ fn settled() -> &'static tokio::sync::watch::Sender<bool> {
     SETTLED.get_or_init(|| tokio::sync::watch::Sender::new(false))
 }
 
+/// Whether the node knows the CPU it shows new guests.
+pub fn is_settled() -> bool {
+    *settled().borrow()
+}
+
 /// Waits until the node knows the CPU it shows new guests.
 pub async fn wait_settled() {
     let _ = settled().subscribe().wait_for(|settled| *settled).await;
