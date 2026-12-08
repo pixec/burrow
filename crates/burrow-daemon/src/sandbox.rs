@@ -2433,15 +2433,20 @@ impl RunningSandbox {
 
     /// What the vCPUs may go up to while the VM runs.
     pub fn max_vcpus(&self) -> u32 {
-        let max = self
-            .base_record
+        self.recorded_max_vcpus().max(self.vcpus())
+    }
+
+    /// The ceiling as its policy records it, which its snapshots and stored
+    /// state keep: 0 for a VM booted with no vCPUs parked that takes the
+    /// node's default at its next fresh boot.
+    fn recorded_max_vcpus(&self) -> u32 {
+        self.base_record
             .lock()
             .unwrap()
             .policy
             .as_ref()
             .and_then(|policy| policy.resources.as_ref())
-            .map_or(0, |resources| resources.max_vcpus);
-        max.max(self.vcpus())
+            .map_or(0, |resources| resources.max_vcpus)
     }
 
     /// Host memory the running VM holds; 0 without one, or while a suspend
@@ -3861,7 +3866,7 @@ impl RunningSandbox {
             mem_mib: self.mem_mib(),
             boot_mem_mib: self.boot_mem_mib(),
             max_mem_mib: self.max_mem_mib(),
-            max_vcpus: self.max_vcpus(),
+            max_vcpus: self.recorded_max_vcpus(),
             is_nested_virt_enabled: self.is_nested_virt_enabled(),
             disk_mib: size_mib(&dest.join(crate::rootdisk::ROOT_DISK)),
             kernel,
@@ -3897,7 +3902,7 @@ impl RunningSandbox {
             mem_mib: self.mem_mib(),
             boot_mem_mib: self.boot_mem_mib(),
             max_mem_mib: self.max_mem_mib(),
-            max_vcpus: self.max_vcpus(),
+            max_vcpus: self.recorded_max_vcpus(),
             is_nested_virt_enabled: false,
             disk_mib: size_mib(&dest.join(burrow_vmm::VZ_DISK_FILE)),
             kernel: None,
@@ -11836,7 +11841,7 @@ impl SandboxManager {
             hypervisor,
             guest_os: burrow_vmm::GuestOs::from_record(&manifest.guest_os).unwrap_or_default(),
             vcpus: manifest.vcpus,
-            max_vcpus: manifest.max_vcpus,
+            max_vcpus: manifest.max_vcpus.max(manifest.vcpus),
             mem_mib: manifest.mem_mib,
             boot_mem_mib: manifest.boot_mem_mib,
             max_mem_mib: manifest.max_mem_mib,
@@ -11996,7 +12001,7 @@ impl SandboxManager {
                 .machine()
                 .map_or_else(|_| Default::default(), |(_, os)| os),
             vcpus: manifest.vcpus,
-            max_vcpus: manifest.max_vcpus,
+            max_vcpus: manifest.max_vcpus.max(manifest.vcpus),
             mem_mib: manifest.mem_mib,
             boot_mem_mib: manifest.boot_mem_mib,
             max_mem_mib: manifest.max_mem_mib,
@@ -14138,7 +14143,7 @@ impl SandboxManager {
             mem_mib: sandbox.mem_mib(),
             boot_mem_mib: sandbox.boot_mem_mib(),
             max_mem_mib: sandbox.max_mem_mib(),
-            max_vcpus: sandbox.max_vcpus(),
+            max_vcpus: sandbox.recorded_max_vcpus(),
             is_nested_virt_enabled: sandbox.is_nested_virt_enabled(),
             disk_mib: size_mib(&sandbox.disk_path()),
             is_systemd,
@@ -16409,7 +16414,8 @@ pub(crate) mod tests {
     }
 
     /// A snapshot from before the vCPU ceiling restores its memory as the VM
-    /// it was taken of, with no vCPUs above its own.
+    /// it was taken of, with no vCPUs above its own, and the sandbox takes
+    /// the node's default ceiling at its next fresh boot.
     #[tokio::test]
     async fn a_snapshot_from_before_the_vcpu_ceiling_restores_its_memory() {
         let mut manager = manager().await;
@@ -16440,7 +16446,7 @@ pub(crate) mod tests {
             hypervisor,
             guest_os: manifest.guest_os(),
             vcpus: manifest.vcpus,
-            max_vcpus: manifest.max_vcpus,
+            max_vcpus: manifest.max_vcpus.max(manifest.vcpus),
             mem_mib: manifest.mem_mib,
             boot_mem_mib: manifest.boot_mem_mib,
             max_mem_mib: manifest.max_mem_mib,
@@ -16460,6 +16466,10 @@ pub(crate) mod tests {
         };
         assert_eq!((cpu.ceiling(), cpu.boot_arg()), (2, None));
         assert_eq!(cpu_online_millis(resources.vcpus, resources.max_vcpus), 0);
+
+        let mut booted = resources.clone();
+        pin_boot_vcpus(&mut booted, hypervisor, from.guest_os).unwrap();
+        assert_eq!(booted.max_vcpus, max_vcpus(2, 0));
     }
 
     /// A suspended source whose memory another build saved forks by its

@@ -1,8 +1,9 @@
 //! Reads snapshot and durable manifests from before the vCPU ceiling.
 //!
 //! Those are format 2 and record no `max_vcpus`. Their guests booted with
-//! no vCPUs parked, so the ceiling is the `vcpus` they were saved with, and
-//! a restore at it is the VM they were saved as, memory included. A manifest
+//! no vCPUs parked, which a `max_vcpus` of 0 describes: the restore is the VM
+//! they were saved as, memory included, with no vCPUs above their own, and
+//! their next fresh boot takes the node's default ceiling. A manifest
 //! upgraded here is written in the current format the next time it is
 //! written anyway.
 
@@ -22,8 +23,7 @@ pub fn upgrade(manifest: &mut Value, format: u32, kind: &str) {
     else {
         return;
     };
-    let vcpus = record.get("vcpus").cloned().unwrap_or(Value::from(0));
-    record.insert("max_vcpus".into(), vcpus);
+    record.insert("max_vcpus".into(), Value::from(0));
     record.insert("format".into(), Value::from(format));
     let id = record.get("id").and_then(Value::as_str).unwrap_or_default();
     static LOGGED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
@@ -46,13 +46,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_snapshot_manifest_reads_with_its_vcpus_as_the_ceiling() {
+    fn a_snapshot_manifest_reads_with_no_vcpus_parked() {
         let manifest = crate::snapshot::parse_manifest(SNAPSHOT.as_bytes())
             .unwrap()
             .expect("read");
-        assert_eq!((manifest.vcpus, manifest.max_vcpus), (2, 2));
+        assert_eq!((manifest.vcpus, manifest.max_vcpus), (2, 0));
         assert_eq!(manifest.format, 3);
-        assert_eq!(manifest.resources(Default::default()).max_vcpus, 2);
+        assert_eq!(manifest.resources(Default::default()).max_vcpus, 0);
 
         let older = crate::snapshot::parse_manifest(&with_format(SNAPSHOT, 1)).unwrap();
         assert!(older.is_none());
@@ -70,7 +70,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_durable_manifest_reads_with_its_vcpus_as_the_ceiling() {
+    async fn a_durable_manifest_reads_with_no_vcpus_parked() {
         let store = crate::objstore::fake::store(true).await;
         let put = |id: &str, bytes: Vec<u8>| {
             let store = store.clone();
@@ -82,7 +82,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("held");
-        assert_eq!((held.manifest.vcpus, held.manifest.max_vcpus), (2, 2));
+        assert_eq!((held.manifest.vcpus, held.manifest.max_vcpus), (2, 0));
         assert!(held.manifest.is_adoptable());
 
         put("sbx_older", with_format(DURABLE, 1)).await;
@@ -107,11 +107,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_local_durable_record_reads_with_its_vcpus_as_the_ceiling() {
+    async fn a_local_durable_record_reads_with_no_vcpus_parked() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("durable.json"), DURABLE_LOCAL).unwrap();
         let local = crate::durable::load_local(dir.path()).await.expect("read");
-        assert_eq!((local.manifest.vcpus, local.manifest.max_vcpus), (2, 2));
+        assert_eq!((local.manifest.vcpus, local.manifest.max_vcpus), (2, 0));
         assert!(local.is_published);
 
         let mut older: serde_json::Value = serde_json::from_str(DURABLE_LOCAL).unwrap();
