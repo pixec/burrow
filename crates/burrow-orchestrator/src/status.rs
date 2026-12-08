@@ -15,7 +15,7 @@ use crate::OrchestratorState;
 
 /// This replica's id in the store's replica list.
 pub static REPLICA_ID: LazyLock<String> =
-    LazyLock::new(|| burrow_common::NodeId::generate().to_string());
+    LazyLock::new(|| format!("orch_{}", uuid::Uuid::new_v4().simple()));
 
 pub async fn cluster(state: &OrchestratorState) -> Result<api::ClusterStatus, Status> {
     let nodes: Vec<api::ClusterNode> = state
