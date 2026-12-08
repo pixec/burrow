@@ -537,12 +537,14 @@ pub struct Store {
 
 mod builds;
 mod leases;
+mod migrate_0_3;
 pub use builds::{BUILDING, DROPPED, FAILED, READY};
 pub use builds::{BuildRow, Finished, TagRow, TemplateRow};
 pub use leases::{
     Claimed, GRANTED, Granted, LeaseEventFilter, LeaseEventRow, LeaseRow, NodeRules,
     PendingPlacementRow, Placing, RELEASE_REFUSED, RELEASED, Released, SlotClaim, SlotRow,
 };
+pub use migrate_0_3::SnapshotFrom03;
 
 #[cfg(unix)]
 fn precreate(path: &Path, mode: u32) {

@@ -1209,3 +1209,36 @@ async fn leases_slots_and_pending_placements_on_postgres() {
         Released::Released
     );
 }
+
+#[tokio::test]
+#[ignore]
+async fn snapshots_from_0_3_list_and_mark_on_postgres() {
+    let url = std::env::var("BURROW_TEST_DATABASE_URL").unwrap();
+    let store = Store::connect_postgres(&url).await.unwrap();
+    let run = format!("snap_t{}", std::process::id());
+    let (old, new) = (format!("{run}a"), format!("{run}b"));
+    store.insert_snapshot_of(&old, "n1", "", 1).await.unwrap();
+    store.insert_snapshot_of(&new, "n1", "", 2).await.unwrap();
+    store.insert_snapshot_from_0_3(&old).await.unwrap();
+    let listed = || async {
+        store
+            .snapshots_from_0_3()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.id.starts_with(&run))
+            .collect::<Vec<_>>()
+    };
+    let rows = listed().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].id.as_str(), rows[0].node_id.as_str()),
+        (old.as_str(), "n1")
+    );
+    assert!(!rows[0].is_resealed);
+    store.mark_resealed(&old).await.unwrap();
+    assert!(listed().await[0].is_resealed);
+    store.remove_snapshot(&old).await.unwrap();
+    store.remove_snapshot(&new).await.unwrap();
+    assert!(listed().await.is_empty());
+}
