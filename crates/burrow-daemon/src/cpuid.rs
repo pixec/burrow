@@ -66,22 +66,45 @@ impl Cpu {
 /// last said; `None` shows them the host's CPU.
 static BASELINE: RwLock<Option<CpuFingerprint>> = RwLock::new(None);
 
-/// Takes the baseline the orchestrator gives the node.
-pub fn set_baseline(baseline: Option<&CpuFingerprint>) {
+/// Whether the node knows the CPU it shows new guests: false until the
+/// orchestrator first answers with a baseline it is not still waiting to pin.
+fn settled() -> &'static tokio::sync::watch::Sender<bool> {
+    static SETTLED: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+    SETTLED.get_or_init(|| tokio::sync::watch::Sender::new(false))
+}
+
+/// Waits until the node knows the CPU it shows new guests.
+pub async fn wait_settled() {
+    let _ = settled().subscribe().wait_for(|settled| *settled).await;
+}
+
+/// Takes the baseline the orchestrator gives the node, unless it is still
+/// `pending`, and says whether the CPU new guests are shown is now another
+/// than warm snapshots were built under: changed, or known for the first
+/// time.
+pub fn set_baseline(baseline: Option<&CpuFingerprint>, is_pending: bool) -> bool {
+    if is_pending {
+        return false;
+    }
     let baseline = baseline.filter(|b| !b.baseline.is_empty());
-    let mut current = BASELINE.write().unwrap();
-    if current.as_ref() == baseline {
-        return;
-    }
-    match baseline {
-        Some(baseline) => tracing::info!(
-            baseline = baseline.baseline,
-            hidden = baseline_hides(baseline).join(" "),
-            "new guests boot under the cluster's CPU baseline"
-        ),
-        None => tracing::info!("new guests are shown this node's own CPU"),
-    }
-    *current = baseline.cloned();
+    let is_changed = {
+        let mut current = BASELINE.write().unwrap();
+        let is_changed = current.as_ref() != baseline;
+        if is_changed {
+            match baseline {
+                Some(baseline) => tracing::info!(
+                    baseline = baseline.baseline,
+                    hidden = baseline_hides(baseline).join(" "),
+                    "new guests boot under the cluster's CPU baseline"
+                ),
+                None => tracing::info!("new guests are shown this node's own CPU"),
+            }
+            *current = baseline.cloned();
+        }
+        is_changed
+    };
+    let was_settled = settled().send_replace(true);
+    is_changed || !was_settled
 }
 
 fn baseline_hides(baseline: &CpuFingerprint) -> Vec<String> {

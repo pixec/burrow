@@ -1418,7 +1418,9 @@ async fn registration_loop(
         crate::migrate_0_3::reseal::after_registration(sandboxes.snapshots().clone());
         report_seq.at_least(resp.report_seq);
         crate::access::apply_keys(&access_keys, &resp.access_keys);
-        crate::cpuid::set_baseline(resp.cpu_baseline.as_ref());
+        if crate::cpuid::set_baseline(resp.cpu_baseline.as_ref(), resp.is_cpu_baseline_pending) {
+            sandboxes.rewarm_for_cpu();
+        }
         let interval = Duration::from_secs(resp.heartbeat_interval_secs.max(1) as u64);
         let heartbeat_timeout = heartbeat_timeout(interval);
         tracing::info!(
@@ -1498,7 +1500,12 @@ async fn registration_loop(
                         }
                     }
                     crate::access::apply_keys(&access_keys, &resp.access_keys);
-                    crate::cpuid::set_baseline(resp.cpu_baseline.as_ref());
+                    if crate::cpuid::set_baseline(
+                        resp.cpu_baseline.as_ref(),
+                        resp.is_cpu_baseline_pending,
+                    ) {
+                        sandboxes.rewarm_for_cpu();
+                    }
                     sandboxes.set_warm_wanted(&resp.warm_builds);
                     apply_edge_denial(
                         &sandboxes,

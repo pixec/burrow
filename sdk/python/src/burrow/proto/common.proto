@@ -1163,13 +1163,16 @@ enum WarmState {
   WARM_STATE_UNSPECIFIED = 0;
   // On disk: a create of its shape restores it.
   WARM_STATE_READY = 1;
-  // Waiting for the node's earlier warm builds to finish.
+  // Waiting for the node's earlier warm builds to finish, or for the node
+  // to learn the CPU its guests are shown. With `error` set, waiting to try
+  // again after a build that failed with it.
   WARM_STATE_QUEUED = 2;
   // Being built.
   WARM_STATE_WARMING = 3;
-  // The build failed with `error`. The node does not try the shape again
-  // until it is evicted, its build is deleted, or the failure was a lack of
-  // room, which the next create of the shape retries.
+  // The build failed with `error`, for a cause that does not pass or on
+  // every one of its tries. The node does not try the shape again until it
+  // is evicted, its build is deleted, or the failure was a lack of room,
+  // which the next create of the shape retries.
   WARM_STATE_FAILED = 4;
 }
 
@@ -1194,7 +1197,8 @@ message WarmShape {
   string template = 7;
   // Only a ready snapshot has a size and a last use.
   WarmState state = 8;
-  // Why the build failed, for `WARM_STATE_FAILED`.
+  // Why the build failed, for `WARM_STATE_FAILED`, or why the last try
+  // did, for `WARM_STATE_QUEUED`.
   string error = 9;
 }
 

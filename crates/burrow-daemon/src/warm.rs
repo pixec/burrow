@@ -545,6 +545,17 @@ async fn read_warm(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
 /// node to charge its disk, so its dozen small reads each are made in one
 /// blocking call rather than a dozen.
 fn read_warm_now(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
+    read_any_cpu(dir, agents).filter(|warm| crate::cpuid::is_warm_current(&warm.cpu))
+}
+
+/// Whether the snapshot in `dir` is whole and current but for the CPU its
+/// guest was shown, which is no longer the one new guests are.
+fn is_cpu_stale(dir: &Path, agents: Option<&Agents>) -> bool {
+    read_any_cpu(dir, agents).is_some_and(|warm| !crate::cpuid::is_warm_current(&warm.cpu))
+}
+
+/// [`read_warm_now`], whatever CPU its guest was shown.
+fn read_any_cpu(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
     use std::os::unix::fs::MetadataExt as _;
 
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
@@ -566,9 +577,6 @@ fn read_warm_now(dir: &Path, agents: Option<&Agents>) -> Option<Warm> {
         return None;
     }
     let cpu = read(CPU_FILE)?.trim().to_string();
-    if !crate::cpuid::is_warm_current(&cpu) {
-        return None;
-    }
     let shape = Shape::parse(&read(SHAPE_FILE)?)?;
     let sizes = read(SIZES_FILE)?;
     let sizes = parse_sizes(&sizes)?;
@@ -761,7 +769,8 @@ pub async fn list_all(templates_dir: &Path) -> Vec<(String, Warm)> {
 }
 
 /// What under `template`'s warm directory cannot be restored: snapshots in
-/// another format or with another agent, and pieces of one.
+/// another format or with another agent, and pieces of one. One stale only
+/// for the CPU its guest was shown is left for [`cpu_stale`].
 pub async fn stale(templates_dir: &Path, template: &str) -> Vec<PathBuf> {
     let root = warm_dir(templates_dir, template);
     let mut out = Vec::new();
@@ -770,11 +779,46 @@ pub async fn stale(templates_dir: &Path, template: &str) -> Vec<PathBuf> {
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        if read_warm(&path, agent()).await.is_none() {
+        let is_stale = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || read_warm_now(&path, agent()).is_none() && !is_cpu_stale(&path, agent())
+        })
+        .await
+        .unwrap_or(false);
+        if is_stale {
             out.push(path);
         }
     }
     out
+}
+
+/// Every snapshot on the node that is whole and current but for the CPU its
+/// guest was shown, by build and shape.
+pub async fn cpu_stale(templates_dir: &Path) -> Vec<(String, Shape)> {
+    let root = warm_root(templates_dir);
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for build in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            let name = build.file_name().to_string_lossy().into_owned();
+            if name.contains('.') {
+                continue;
+            }
+            for entry in std::fs::read_dir(build.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if let Some(warm) = read_any_cpu(&entry.path(), agent())
+                    && !crate::cpuid::is_warm_current(&warm.cpu)
+                {
+                    out.push((name.clone(), warm.shape));
+                }
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Whether `template` has a usable warm snapshot at all, whatever its shape.
@@ -1205,6 +1249,13 @@ pub async fn build_warm_snapshot(
             // Everything on the disk before the marker, and the marker before
             // the swap: every create restores from this snapshot, so one torn
             // by a power cut would corrupt every guest made from it.
+            // A baseline that arrived while the guest booted makes this one
+            // stale before it is published, and every create would pass it
+            // over: built again under the new one instead.
+            if !crate::cpuid::is_warm_current(&cpu_tag) {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return Err(cpu_changed(&cpu_tag));
+            }
             crate::fsync::tree(&dir)
                 .await
                 .map_err(|err| Status::internal(format!("syncing the warm snapshot: {err}")))?;
@@ -1229,9 +1280,17 @@ pub async fn build_warm_snapshot(
                 tracing::warn!(template, %err, "could not sync the warm snapshot's rename");
             }
 
-            let warm = read_warm(&live, agent()).await.ok_or_else(|| {
-                Status::internal("the published warm snapshot does not read back")
-            })?;
+            let warm = match read_warm(&live, agent()).await {
+                Some(warm) => warm,
+                None if !crate::cpuid::is_warm_current(&cpu_tag) => {
+                    return Err(cpu_changed(&cpu_tag));
+                }
+                None => {
+                    return Err(Status::internal(
+                        "the published warm snapshot does not read back",
+                    ));
+                }
+            };
             tracing::info!(
                 template,
                 vcpus = shape.vcpus,
@@ -1255,6 +1314,12 @@ pub async fn build_warm_snapshot(
             Err(err)
         }
     }
+}
+
+fn cpu_changed(built_under: &str) -> Status {
+    Status::aborted(format!(
+        "the CPU new guests are shown changed while the snapshot was built under {built_under}"
+    ))
 }
 
 /// Moves what the jailed build produced into the directory it is published
@@ -1950,10 +2015,46 @@ pub(crate) mod shape_tests {
         assert_eq!(read_warm_now(&dir, None).unwrap().cpu, "none");
         std::fs::write(dir.join(CPU_FILE), "cb1-0123456789abcdef").unwrap();
         assert!(read_warm_now(&dir, None).is_none());
+        assert!(is_cpu_stale(&dir, None));
         std::fs::write(dir.join(CPU_FILE), "host").unwrap();
         assert_eq!(read_warm_now(&dir, None).unwrap().cpu, "host");
         std::fs::remove_file(dir.join(CPU_FILE)).unwrap();
         assert!(read_warm_now(&dir, None).is_none());
+        assert!(!is_cpu_stale(&dir, None));
+    }
+
+    /// A snapshot stale only for its CPU is rebuilt rather than discarded as
+    /// broken; one with a piece gone is discarded.
+    #[tokio::test]
+    async fn a_snapshot_stale_for_its_cpu_is_listed_for_rebuilding() {
+        let builds = temp("cpu-stale");
+        let warm = warm_dir(&builds, "app");
+        write_snapshot(
+            &warm.join("firecracker-2x2048"),
+            WARM_FORMAT,
+            "2 2048 1324 0 0",
+        );
+        std::fs::write(
+            warm.join("firecracker-2x2048").join(CPU_FILE),
+            "cb1-0123456789abcdef",
+        )
+        .unwrap();
+        write_snapshot(
+            &warm.join("firecracker-4x4096"),
+            WARM_FORMAT,
+            "4 4096 1324 0 0",
+        );
+        std::fs::remove_file(warm.join("firecracker-4x4096").join(SIZES_FILE)).unwrap();
+
+        assert_eq!(
+            stale(&builds, "app").await,
+            vec![warm.join("firecracker-4x4096")]
+        );
+        let rebuilt = cpu_stale(&builds).await;
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].0, "app");
+        assert_eq!((rebuilt[0].1.vcpus, rebuilt[0].1.mem_mib), (2, 2048));
+        let _ = std::fs::remove_dir_all(builds.parent().unwrap());
     }
 
     /// What one lessee's creates fault on is kept for that lessee's alone,

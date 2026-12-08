@@ -541,6 +541,11 @@ message RegisterResponse {
   // The CPU baseline the node boots new guests under: its pool's, when
   // its CPU has all of it. Unset, it shows guests its own CPU.
   burrow.common.v1.CpuFingerprint cpu_baseline = 8;
+  // Set while the node's pool has no baseline pinned yet, which it will
+  // have shortly after the orchestrator starts. `cpu_baseline` is then not
+  // the node's to act on: it keeps the CPU it shows guests now, and builds
+  // no warm snapshot that would record it.
+  bool is_cpu_baseline_pending = 9;
 }
 
 // The fleet's sandbox addresses: one /30 per sandbox out of `v4`, one /64 per
@@ -689,6 +694,8 @@ message HeartbeatResponse {
   // As in RegisterResponse, on every beat, so a recomputed baseline reaches
   // the node without a re-registration.
   burrow.common.v1.CpuFingerprint cpu_baseline = 22;
+  // As in RegisterResponse.
+  bool is_cpu_baseline_pending = 24;
   // Volumes the node reported holding that the orchestrator records another
   // node as holding: the copy here is no longer the volume, and is not
   // served or uploaded from here again.

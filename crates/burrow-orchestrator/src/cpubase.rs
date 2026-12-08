@@ -276,6 +276,14 @@ impl CpuBaselines {
         }
     }
 
+    /// Whether `info`'s pool is one `pinned` has no baseline for yet, so the
+    /// node does not know what it will boot new guests under. A node given
+    /// no baseline at all knows: it shows them its own CPU.
+    pub fn is_pending(&self, pinned: &Pinned, info: &NodeInfo) -> bool {
+        self.pool_of(info)
+            .is_some_and(|pool| !pinned.contains_key(&pool))
+    }
+
     /// The pools `nodes` are in that `pinned` has no baseline for yet, each
     /// with the baseline their nodes make.
     pub fn unpinned<'a>(
@@ -437,11 +445,25 @@ pub async fn pinned(state: &crate::OrchestratorState) -> Pinned {
     pinned
 }
 
+/// What `node_id` is told of the baseline it boots new guests under.
+#[derive(Debug, Default)]
+pub struct ForNode {
+    pub baseline: Option<CpuFingerprint>,
+    /// Its pool has no baseline pinned yet.
+    pub is_pending: bool,
+}
+
 /// The baseline `node_id` is to boot new guests under, noting in the
 /// registry whether it can show its pool's.
-pub async fn for_node(state: &crate::OrchestratorState, node_id: &str) -> Option<CpuFingerprint> {
-    let info = state.nodes.info(node_id)?;
+pub async fn for_node(state: &crate::OrchestratorState, node_id: &str) -> ForNode {
+    let Some(info) = state.nodes.info(node_id) else {
+        return ForNode {
+            baseline: None,
+            is_pending: true,
+        };
+    };
     let pinned = pinned(state).await;
+    let is_pending = state.cpu_baselines.is_pending(&pinned, &info);
     let (baseline, gap) = match state.cpu_baselines.for_node(&pinned, &info) {
         Ok(baseline) => (baseline, None),
         Err(gap) => (None, Some(gap)),
@@ -455,7 +477,10 @@ pub async fn for_node(state: &crate::OrchestratorState, node_id: &str) -> Option
             "node is given no sandbox that boots under its pool's CPU baseline"
         );
     }
-    baseline
+    ForNode {
+        baseline,
+        is_pending,
+    }
 }
 
 /// Recomputes the baselines of the pool an operator names from its nodes
@@ -714,6 +739,23 @@ mod tests {
                 .unwrap_or_default(),
             ..Default::default()
         }
+    }
+
+    /// A node waits on a baseline only while its pool has none pinned: one
+    /// whose CPU takes none, or with baselines off, has nothing to wait for.
+    #[test]
+    fn a_node_waits_only_for_its_own_pools_pin() {
+        let auto = CpuBaselines::new(Mode::Auto, None);
+        let intel = node("a", cpu(INTEL, &["avx2"], 46, 0), None);
+        let arm = node("b", cpu("0x41", &["asimd"], 40, 0), None);
+        let mut pinned = HashMap::new();
+        assert!(auto.is_pending(&pinned, &intel));
+        assert!(!auto.is_pending(&pinned, &arm));
+        assert!(!CpuBaselines::new(Mode::Off, None).is_pending(&pinned, &intel));
+        for (pool, baseline) in auto.unpinned(&pinned, [&intel].into_iter()) {
+            pinned.insert(pool, (baseline, 1));
+        }
+        assert!(!auto.is_pending(&pinned, &intel));
     }
 
     #[test]

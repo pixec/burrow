@@ -436,9 +436,10 @@ impl NodeRegistry for NodeRegistryService {
         let state = Arc::clone(&self.0);
         let id = node_id.clone();
         tokio::spawn(async move { refresh_inventory(&state, &id).await });
-        let cpu_baseline = cpubase::for_node(&self.0, &node_id).await;
+        let baseline = cpubase::for_node(&self.0, &node_id).await;
         Ok(Response::new(nodepb::RegisterResponse {
-            cpu_baseline,
+            cpu_baseline: baseline.baseline,
+            is_cpu_baseline_pending: baseline.is_pending,
             node_id,
             heartbeat_interval_secs: HEARTBEAT_INTERVAL.as_secs() as u32,
             node_index,
@@ -669,14 +670,18 @@ impl NodeRegistry for NodeRegistryService {
                 .unwrap_or_default(),
             false => String::new(),
         };
-        let cpu_baseline = match known {
+        let baseline = match known {
             true => cpubase::for_node(&self.0, &req.node_id).await,
-            false => None,
+            false => cpubase::ForNode {
+                baseline: None,
+                is_pending: true,
+            },
         };
         // The peer list and cross-node membership ride on the heartbeat, so a
         // node converges on the current fleet without a separate subscription.
         Ok(Response::new(nodepb::HeartbeatResponse {
-            cpu_baseline,
+            cpu_baseline: baseline.baseline,
+            is_cpu_baseline_pending: baseline.is_pending,
             credential,
             warm_builds: builds::tagged(&self.0).await,
             is_reregistration_required: !known,

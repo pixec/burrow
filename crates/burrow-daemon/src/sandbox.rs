@@ -4361,9 +4361,42 @@ enum Attempt {
     Warming,
     /// Finished, its snapshot on disk or found there already.
     Done,
+    /// Failed with this, and waiting out its backoff to try again.
+    Retrying(String),
     Failed(String),
     /// Failed for want of room, so the next create of the shape tries again.
     Declined(String),
+}
+
+/// How many times a warm build is tried before its shape is left failed.
+const WARM_TRIES: u32 = 6;
+
+/// The wait before the first retry of a failed warm build, doubled for each
+/// later one up to [`WARM_RETRY_MAX`].
+const WARM_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
+const WARM_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// How long to wait before trying a warm build again after its `failures`th
+/// failure with `code`, or `None` to leave it failed: the cause will not pass
+/// on its own, or it has been tried [`WARM_TRIES`] times.
+fn warm_retry_after(code: tonic::Code, failures: u32) -> Option<std::time::Duration> {
+    use tonic::Code;
+    let is_lasting = matches!(
+        code,
+        Code::FailedPrecondition
+            | Code::NotFound
+            | Code::InvalidArgument
+            | Code::Unimplemented
+            | Code::PermissionDenied
+    );
+    if is_lasting || failures >= WARM_TRIES {
+        return None;
+    }
+    Some(
+        WARM_RETRY_FIRST
+            .saturating_mul(1 << failures.saturating_sub(1).min(16))
+            .min(WARM_RETRY_MAX),
+    )
 }
 
 impl Attempt {
@@ -4371,6 +4404,7 @@ impl Attempt {
         match self {
             Self::Queued => Some((common::WarmState::Queued, "")),
             Self::Warming => Some((common::WarmState::Warming, "")),
+            Self::Retrying(error) => Some((common::WarmState::Queued, error)),
             Self::Done => None,
             Self::Failed(error) | Self::Declined(error) => Some((common::WarmState::Failed, error)),
         }
@@ -4426,6 +4460,19 @@ impl WarmShapes {
     /// snapshot it evicted.
     fn forget(&mut self, key: &ShapeKey) {
         self.attempted.retain(|(shape, _)| shape != key);
+    }
+
+    /// Moves an attempt waiting to retry back to the queue, and says whether
+    /// it was still waiting: one forgotten or claimed again meanwhile is no
+    /// longer the retry's.
+    fn requeue(&mut self, key: &ShapeKey) -> bool {
+        match self.attempted.iter_mut().find(|(shape, _)| shape == key) {
+            Some((_, attempt)) if matches!(attempt, Attempt::Retrying(_)) => {
+                *attempt = Attempt::Queued;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Moves a claimed attempt on, and says whether it was still claimed.
@@ -8795,8 +8842,11 @@ impl SandboxManager {
     /// nothing about the resulting snapshot depends on which asked for it.
     ///
     /// A build boots a VM, so it waits its turn behind other automatic builds
-    /// and for the node to have no create in flight, and is given up when the
-    /// node could not admit a sandbox of its shape. A shape given up on is
+    /// and for the node to have no create in flight. It waits first for the
+    /// node to know the CPU its guests are shown, which the snapshot records.
+    /// One that fails for a cause that may pass is tried again after a
+    /// backoff, [`WARM_TRIES`] times in all, and one the CPU baseline changed
+    /// under is tried again at once. A shape given up on for want of room is
     /// tried again the next time a create asks for it.
     pub fn warm_in_background(&self, template: String, resources: common::ResourcePolicy) {
         let shape = match crate::nodeapi::warm_request(&resources) {
@@ -8829,41 +8879,110 @@ impl SandboxManager {
 
         let manager = self.clone();
         tokio::spawn(async move {
-            let _queued = manager.warm_queue.lock().await;
-            manager.advance_warm(&key, Attempt::Warming);
-            let built = manager.build_warm(&template, shape).await;
-            manager.advance_warm(
-                &key,
-                match &built {
-                    Ok(_) => Attempt::Done,
-                    Err(err) if err.code() == tonic::Code::ResourceExhausted => {
-                        Attempt::Declined(err.message().to_string())
+            let mut failures = 0;
+            loop {
+                manager.wait_for_guest_cpu(&template).await;
+                let built = {
+                    let _queued = manager.warm_queue.lock().await;
+                    manager.advance_warm(&key, Attempt::Warming);
+                    manager.build_warm(&template, shape).await
+                };
+                let err = match built {
+                    Ok(built) => {
+                        manager.advance_warm(&key, Attempt::Done);
+                        if let Some(warm) = built {
+                            tracing::info!(
+                                template,
+                                vcpus = shape.vcpus,
+                                mem_mib = shape.mem_mib,
+                                disk_mib = warm.shape.disk_mib,
+                                bytes = warm.bytes,
+                                "warmed a template automatically"
+                            );
+                            manager.enforce_warm_limits(None).await;
+                            // Placement prefers a node that holds the
+                            // snapshot, and it only knows about one it has
+                            // been told about.
+                            manager.announce_now();
+                            tokio::time::sleep(WARM_BUILD_GAP).await;
+                        }
+                        return;
                     }
-                    Err(err) => Attempt::Failed(err.message().to_string()),
-                },
-            );
-            match built {
-                Ok(Some(warm)) => {
-                    tracing::info!(
-                        template,
-                        vcpus = shape.vcpus,
-                        mem_mib = shape.mem_mib,
-                        disk_mib = warm.shape.disk_mib,
-                        bytes = warm.bytes,
-                        "warmed a template automatically"
-                    );
-                    manager.enforce_warm_limits(None).await;
-                    // Placement prefers a node that holds the snapshot, and it
-                    // only knows about one it has been told about.
-                    manager.announce_now();
-                    tokio::time::sleep(WARM_BUILD_GAP).await;
+                    Err(err) => err,
+                };
+                if err.code() == tonic::Code::Aborted {
+                    tracing::info!(template, err = err.message(), "warming the template again");
+                    manager.advance_warm(&key, Attempt::Queued);
+                    continue;
                 }
-                Ok(None) => {}
-                Err(err) => {
+                failures += 1;
+                let Some(delay) = warm_retry_after(err.code(), failures) else {
                     // Not fatal to anything: creates of this shape keep
                     // working, they just keep cold-booting.
                     tracing::warn!(template, %err, "could not warm a template");
+                    manager.advance_warm(
+                        &key,
+                        match err.code() {
+                            tonic::Code::ResourceExhausted => {
+                                Attempt::Declined(err.message().to_string())
+                            }
+                            _ => Attempt::Failed(err.message().to_string()),
+                        },
+                    );
+                    return;
+                };
+                tracing::warn!(
+                    template,
+                    %err,
+                    retry_in = ?delay,
+                    "could not warm a template; trying again"
+                );
+                manager.advance_warm(&key, Attempt::Retrying(err.message().to_string()));
+                tokio::time::sleep(delay).await;
+                let is_ours = manager
+                    .warm_shapes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&key.template)
+                    .is_some_and(|shapes| shapes.requeue(&key));
+                if !is_ours {
+                    return;
                 }
+                manager.announce_now();
+            }
+        });
+    }
+
+    /// Waits until the node knows the CPU a warm build of `template` shows
+    /// its guest, which the snapshot records: the cluster's CPU baseline,
+    /// unless the template is shown the host's.
+    async fn wait_for_guest_cpu(&self, template: &str) {
+        let environment = self.image_environment(template).await;
+        let is_host = environment.host_cpu
+            || environment
+                .machine()
+                .is_ok_and(|(hypervisor, _)| hypervisor == Hypervisor::Vz);
+        if !is_host {
+            crate::cpuid::wait_settled().await;
+        }
+    }
+
+    /// Rebuilds every warm snapshot whose guest was shown another CPU than
+    /// new guests are now, once the node learns of a new CPU baseline or
+    /// first learns which it has. The snapshot stays until its replacement
+    /// is swapped in; no create restores it meanwhile.
+    pub fn rewarm_for_cpu(&self) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let builds_dir = manager.config.builds_dir();
+            for (template, shape) in crate::warm::cpu_stale(&builds_dir).await {
+                tracing::info!(
+                    template,
+                    vcpus = shape.vcpus,
+                    mem_mib = shape.mem_mib,
+                    "rebuilding a warm snapshot under the CPU new guests are shown"
+                );
+                manager.rebuild_warm(&template, shape);
             }
         });
     }
@@ -9248,8 +9367,11 @@ impl SandboxManager {
 
     /// At startup: discards warm snapshots this build cannot restore, warms
     /// the pinned shapes of every template, and applies the caps, which may
-    /// have changed.
+    /// have changed. Waits for the node to know the CPU its guests are
+    /// shown, before which every snapshot taken under a baseline would look
+    /// stale.
     pub async fn sweep_warm(&self) {
+        crate::cpuid::wait_settled().await;
         let templates_dir = self.config.builds_dir();
         for build in crate::template::bootable(&self.config.data_dir).await {
             let Ok(template) = crate::template::key_of(&build.digest) else {
@@ -18259,6 +18381,51 @@ pub(crate) mod tests {
         assert!(shapes.attempted.is_empty());
     }
 
+    /// A failed build waiting out its backoff holds its shape, goes back to
+    /// the queue when the wait is over, and gives up to anything that
+    /// forgot or claimed the shape again meanwhile.
+    #[test]
+    fn a_retry_holds_its_shape_until_it_runs() {
+        let mut shapes = WarmShapes::default();
+        let key = ShapeKey::of("app", &shape(2, 2048));
+        assert!(shapes.claim_attempt(&key));
+        assert!(shapes.advance(&key, Attempt::Retrying("boot timed out".into())));
+        assert!(!shapes.claim_attempt(&key));
+        assert!(shapes.requeue(&key));
+        assert_eq!(shapes.attempted, vec![(key.clone(), Attempt::Queued)]);
+        assert!(!shapes.requeue(&key));
+
+        assert!(shapes.advance(&key, Attempt::Retrying("boot timed out".into())));
+        shapes.forget(&key);
+        assert!(shapes.claim_attempt(&key));
+        assert!(!shapes.requeue(&key));
+    }
+
+    /// A cause that may pass is retried with a doubling wait, a fixed number
+    /// of times; one that will not is never retried.
+    #[test]
+    fn warm_retries_back_off_and_end() {
+        let waits: Vec<_> = (1..=WARM_TRIES)
+            .map(|failures| warm_retry_after(tonic::Code::Internal, failures))
+            .collect();
+        let secs = |secs| Some(std::time::Duration::from_secs(secs));
+        assert_eq!(
+            waits,
+            vec![secs(30), secs(60), secs(120), secs(240), secs(480), None]
+        );
+        assert_eq!(
+            warm_retry_after(tonic::Code::ResourceExhausted, 1),
+            secs(30)
+        );
+        for code in [tonic::Code::FailedPrecondition, tonic::Code::NotFound] {
+            assert_eq!(warm_retry_after(code, 1), None);
+        }
+        assert!((1..64).all(|failures| {
+            warm_retry_after(tonic::Code::Unavailable, failures)
+                .is_none_or(|wait| wait <= WARM_RETRY_MAX)
+        }));
+    }
+
     /// The node reports queued, warming and failed builds beside its ready
     /// snapshots, and nothing for one that finished.
     #[tokio::test]
@@ -18277,6 +18444,7 @@ pub(crate) mod tests {
                     (key(3), Attempt::Failed("boot timed out".into())),
                     (key(4), Attempt::Declined("no memory".into())),
                     (key(5), Attempt::Done),
+                    (key(6), Attempt::Retrying("agent timed out".into())),
                 ],
             },
         );
@@ -18296,6 +18464,7 @@ pub(crate) mod tests {
                 (common::WarmState::Warming, 2, String::new()),
                 (common::WarmState::Failed, 3, "boot timed out".into()),
                 (common::WarmState::Failed, 4, "no memory".into()),
+                (common::WarmState::Queued, 6, "agent timed out".into()),
             ]
         );
     }
