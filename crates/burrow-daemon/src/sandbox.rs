@@ -4128,6 +4128,8 @@ pub struct SandboxManager {
     /// CPU admitted to sandboxes being created, restored or recovered, until
     /// they are registered and counted on their own.
     cpu_admitted: Arc<std::sync::Mutex<u64>>,
+    /// CPU charged to standbys, which a create that needs it tears down.
+    cpu_standbys: Arc<std::sync::Mutex<u64>>,
     cold_boots: Arc<crate::coldboot::ColdBoots>,
     /// Held across a CPU admission, so two cannot both fit the last slot.
     cpu_admission: Arc<Mutex<()>>,
@@ -4533,6 +4535,7 @@ impl SandboxManager {
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
             disk_admissions: Default::default(),
             cpu_admitted: Default::default(),
+            cpu_standbys: Default::default(),
             cpu_admission: Default::default(),
             stats: Default::default(),
             creating: Arc::new(Mutex::new(HashMap::new())),
@@ -9773,6 +9776,9 @@ impl SandboxManager {
     /// The node's CPU ledger as `(committed, sleeping)`, in thousandths of a
     /// CPU. Both figures are read under one lock, so a heartbeat cannot sample
     /// between a state transition and see a sandbox in neither.
+    ///
+    /// Standbys are left out: a create that needs their CPU tears them down,
+    /// so placement must not refuse it for them.
     pub async fn cpu_ledger(&self) -> (u64, u64) {
         let (registered, sleeping) = self
             .registered_cpu_millis(self.config.cpu_suspend_release)
@@ -9846,23 +9852,39 @@ impl SandboxManager {
     }
 
     /// Admits `charge` more CPU to the node, held until the returned charge
-    /// is dropped. The ledger it checks is the one placement sees: with
-    /// `--cpu-suspend-release` on, sleeping sandboxes do not count.
+    /// is dropped. The ledger it checks is the one placement sees, plus the
+    /// standbys: with `--cpu-suspend-release` on, sleeping sandboxes do not
+    /// count.
     async fn hold_cpu(&self, charge: u64) -> Result<CpuAdmitted, Status> {
+        self.hold_cpu_in(&self.cpu_admitted, charge).await
+    }
+
+    /// [`Self::hold_cpu`] for a standby, whose charge placement is not told
+    /// of.
+    async fn hold_standby_cpu(&self, charge: u64) -> Result<CpuAdmitted, Status> {
+        self.hold_cpu_in(&self.cpu_standbys, charge).await
+    }
+
+    async fn hold_cpu_in(
+        &self,
+        ledger: &Arc<std::sync::Mutex<u64>>,
+        charge: u64,
+    ) -> Result<CpuAdmitted, Status> {
         let _admitting = self.cpu_admission.lock().await;
         let (registered, _) = self
             .registered_cpu_millis(self.config.cpu_suspend_release)
             .await;
-        let mut admitted = self.cpu_admitted.lock().unwrap();
+        let standbys = *self.cpu_standbys.lock().unwrap();
+        let admitted = *self.cpu_admitted.lock().unwrap();
         cpu_fit(
             node_cpus(),
             self.config.cpu_overcommit,
-            registered + *admitted,
+            registered + admitted + standbys,
             charge,
         )?;
-        *admitted += charge;
+        *ledger.lock().unwrap() += charge;
         Ok(CpuAdmitted {
-            admitted: Arc::clone(&self.cpu_admitted),
+            admitted: Arc::clone(ledger),
             millis: charge,
         })
     }
@@ -11364,7 +11386,7 @@ impl SandboxManager {
             .reserve_slot(&id, &hypervisor.to_string(), false)
             .await?;
         let cpu = self
-            .hold_cpu(charge_of(&common::ResourcePolicy {
+            .hold_standby_cpu(charge_of(&common::ResourcePolicy {
                 vcpus: snapshot.shape.vcpus,
                 ..Default::default()
             }))
@@ -16487,6 +16509,24 @@ pub(crate) mod tests {
         assert_eq!(manager.committed_cpu_millis().await, 2000);
         drop(admitted);
         assert_eq!(manager.committed_cpu_millis().await, 1000);
+    }
+
+    /// A standby's CPU fills the node for the node's own admissions, which
+    /// tear standbys down for room, but placement is never told of it, so it
+    /// keeps sending the creates that would.
+    #[tokio::test]
+    async fn a_standby_is_charged_on_the_node_but_not_to_placement() {
+        let manager = manager().await;
+        let capacity =
+            burrow_common::cpu::capacity_millis(node_cpus(), manager.config.cpu_overcommit);
+        let standby = manager.hold_standby_cpu(1000).await.unwrap();
+        assert_eq!(manager.committed_cpu_millis().await, 0);
+        let _rest = manager.hold_cpu(capacity - 1000).await.unwrap();
+        let refused = manager.hold_cpu(1000).await.err().unwrap();
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(manager.committed_cpu_millis().await, capacity - 1000);
+        drop(standby);
+        manager.hold_cpu(1000).await.unwrap();
     }
 
     /// A Mac's two vz slots are held by whatever VMs it runs: a template
