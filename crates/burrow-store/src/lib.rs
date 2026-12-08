@@ -1595,12 +1595,11 @@ impl Store {
         Ok(done == 1)
     }
 
-    /// `node_id`'s credential, if it holds one with a call key.
+    /// `node_id`'s credential, if it holds one.
     pub async fn node_credential(&self, node_id: &str) -> Result<Option<NodeCredentialRow>> {
         type Raw = (Vec<u8>, Option<Vec<u8>>, i64);
         let row: Option<Raw> = on_pool!(self, pool => sqlx::query_as(
-            "SELECT digest, pending, issued_at_ms FROM node_credentials
-             WHERE node_id=$1 AND call_key IS NOT NULL",
+            "SELECT digest, pending, issued_at_ms FROM node_credentials WHERE node_id=$1",
         )
         .bind(node_id)
         .fetch_optional(pool)
@@ -1658,7 +1657,7 @@ impl Store {
     /// Every node's sealed call key, by node id.
     pub async fn node_call_keys(&self) -> Result<Vec<(String, Vec<u8>)>> {
         Ok(on_pool!(self, pool => sqlx::query_as(
-            "SELECT node_id, call_key FROM node_credentials WHERE call_key IS NOT NULL",
+            "SELECT node_id, call_key FROM node_credentials",
         )
         .fetch_all(pool)
         .await)?)
@@ -4569,6 +4568,37 @@ mod tests {
         );
         assert!(store.revoke_node_credential("n1").await.unwrap());
         assert!(!store.revoke_node_credential("n1").await.unwrap());
+    }
+
+    /// A credential with no call key is deleted, and every other kept.
+    #[tokio::test]
+    async fn a_credential_without_a_call_key_is_deleted() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap())
+            .await
+            .unwrap();
+        SQLITE_MIGRATIONS.run_to(34, &pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO node_credentials (node_id, digest, pending, issued_at_ms, call_key)
+             VALUES ('keyless', x'01', NULL, 1, NULL), ('keyed', x'02', NULL, 1, x'03')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        SQLITE_MIGRATIONS.run(&pool).await.unwrap();
+        let store = Store {
+            db: Db::Sqlite(pool),
+        };
+        assert!(store.node_credential("keyless").await.unwrap().is_none());
+        assert!(store.node_credential("keyed").await.unwrap().is_some());
+        assert_eq!(
+            store.node_call_keys().await.unwrap(),
+            [("keyed".to_string(), vec![3])]
+        );
     }
 
     /// Lineage counts for a node only through sandboxes placed on it.
