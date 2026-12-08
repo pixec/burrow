@@ -7,7 +7,6 @@ mod cpubase;
 mod events;
 mod leader;
 mod ledger;
-mod migrate_0_2;
 mod nodeauth;
 mod objstore;
 mod registry;
@@ -778,10 +777,17 @@ impl NodeRegistry for NodeRegistryService {
                 ..Default::default()
             }));
         }
-        let path_of = |key: &str| match &reading {
-            Some(node) => format!("{}{key}", objstore::node_root(node)),
-            None => migrate_0_2::legacy_key(key),
+        let root = match &reading {
+            Some(node) => objstore::node_root(node),
+            None if req.keys.is_empty() && req.indexes.is_empty() => String::new(),
+            None => {
+                return Err(Status::not_found(format!(
+                    "no node's prefix holds the stored state of {} {id}",
+                    kind.as_str()
+                )));
+            }
         };
+        let path_of = |key: &str| format!("{root}{key}");
         let mut named = std::collections::HashSet::new();
         for index in &req.indexes {
             if !objstore::is_index(index)
@@ -1252,7 +1258,6 @@ async fn inventory(state: &OrchestratorState, node_id: &str, client: &mut crate:
         },
         Err(err) => tracing::warn!(node_id, %err, "node volume inventory unavailable"),
     }
-    migrate_0_2::record_legacy_stored(state, &node_id, client).await;
     reconcile_stored(state).await;
 }
 
@@ -1785,7 +1790,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
     tokio::spawn(builds::retain_forever(Arc::clone(&state)));
     tokio::spawn(collect::run(Arc::clone(&state)));
     tokio::spawn(cpubase::log_at_startup(Arc::clone(&state)));
-    tokio::spawn(migrate_0_2::publish_legacy_builds(Arc::clone(&state)));
     let advertise = match args.advertise.clone() {
         Some(address) => Some(address),
         None => own_address().await,

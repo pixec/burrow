@@ -204,11 +204,6 @@ service NodeService {
   rpc ListTemplates(burrow.api.v1.ListTemplatesRequest) returns (burrow.api.v1.ListTemplatesResponse);
   rpc DeleteTemplate(burrow.api.v1.DeleteTemplateRequest) returns (burrow.api.v1.DeleteTemplateResponse);
 
-  // The durable snapshots and volumes stored in the layout before node
-  // prefixes, as far as this node's key reads it, for the orchestrator to
-  // record. Removed in the release after this one.
-  rpc ListLegacyStored(NodeListStoredRequest) returns (NodeLegacyStoredResponse);
-
   rpc ExposePort(burrow.api.v1.ExposePortRequest) returns (burrow.api.v1.PortMapping);
   rpc ListPorts(NodeSandboxRef) returns (burrow.api.v1.ListPortsResponse);
   rpc ClosePort(burrow.api.v1.ClosePortRequest) returns (burrow.api.v1.ClosePortResponse);
@@ -353,11 +348,6 @@ message NodeListSnapshotsRequest {
   // Empty lists every snapshot this node holds, which is what reconciliation
   // wants.
   string sandbox_id = 1;
-}
-
-message NodeLegacyStoredResponse {
-  repeated burrow.common.v1.Snapshot snapshots = 1;
-  repeated burrow.common.v1.Volume volumes = 2;
 }
 
 message NodeSandboxRef {

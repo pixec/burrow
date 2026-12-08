@@ -85,9 +85,6 @@ pub struct ObjectStore {
     node: String,
     /// `shared/`, where the orchestrator publishes builds.
     shared: Option<Arc<ObjectStore>>,
-    /// The store's prefix itself, where state was kept before node prefixes.
-    /// Read by [`crate::migrate_0_2::layout`] alone.
-    legacy: Option<Arc<ObjectStore>>,
     /// A handle that only reads: `shared/`, or another node's objects.
     is_read_only: bool,
     /// Reads of another node's objects, through URLs the orchestrator signs.
@@ -100,8 +97,7 @@ pub struct ObjectStore {
 pub struct Grants {
     kind: burrow_common::datakey::Kind,
     id: String,
-    /// The node whose prefix holds them, empty for the layout before node
-    /// prefixes.
+    /// The node whose prefix holds them.
     owner: String,
     /// Reads of this claimant's manifest rather than the owner's state.
     claimant: String,
@@ -355,9 +351,6 @@ impl ObjectStore {
             Timeouts::DEFAULT,
         )?;
         shared.is_read_only = true;
-        let mut legacy =
-            Self::with_timeouts(options, bucket, prefix, credentials(), Timeouts::DEFAULT)?;
-        legacy.is_read_only = true;
         let mut store = Self::with_timeouts(
             options,
             bucket,
@@ -367,7 +360,6 @@ impl ObjectStore {
         )?;
         store.node = node.to_string();
         store.shared = Some(Arc::new(shared));
-        store.legacy = Some(Arc::new(legacy));
         Ok(store)
     }
 
@@ -443,7 +435,6 @@ impl ObjectStore {
             seal: None,
             node: "test".to_string(),
             shared: None,
-            legacy: None,
             is_read_only: false,
             grants: None,
         })
@@ -471,11 +462,6 @@ impl ObjectStore {
         }
     }
 
-    /// The store's prefix itself, where state was kept before node prefixes.
-    pub fn legacy(&self) -> Option<Self> {
-        self.legacy.as_ref().map(|legacy| legacy.as_ref().clone())
-    }
-
     /// A handle reading `kind` `id`'s stored state wherever it is: this one
     /// when this node's prefix holds it, otherwise one that reads the
     /// holder's objects through the orchestrator. Sealing carries over.
@@ -487,10 +473,16 @@ impl ObjectStore {
         let grant = crate::keys::installed()
             .grant_reads(kind, id, &[], &[], "")
             .await?;
-        Ok(match grant.is_own {
-            true => self.clone(),
-            false => self.granted(kind, id, grant.owner, String::new()),
-        })
+        if grant.is_own {
+            return Ok(self.clone());
+        }
+        if grant.owner.is_empty() {
+            return Err(Status::not_found(format!(
+                "no node's prefix holds the stored state of {} {id}",
+                kind.as_str()
+            )));
+        }
+        Ok(self.granted(kind, id, grant.owner, String::new()))
     }
 
     /// Handles reading the manifests of the nodes `kind` `id` was handed to

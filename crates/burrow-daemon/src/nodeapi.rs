@@ -1153,15 +1153,6 @@ impl NodeService for NodeApi {
         Ok(Response::new(nodepb::NodeDeleteResponse {}))
     }
 
-    async fn list_legacy_stored(
-        &self,
-        _req: Request<nodepb::NodeListStoredRequest>,
-    ) -> Result<Response<nodepb::NodeLegacyStoredResponse>, Status> {
-        Ok(Response::new(
-            crate::migrate_0_2::layout::list(self.sandboxes.object_store()?).await?,
-        ))
-    }
-
     async fn get_console(
         &self,
         req: Request<api::GetConsoleRequest>,

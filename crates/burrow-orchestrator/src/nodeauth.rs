@@ -87,7 +87,7 @@ impl NodeKeys {
         format!("node-call/{node_id}").into_bytes()
     }
 
-    pub(crate) fn seal(&self, node_id: &str, secret: &str) -> Result<(Key, Vec<u8>), Status> {
+    fn seal(&self, node_id: &str, secret: &str) -> Result<(Key, Vec<u8>), Status> {
         let raw = nodecred::call_key(secret);
         let sealed = self
             .cluster
@@ -105,7 +105,7 @@ impl NodeKeys {
         Ok(Key::new(&raw))
     }
 
-    pub(crate) fn learn(&self, node_id: &str, key: Key) {
+    fn learn(&self, node_id: &str, key: Key) {
         let mut keys = self.keys.write().unwrap();
         self.changes
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -128,7 +128,7 @@ fn bearer(metadata: &MetadataMap) -> Option<&str> {
         .map(str::trim)
 }
 
-pub(crate) fn unavailable(err: burrow_store::StoreError) -> Status {
+fn unavailable(err: burrow_store::StoreError) -> Status {
     Status::unavailable(format!("reading node credentials: {err}"))
 }
 
@@ -152,7 +152,6 @@ pub async fn authenticate(
         )
     })?;
     let node_id = presented.node_id.to_string();
-    crate::migrate_0_2::key_unkeyed_credential(store, keys, &node_id, presented.secret).await?;
     let row = store
         .node_credential(&node_id)
         .await

@@ -215,7 +215,6 @@ pub struct Local {
     pub is_published: bool,
     /// The node whose prefix holds what this names. Only state under this
     /// node's own prefix is reused by its next upload.
-    #[serde(default)]
     pub store_node: String,
 }
 

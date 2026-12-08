@@ -129,26 +129,6 @@ async fn the_control_tables_round_trip_on_postgres() {
             .unwrap()
             .contains(&(node.clone(), b"k2".to_vec()))
     );
-    let keyless = format!("{node}_keyless");
-    store
-        .insert_keyless_node_credential(&keyless, b"one", 1)
-        .await
-        .unwrap();
-    assert!(store.node_credential(&keyless).await.unwrap().is_none());
-    assert!(
-        store
-            .set_node_call_key(&keyless, b"one", b"k3")
-            .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .set_node_call_key(&keyless, b"one", b"k4")
-            .await
-            .unwrap()
-    );
-    assert!(store.node_credential(&keyless).await.unwrap().is_some());
-    assert!(store.revoke_node_credential(&keyless).await.unwrap());
     store
         .insert_placement(&PlacementRow {
             id: a.clone(),

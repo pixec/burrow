@@ -537,7 +537,6 @@ pub struct Store {
 
 mod builds;
 mod leases;
-mod migrate_0_2;
 pub use builds::{BUILDING, DROPPED, FAILED, READY};
 pub use builds::{BuildRow, Finished, TagRow, TemplateRow};
 pub use leases::{
@@ -1398,28 +1397,6 @@ impl Store {
             "INSERT INTO stored_on (kind, id, node_id, record) VALUES ($1, $2, $3, $4)
              ON CONFLICT (kind, id) DO UPDATE SET node_id=excluded.node_id, record=excluded.record,
                 claim_nodes=''",
-        )
-        .bind(kind)
-        .bind(id)
-        .bind(node_id)
-        .bind(record)
-        .execute(pool)
-        .await
-        .map(drop))?;
-        Ok(())
-    }
-
-    /// [`record_stored`](Self::record_stored) for state no row records yet.
-    pub async fn record_stored_if_absent(
-        &self,
-        kind: &str,
-        id: &str,
-        node_id: &str,
-        record: &[u8],
-    ) -> Result<()> {
-        on_pool!(self, pool => sqlx::query(
-            "INSERT INTO stored_on (kind, id, node_id, record) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (kind, id) DO NOTHING",
         )
         .bind(kind)
         .bind(id)

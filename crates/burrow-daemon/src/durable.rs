@@ -303,7 +303,6 @@ pub struct LocalState {
     /// The node whose prefix holds what this names. Only state under this
     /// node's own prefix is reused by its next upload; anything else is put
     /// there whole.
-    #[serde(default)]
     pub store_node: String,
 }
 
