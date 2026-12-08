@@ -5,6 +5,7 @@ mod cluster;
 mod collect;
 mod cpubase;
 mod events;
+mod health;
 mod leader;
 mod ledger;
 mod migrate_0_3;
@@ -257,6 +258,14 @@ struct Args {
     /// baseline each, one per value. Unset, each vendor's nodes are one pool.
     #[arg(long, env = "BURROW_CPU_BASELINE_POOL")]
     cpu_baseline_pool: Option<String>,
+    /// Address to serve the /livez and /readyz probes on, over plain HTTP.
+    /// They carry check names and failure reasons, nothing else.
+    #[arg(
+        long,
+        default_value = "127.0.0.1:7078",
+        env = "BURROW_ORCHESTRATOR_HEALTH_LISTEN"
+    )]
+    health_listen: std::net::SocketAddr,
 }
 
 pub struct OrchestratorState {
@@ -1577,6 +1586,9 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run(args: Args) -> anyhow::Result<()> {
     let listener_tls = configure_tls(&args)?;
+    let health_listener = tokio::net::TcpListener::bind(args.health_listen)
+        .await
+        .with_context(|| format!("--health-listen {}", args.health_listen))?;
     let operator_tokens = burrow_common::auth::load_tokens(None, args.operator_key_file.as_deref());
     let mut tokens =
         burrow_common::auth::load_tokens(args.api_key.as_deref(), args.api_key_file.as_deref());
@@ -1837,6 +1849,24 @@ async fn run(args: Args) -> anyhow::Result<()> {
         cluster::spawn(Arc::clone(&state), Arc::clone(store));
     }
 
+    tracing::info!(listen = %args.health_listen, "health probes listening on /livez and /readyz");
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(burrow_common::health::serve_on(
+            health_listener,
+            move || {
+                let state = Arc::clone(&state);
+                async move { health::report(&state).await }
+            },
+        ));
+    }
+    let grpc_health = {
+        let state = Arc::clone(&state);
+        burrow_common::health::grpc(move || {
+            let state = Arc::clone(&state);
+            async move { health::report(&state).await }
+        })
+    };
     let mut server = Server::builder();
     if let Some(tls) = listener_tls {
         server = server.tls_config(tls).context("--tls-cert/--tls-key")?;
@@ -1849,6 +1879,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 .max_encoding_message_size(burrow_proto::MAX_MESSAGE_BYTES),
             auth.clone(),
         ))
+        .add_service(grpc_health)
         .add_service(
             NodeRegistryServer::new(NodeRegistryService(state))
                 .max_decoding_message_size(burrow_proto::MAX_MESSAGE_BYTES),

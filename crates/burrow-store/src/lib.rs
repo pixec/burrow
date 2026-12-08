@@ -2750,6 +2750,22 @@ impl Store {
 }
 
 impl Store {
+    /// The newest schema migration applied to the database, and the newest
+    /// this build carries. A read, so it also says the database answers.
+    pub async fn schema_versions(&self) -> Result<(i64, i64)> {
+        let migrator = match self.db {
+            Db::Sqlite(_) => &SQLITE_MIGRATIONS,
+            Db::Postgres(_) => &POSTGRES_MIGRATIONS,
+        };
+        let latest = migrator.iter().map(|m| m.version).max().unwrap_or(0);
+        let (applied,): (Option<i64>,) = on_pool!(self, pool => sqlx::query_as(
+            "SELECT MAX(version) FROM _sqlx_migrations WHERE success",
+        )
+        .fetch_one(pool)
+        .await)?;
+        Ok((applied.unwrap_or(0), latest))
+    }
+
     /// Records that an orchestrator replica is alive at `address`.
     pub async fn touch_replica(&self, id: &str, address: &str, now_ms: i64) -> Result<()> {
         on_pool!(self, pool => sqlx::query(
@@ -3286,6 +3302,14 @@ mod tests {
             available_at_ms: 0,
             record: vec![1, 2],
         }
+    }
+
+    #[tokio::test]
+    async fn a_fresh_store_has_every_migration_applied() {
+        let store = Store::open_in_memory().await.unwrap();
+        let (applied, latest) = store.schema_versions().await.unwrap();
+        assert!(latest > 0);
+        assert_eq!(applied, latest);
     }
 
     #[tokio::test]

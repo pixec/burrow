@@ -9,3 +9,9 @@
 
 pub mod layout;
 pub mod reseal;
+
+/// The one-time passes the orchestrator runs, as this replica last saw
+/// them.
+pub fn migrations() -> Vec<burrow_proto::common::v1::Migration> {
+    vec![layout::status()]
+}

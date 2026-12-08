@@ -55,8 +55,45 @@ const BATCH: usize = 100;
 const REQUESTS: usize = 16;
 const INTERVAL: Duration = Duration::from_secs(60);
 
+pub const NAME: &str = "move-old-layout";
+
 static IS_DONE: AtomicBool = AtomicBool::new(false);
+static IS_COUNTED: AtomicBool = AtomicBool::new(false);
 static REMAINING: AtomicU64 = AtomicU64::new(0);
+
+/// The move as this replica last counted it.
+pub fn status() -> burrow_proto::common::v1::Migration {
+    let remaining = REMAINING.load(Ordering::Relaxed);
+    let (is_done, detail) = match (
+        IS_DONE.load(Ordering::Acquire),
+        IS_COUNTED.load(Ordering::Acquire),
+    ) {
+        (true, _) => (true, "done".to_string()),
+        (false, false) => (
+            false,
+            "not counted yet: the first count runs within a minute of start".to_string(),
+        ),
+        (false, true) => (
+            false,
+            format!("{remaining} stored objects left in the layout from before node prefixes"),
+        ),
+    };
+    burrow_proto::common::v1::Migration {
+        name: NAME.into(),
+        scope: "orchestrator".into(),
+        remaining: if is_done { 0 } else { remaining },
+        is_done,
+        detail,
+    }
+}
+
+fn counted(left: usize) {
+    REMAINING.store(left as u64, Ordering::Relaxed);
+    IS_COUNTED.store(true, Ordering::Release);
+    if left == 0 {
+        IS_DONE.store(true, Ordering::Release);
+    }
+}
 type Gate = Arc<tokio::sync::Mutex<()>>;
 /// One move at a time of each object, between the pass and the reads.
 static MOVING: LazyLock<Mutex<HashMap<(Kind, String), Gate>>> = LazyLock::new(Default::default);
@@ -117,8 +154,8 @@ pub async fn run(state: Arc<OrchestratorState>) {
     loop {
         ticker.tick().await;
         if !state.leader.is_leader() {
-            if pending(&state).await.is_ok_and(|left| left.is_empty()) {
-                IS_DONE.store(true, Ordering::Release);
+            if let Ok(left) = pending(&state).await {
+                counted(left.len());
             }
             continue;
         }
@@ -174,6 +211,7 @@ async fn take_up(
 pub async fn pass(state: &OrchestratorState, copier: &impl Copier) -> Result<usize, Status> {
     let left = pending(state).await?;
     REMAINING.store(left.len() as u64, Ordering::Relaxed);
+    IS_COUNTED.store(true, Ordering::Release);
     if !left.is_empty() {
         tracing::info!(
             remaining = left.len(),
