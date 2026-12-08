@@ -26,6 +26,7 @@ const HOOKS: &str = "/etc/burrow/restore.d";
 const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(10);
+const REEXEC_POLL: Duration = Duration::from_millis(25);
 
 static CURRENT: Mutex<String> = Mutex::new(String::new());
 
@@ -39,15 +40,13 @@ pub async fn assume(sandbox_id: &str) {
         return;
     }
     match write_machine_id() {
-        // Behind the handshake: re-executing systemd takes from a few hundred
-        // milliseconds to seconds on a busy host, and a call that reaches
-        // systemd meanwhile waits for it rather than failing.
+        // Awaited, so the handshake ends with systemd back: while it
+        // re-executes, its private socket refuses `systemctl` outright, from
+        // the caller's first command and from the restore hooks below.
         Ok(()) => {
-            tokio::spawn(async {
-                if let Err(err) = refresh_systemd().await {
-                    tracing::warn!(%err, "systemd did not take the new machine ID");
-                }
-            });
+            if let Err(err) = refresh_systemd().await {
+                tracing::warn!(%err, "systemd did not take the new machine ID");
+            }
         }
         Err(err) => tracing::error!(%err, "could not write a machine ID"),
     }
@@ -85,21 +84,31 @@ async fn refresh_systemd() -> std::io::Result<()> {
     let Some(namespaces) = Namespaces::current()? else {
         return Ok(());
     };
-    for args in [
-        &["daemon-reexec"][..],
-        &["--no-block", "try-restart", "systemd-journald.service"],
-    ] {
+    let mut command = Command::new("systemctl");
+    command.arg("daemon-reexec");
+    let code = run(&mut command, Some(&namespaces), SYSTEMCTL_TIMEOUT).await?;
+    if code != Some(0) {
+        return Err(std::io::Error::other(format!(
+            "systemctl daemon-reexec exited with {code:?}"
+        )));
+    }
+    // systemctl returns once the old systemd drops its connection, before the
+    // new one listens, so the journal restart is also what waits for it.
+    let deadline = std::time::Instant::now() + SYSTEMCTL_TIMEOUT;
+    loop {
         let mut command = Command::new("systemctl");
-        command.args(args);
+        command.args(["--no-block", "try-restart", "systemd-journald.service"]);
         let code = run(&mut command, Some(&namespaces), SYSTEMCTL_TIMEOUT).await?;
-        if code != Some(0) {
+        if code == Some(0) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
             return Err(std::io::Error::other(format!(
-                "systemctl {} exited with {code:?}",
-                args.join(" ")
+                "systemctl try-restart systemd-journald.service exited with {code:?}"
             )));
         }
+        tokio::time::sleep(REEXEC_POLL).await;
     }
-    Ok(())
 }
 
 async fn run_hooks(sandbox_id: &str) {
