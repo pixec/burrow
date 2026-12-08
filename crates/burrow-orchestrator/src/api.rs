@@ -797,6 +797,9 @@ impl ApiService {
                         | crate::registry::PlacementError::NoSlot { .. } => {
                             Status::resource_exhausted(err.to_string())
                         }
+                        crate::registry::PlacementError::NoReadyNode(_) => {
+                            Status::unavailable(err.to_string())
+                        }
                         crate::registry::PlacementError::PeersUnreachable(_)
                         | crate::registry::PlacementError::NoNodeWithLabels(_)
                         | crate::registry::PlacementError::NoNodeWithHypervisor(_)
@@ -3955,6 +3958,7 @@ impl Burrow for ApiService {
             | crate::registry::PlacementError::NoCapacity { .. } => {
                 Status::resource_exhausted(err.to_string())
             }
+            crate::registry::PlacementError::NoReadyNode(_) => Status::unavailable(err.to_string()),
             other => Status::failed_precondition(other.to_string()),
         })?;
         let store = self.0.sandboxes.store();
@@ -5208,6 +5212,7 @@ pub(crate) fn placement_status(err: crate::registry::PlacementError) -> Status {
         | crate::registry::PlacementError::NoSlot { .. } => {
             Status::resource_exhausted(err.to_string())
         }
+        crate::registry::PlacementError::NoReadyNode(_) => Status::unavailable(err.to_string()),
         crate::registry::PlacementError::PeersUnreachable(_)
         | crate::registry::PlacementError::NoLeasedNode(_)
         | crate::registry::PlacementError::NoUnleasedNode

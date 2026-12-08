@@ -156,6 +156,8 @@ pub fn mem_charge_mib(
 pub enum PlacementError {
     #[error("no healthy node available")]
     NoHealthyNode,
+    #[error("no node is ready for new sandboxes: {0}")]
+    NoReadyNode(String),
     #[error("could not reserve capacity: {0}")]
     Store(String),
     #[error("no node can restore this snapshot: it needs {arch} and {hypervisor} {version}")]
@@ -534,7 +536,20 @@ impl NodeEntry {
 
     /// Healthy, and passing every readiness check it last reported.
     pub fn is_ready(&self) -> bool {
-        self.is_healthy() && self.status.readiness.iter().all(|check| check.is_passing)
+        self.is_healthy() && self.not_ready().is_none()
+    }
+
+    /// Why the node's last report fails a readiness check, `None` when it
+    /// passes every one.
+    pub fn not_ready(&self) -> Option<String> {
+        let failing: Vec<String> = self
+            .status
+            .readiness
+            .iter()
+            .filter(|check| !check.is_passing)
+            .map(|check| format!("{}: {}", check.name, check.reason))
+            .collect();
+        (!failing.is_empty()).then(|| failing.join(", "))
     }
 }
 
@@ -1369,6 +1384,22 @@ impl NodeRegistry {
         if live.is_empty() {
             return Err(PlacementError::NoHealthyNode);
         }
+        // A node still recovering, or one that cannot reach what a create
+        // needs, keeps what it holds but is given nothing new.
+        let ready: Vec<_> = live
+            .iter()
+            .copied()
+            .filter(|e| e.not_ready().is_none())
+            .collect();
+        if ready.is_empty() {
+            return Err(PlacementError::NoReadyNode(
+                live.iter()
+                    .filter_map(|e| Some(format!("node {} {}", e.info.id, e.not_ready()?)))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ));
+        }
+        let live = ready;
 
         let leases = self.leases.lock().unwrap();
         let leased: Vec<_> = live
@@ -2945,6 +2976,40 @@ mod tests {
                 })
                 .unwrap(),
             "b"
+        );
+    }
+
+    /// A live node failing a readiness check is given nothing new, and once
+    /// no node is ready the refusal names why each is not.
+    #[test]
+    fn a_node_that_is_not_ready_is_not_placed_on() {
+        let mut recovering = status(&["t"], &[], 9999);
+        recovering.readiness = vec![
+            common::ReadinessCheck {
+                name: "registered".into(),
+                is_passing: true,
+                reason: String::new(),
+            },
+            common::ReadinessCheck {
+                name: "recovery".into(),
+                is_passing: false,
+                reason: "12 sandboxes left".into(),
+            },
+        ];
+        let fleet = registry(&[("a", recovering.clone()), ("b", status(&["t"], &[], 1))]);
+        let want = Placement {
+            template: "t".into(),
+            ..Default::default()
+        };
+        assert_eq!(fleet.place_for(&want).unwrap(), "b");
+        let snapshot = fleet.snapshot();
+        assert!(!snapshot[0].is_ready && snapshot[0].is_healthy);
+        assert!(snapshot[1].is_ready);
+
+        let err = registry(&[("a", recovering)]).place_for(&want).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no node is ready for new sandboxes: node a recovery: 12 sandboxes left"
         );
     }
 
