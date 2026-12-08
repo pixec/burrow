@@ -751,16 +751,16 @@ impl SnapshotStore {
                 "no snapshot {id} on this node or in the object store"
             )));
         };
-        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|err| {
+        let parsed = parse_manifest(&bytes).map_err(|err| {
             Status::internal(format!(
                 "snapshot {id} in the object store: bad manifest: {err}"
             ))
         })?;
-        if manifest.format != MANIFEST_FORMAT || !manifest.is_durable {
+        let Some(manifest) = parsed.filter(|manifest| manifest.is_durable) else {
             return Err(Status::failed_precondition(format!(
                 "snapshot {id} in the object store was written by another build or is incomplete"
             )));
-        }
+        };
         let remote = &self.sealed(remote, id).await?;
         let layout = manifest.layout()?;
         let started = std::time::Instant::now();
@@ -1050,8 +1050,11 @@ impl SnapshotStore {
                 // One that cannot be read stops the collector: passing over
                 // it would leave its image unwanted, and collected.
                 if let Some(bytes) = remote.get_bytes(key).await? {
-                    let manifest: Manifest = serde_json::from_slice(&bytes)
-                        .map_err(|err| Status::data_loss(format!("{key} is unreadable: {err}")))?;
+                    let manifest = parse_manifest(&bytes)
+                        .map_err(|err| Status::data_loss(format!("{key} is unreadable: {err}")))?
+                        .ok_or_else(|| {
+                            Status::data_loss(format!("{key} was written by another build"))
+                        })?;
                     images.insert(manifest.rootfs_digest);
                 }
             }
@@ -1505,8 +1508,7 @@ pub async fn list_stored(
         let Some(bytes) = remote.get_bytes(&key).await? else {
             continue;
         };
-        if let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
-            && manifest.format == MANIFEST_FORMAT
+        if let Ok(Some(manifest)) = parse_manifest(&bytes)
             && manifest.is_durable
         {
             out.push(manifest.to_proto());
@@ -1622,8 +1624,17 @@ async fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<(), Status> {
 /// written by a version that arranged the files differently.
 async fn read_manifest(dir: &Path) -> Option<Manifest> {
     let bytes = tokio::fs::read(dir.join(MANIFEST)).await.ok()?;
-    let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
-    (manifest.format == MANIFEST_FORMAT).then_some(manifest)
+    parse_manifest(&bytes).ok()?
+}
+
+/// A manifest of this build's format, or `None` for another build's.
+pub(crate) fn parse_manifest(bytes: &[u8]) -> serde_json::Result<Option<Manifest>> {
+    let mut manifest: serde_json::Value = serde_json::from_slice(bytes)?;
+    crate::migrate_0_3::vcpus::upgrade(&mut manifest, MANIFEST_FORMAT, "snapshot");
+    match manifest["format"].as_u64() == Some(MANIFEST_FORMAT.into()) {
+        true => serde_json::from_value(manifest).map(Some),
+        false => Ok(None),
+    }
 }
 
 /// What the snapshot actually occupies, counting allocated blocks rather than

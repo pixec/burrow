@@ -355,9 +355,17 @@ impl LocalState {
 /// format.
 pub async fn load_local(workdir: &Path) -> Option<LocalState> {
     let bytes = tokio::fs::read(workdir.join(LOCAL)).await.ok()?;
-    serde_json::from_slice::<LocalState>(&bytes)
-        .ok()
-        .filter(|local| local.manifest.format == FORMAT)
+    let mut local: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    is_current(local.get_mut("manifest")?)
+        .then(|| serde_json::from_value(local).ok())
+        .flatten()
+}
+
+/// Whether `manifest` is of this build's format, once upgraded from before
+/// the vCPU ceiling if it is.
+fn is_current(manifest: &mut serde_json::Value) -> bool {
+    crate::migrate_0_3::vcpus::upgrade(manifest, FORMAT, "sandbox");
+    manifest["format"].as_u64() == Some(FORMAT.into())
 }
 
 pub async fn save_local(workdir: &Path, local: &LocalState) -> Result<(), Status> {
@@ -657,13 +665,14 @@ pub async fn read_manifest(store: &ObjectStore, id: &str) -> Result<Option<Held>
     let Some((bytes, etag)) = store.get_bytes_versioned(&manifest_key(id)).await? else {
         return Ok(None);
     };
-    let manifest: Manifest = serde_json::from_slice(&bytes)
-        .map_err(|err| Status::data_loss(format!("sandbox {id}'s stored manifest: {err}")))?;
-    if manifest.format != FORMAT {
+    let unreadable = |err| Status::data_loss(format!("sandbox {id}'s stored manifest: {err}"));
+    let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).map_err(unreadable)?;
+    if !is_current(&mut manifest) {
         return Err(Status::failed_precondition(format!(
             "sandbox {id} was stored by another build of burrowd"
         )));
     }
+    let manifest = serde_json::from_value(manifest).map_err(unreadable)?;
     Ok(Some(Held { manifest, etag }))
 }
 

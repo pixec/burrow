@@ -35,6 +35,7 @@ mod kit;
 mod macnode;
 mod metrics;
 mod migrate_0_2;
+mod migrate_0_3;
 mod mp4;
 mod nodeapi;
 mod objstore;

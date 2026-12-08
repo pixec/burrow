@@ -16408,6 +16408,60 @@ pub(crate) mod tests {
         assert!(!err.message().contains(old), "{}", err.message());
     }
 
+    /// A snapshot from before the vCPU ceiling restores its memory as the VM
+    /// it was taken of, with no vCPUs above its own.
+    #[tokio::test]
+    async fn a_snapshot_from_before_the_vcpu_ceiling_restores_its_memory() {
+        let mut manager = manager().await;
+        let old: serde_json::Value =
+            serde_json::from_str(crate::migrate_0_3::vcpus::tests::SNAPSHOT).unwrap();
+        let id = old["id"].as_str().unwrap();
+        manager.config.firecracker_version = old["hypervisor_version"].as_str().unwrap().into();
+        let dir = manager.snapshots.path(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            crate::migrate_0_3::vcpus::tests::SNAPSHOT,
+        )
+        .unwrap();
+        let manifest = manager.snapshots.manifest_for_restore(id).await.unwrap();
+        let strict = SavedMemory {
+            is_required: true,
+            ..Default::default()
+        };
+        let hypervisor = manifest.hypervisor().unwrap();
+        assert_eq!(
+            manager
+                .memory_to_discard(id, hypervisor, &manifest.hypervisor_version, &strict)
+                .unwrap(),
+            None
+        );
+        let from = RestoredShape {
+            hypervisor,
+            guest_os: manifest.guest_os(),
+            vcpus: manifest.vcpus,
+            max_vcpus: manifest.max_vcpus,
+            mem_mib: manifest.mem_mib,
+            boot_mem_mib: manifest.boot_mem_mib,
+            max_mem_mib: manifest.max_mem_mib,
+            disk_mib: manifest.disk_mib,
+            cpu_floor_millis: 0,
+        };
+        assert!(
+            plan_reshape(id, &from, &Default::default())
+                .unwrap()
+                .is_empty()
+        );
+        let resources = manifest.resources(Default::default());
+        let cpu = burrow_vmm::CpuSpec {
+            vcpus: resources.vcpus,
+            max_vcpus: resources.max_vcpus,
+            template: Default::default(),
+        };
+        assert_eq!((cpu.ceiling(), cpu.boot_arg()), (2, None));
+        assert_eq!(cpu_online_millis(resources.vcpus, resources.max_vcpus), 0);
+    }
+
     /// A suspended source whose memory another build saved forks by its
     /// disk, unless the caller requires the memory.
     #[tokio::test]
