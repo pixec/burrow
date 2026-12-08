@@ -1012,6 +1012,8 @@ message NodeInfo {
   // The most it holds at once under each hypervisor named
   // (--max-sandboxes vz=2). A node offering vz caps vz at 2 when unset.
   map<string, uint32> max_sandboxes_by_hypervisor = 32;
+  // The Burrow release the node runs, e.g. "0.4.0".
+  string version = 33;
 }
 
 // A guest kernel, named on a node and identified by content.
@@ -1157,6 +1159,38 @@ message NodeStatus {
   // Slots held by VMs the node starts on its own, warm builds, by
   // hypervisor. Counted against the node's caps with everything placed.
   map<string, uint32> unrecorded_slots = 23;
+  // The node's readiness checks. A node failing any is given no new
+  // sandbox, though what is already placed there keeps running and calls
+  // for it still reach it.
+  repeated ReadinessCheck readiness = 24;
+  // The one-time migration passes the node runs over what it holds.
+  repeated Migration migrations = 25;
+}
+
+// One check of whether a process can take new work, e.g. "recovery" or
+// "object_store".
+message ReadinessCheck {
+  string name = 1;
+  bool is_passing = 2;
+  // Why it fails, e.g. "12 sandboxes left". Empty when it passes.
+  string reason = 3;
+}
+
+// A one-time pass moving state an earlier release left into the format or
+// layout this one uses. The next release reads only the new one, so a
+// cluster moves to it once every pass is done everywhere.
+message Migration {
+  // e.g. "reseal-0.3-snapshots".
+  string name = 1;
+  // "node" for a pass each node runs over what it holds, "orchestrator" for
+  // one the orchestrator's leader runs over the fleet's stored state.
+  string scope = 2;
+  // What is left to move, in the pass's own unit.
+  uint64 remaining = 3;
+  bool is_done = 4;
+  // What the pass is doing or waiting for, e.g. "2 snapshots left to
+  // reseal".
+  string detail = 5;
 }
 
 enum WarmState {

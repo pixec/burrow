@@ -987,6 +987,7 @@ fn local_node_info(args: &ServeArgs) -> anyhow::Result<NodeInfo> {
         is_nested_virt_supported: false,
         // Filled in once the kernels have been read.
         kernels: Vec::new(),
+        version: burrow_common::VERSION.to_string(),
     })
 }
 

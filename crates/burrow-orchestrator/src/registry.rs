@@ -531,6 +531,11 @@ impl NodeEntry {
     pub fn is_present(&self) -> bool {
         self.last_heartbeat.elapsed() < ABSENT_AFTER
     }
+
+    /// Healthy, and passing every readiness check it last reported.
+    pub fn is_ready(&self) -> bool {
+        self.is_healthy() && self.status.readiness.iter().all(|check| check.is_passing)
+    }
 }
 
 /// How placement ranks the nodes that pass every hard rule.
@@ -1859,6 +1864,7 @@ impl NodeRegistry {
                 info: Some(e.info.clone()),
                 status: Some(e.status.clone()),
                 is_healthy: e.is_healthy(),
+                is_ready: e.is_ready(),
                 last_heartbeat_at_unix_ms: e.last_heartbeat_at_ms,
             })
             .collect();

@@ -8239,6 +8239,7 @@ mod tests {
             }),
             status: Some(status),
             is_healthy: true,
+            is_ready: true,
             last_heartbeat_at_unix_ms: 0,
         }
     }

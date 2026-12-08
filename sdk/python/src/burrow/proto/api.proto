@@ -936,6 +936,9 @@ message Node {
   burrow.common.v1.NodeStatus status = 2;
   bool is_healthy = 3;
   int64 last_heartbeat_at_unix_ms = 5;
+  // Healthy, and passing every check in `status.readiness`. Only a ready
+  // node is given new sandboxes.
+  bool is_ready = 6;
 }
 
 message DrainNodeRequest {
