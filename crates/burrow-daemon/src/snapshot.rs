@@ -1564,13 +1564,17 @@ async fn flatten(
     }
     let target = dir.join(memory_file(layout)?);
     let only = dir.join(&chain[0]);
-    let is_plain_own = chain.len() == 1
+    // A lone layer is kept only when it is a warm snapshot's base, linked
+    // and in the clear. One sealed under its sandbox's key, as every Cloud
+    // Hypervisor capture is, is sealed again under the snapshot's, or the
+    // snapshot could not be restored once that sandbox is gone.
+    let is_template_base = chain.len() == 1
         && !burrow_vmm::sealed::is_sealed(&only).unwrap_or(true)
         && std::fs::metadata(&only).is_ok_and(|meta| {
             use std::os::unix::fs::MetadataExt as _;
-            meta.nlink() == 1
+            meta.nlink() > 1
         });
-    if chain.len() > 1 || is_plain_own {
+    if !is_template_base {
         let paths: Vec<PathBuf> = chain.iter().map(|name| dir.join(name)).collect();
         let target = target.clone();
         tokio::task::spawn_blocking(move || {
@@ -1723,6 +1727,51 @@ pub(crate) mod tests {
             inspection_root: String::new(),
             is_disk_only: false,
         }
+    }
+
+    /// A Cloud Hypervisor capture is one layer sealed under its sandbox's
+    /// key, linked from the sandbox: the snapshot takes its own key for it,
+    /// and the sandbox's link keeps the sandbox's.
+    #[tokio::test]
+    async fn a_lone_layer_sealed_under_its_sandbox_is_sealed_under_the_snapshot() {
+        use burrow_common::datakey::{ClusterKey, Kind, owner};
+        use burrow_vmm::sealed::{self, Sealer};
+        use std::os::unix::fs::FileExt as _;
+
+        let (_, dir) = store();
+        std::fs::create_dir_all(&dir).unwrap();
+        let cluster = ClusterKey::from_bytes(&[3; 32]).unwrap();
+        let sandbox = Sealer {
+            owner: owner(Kind::Sandbox, "sbx_1"),
+            key: cluster.derive(Kind::Sandbox, "sbx_1"),
+        };
+        let own = dir.join("sandbox.mem");
+        let file = std::fs::File::create(&own).unwrap();
+        file.set_len(8 * 4096).unwrap();
+        file.write_all_at(&[5; 4096], 2 * 4096).unwrap();
+        drop(file);
+        sealed::seal_in_place(&own, 0, &sandbox).unwrap();
+        let layout = burrow_vmm::Hypervisor::CloudHypervisor.layout();
+        let name = memory_file(layout).unwrap();
+        std::fs::hard_link(&own, dir.join(name)).unwrap();
+
+        let snapshot = Sealer {
+            owner: owner(Kind::Snapshot, "snap_1"),
+            key: cluster.derive(Kind::Snapshot, "snap_1"),
+        };
+        let keys = [(sandbox.owner.clone(), sandbox.key.clone())].into();
+        flatten(&dir, &[name.to_string()], layout, snapshot, keys)
+            .await
+            .unwrap();
+        assert_eq!(
+            sealed::owner(&dir.join(name)).unwrap().as_deref(),
+            Some("snapshot/snap_1")
+        );
+        assert_eq!(
+            sealed::owner(&own).unwrap().as_deref(),
+            Some("sandbox/sbx_1")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn store() -> (SnapshotStore, PathBuf) {
