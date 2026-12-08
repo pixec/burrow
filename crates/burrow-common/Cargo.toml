@@ -18,6 +18,8 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
 tonic = { workspace = true }
+http = { workspace = true }
+tower = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 opentelemetry = { workspace = true }
@@ -36,3 +38,5 @@ jsonwebtoken = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tower = { workspace = true, features = ["util"] }

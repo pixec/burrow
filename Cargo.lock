@@ -381,6 +381,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "hex",
+ "http",
  "jsonwebtoken",
  "opentelemetry",
  "opentelemetry-appender-tracing",
@@ -400,6 +401,7 @@ dependencies = [
  "time",
  "tokio",
  "tonic",
+ "tower",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -2748,6 +2750,7 @@ dependencies = [
  "portable-atomic",
  "rand 0.9.5",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -556,13 +556,7 @@ impl NodeService for NodeApi {
         }))
     }
 
-    // Joins the orchestrator's trace rather than starting a new one, so the
-    // node's share of a create is visible against the request that caused it.
-    #[tracing::instrument(
-        skip_all,
-        parent = &burrow_common::telemetry::propagation::remote(req.metadata()),
-        fields(sandbox_id, template)
-    )]
+    #[tracing::instrument(skip_all, fields(sandbox_id, template))]
     async fn create_sandbox(
         &self,
         req: Request<nodepb::NodeCreateRequest>,
@@ -736,10 +730,7 @@ impl NodeService for NodeApi {
     }
 
     /// Takes a sandbox's state and keeps it as a snapshot object.
-    #[tracing::instrument(
-        skip_all,
-        parent = &burrow_common::telemetry::propagation::remote(req.metadata())
-    )]
+    #[tracing::instrument(skip_all)]
     async fn create_snapshot(
         &self,
         req: Request<nodepb::NodeCreateSnapshotRequest>,
@@ -1332,10 +1323,7 @@ impl NodeService for NodeApi {
     /// A policy override is held to exactly the checks a create is: the child
     /// is a sandbox on this node like any other, and one created by a different
     /// call must not be able to carry a policy a create would have refused.
-    #[tracing::instrument(
-        skip_all,
-        parent = &burrow_common::telemetry::propagation::remote(req.metadata())
-    )]
+    #[tracing::instrument(skip_all)]
     async fn fork_sandbox(
         &self,
         req: Request<nodepb::NodeForkRequest>,
