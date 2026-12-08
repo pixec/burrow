@@ -254,7 +254,7 @@ impl DataKeys {
     }
 
     /// The orchestrator client kept across calls, and this node's id.
-    async fn client(&self) -> Result<(Client, String), Status> {
+    pub(crate) async fn client(&self) -> Result<(Client, String), Status> {
         let (endpoint, credentials, node_id, kept) = match &self.source {
             Source::Orchestrator {
                 endpoint,
@@ -287,7 +287,7 @@ impl DataKeys {
     }
 
     /// Drops the kept client after a call through it failed.
-    fn drop_client(&self) {
+    pub(crate) fn drop_client(&self) {
         if let Source::Orchestrator { client: kept, .. } = &self.source
             && let Ok(mut kept) = kept.try_lock()
         {

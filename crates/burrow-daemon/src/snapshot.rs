@@ -570,7 +570,7 @@ impl SnapshotStore {
     /// the only thing a fetching node reads to decide a snapshot is there, so
     /// it is written last and a crash anywhere before it leaves nothing that
     /// reads as complete.
-    async fn upload(&self, id: &str) -> Result<(), Status> {
+    pub(crate) async fn upload(&self, id: &str) -> Result<(), Status> {
         let Some(remote) = &self.remote else {
             return Ok(());
         };
@@ -1234,6 +1234,7 @@ impl SnapshotStore {
         validate_id(id)?;
         let dir = self.dir(id);
         self.ensure_local(id).await?;
+        crate::migrate_0_3::reseal::before_restore(self, id).await?;
         let manifest = self.manifest(id).await?;
         let layout = manifest.layout()?;
         let io = |what: &str, err: std::io::Error| {
@@ -1308,6 +1309,33 @@ impl SnapshotStore {
                 .map_err(|err| io(memory, err))?;
         }
         Ok((vec![memory.to_string()], arriving))
+    }
+
+    /// Snapshot `id`'s manifest and memory image once the image is whole on
+    /// this node; none for a disk snapshot.
+    pub(crate) async fn whole_memory(
+        &self,
+        id: &str,
+    ) -> Result<Option<(Manifest, PathBuf)>, Status> {
+        let manifest = self.manifest(id).await?;
+        if manifest.is_disk_only {
+            return Ok(None);
+        }
+        let memory = memory_file(manifest.layout()?)?;
+        let path = self.dir(id).join(memory);
+        let remote = match (&self.remote, crate::chunks::marker_path(&path).exists()) {
+            (Some(remote), true) => {
+                let remote = remote
+                    .for_object(burrow_common::datakey::Kind::Snapshot, id)
+                    .await?;
+                Some(self.sealed(&remote, id).await?)
+            }
+            _ => None,
+        };
+        if let Some(hydrator) = self.hydrator(id, memory, remote.as_ref())? {
+            hydrator.wait().await;
+        }
+        Ok(Some((manifest, path)))
     }
 
     /// Re-arms a snapshot's TTL, because it was just used.
@@ -1785,7 +1813,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn store() -> (SnapshotStore, PathBuf) {
+    pub(crate) fn store() -> (SnapshotStore, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "burrow-snapshots-{}-{}",
             std::process::id(),

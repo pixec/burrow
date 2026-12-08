@@ -1415,6 +1415,7 @@ async fn registration_loop(
         info.id = resp.node_id.clone();
         *node_id.lock().unwrap() = resp.node_id.clone();
         sandboxes.data_keys().set_node_id(&resp.node_id);
+        crate::migrate_0_3::reseal::after_registration(sandboxes.snapshots().clone());
         report_seq.at_least(resp.report_seq);
         crate::access::apply_keys(&access_keys, &resp.access_keys);
         crate::cpuid::set_baseline(resp.cpu_baseline.as_ref());
