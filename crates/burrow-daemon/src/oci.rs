@@ -187,24 +187,34 @@ struct Descriptor {
 
 #[derive(Debug, Deserialize)]
 struct ImageConfigEnvelope {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     config: ImageConfigInner,
 }
 
+/// Docker's own builder and buildah write `"Cmd": null` beside an
+/// `ENTRYPOINT`, and leave other unset fields null.
 #[derive(Debug, Default, Deserialize)]
 struct ImageConfigInner {
-    #[serde(rename = "Env", default)]
+    #[serde(rename = "Env", default, deserialize_with = "null_as_default")]
     env: Vec<String>,
-    #[serde(rename = "WorkingDir", default)]
+    #[serde(rename = "WorkingDir", default, deserialize_with = "null_as_default")]
     working_dir: String,
-    #[serde(rename = "Entrypoint", default)]
+    #[serde(rename = "Entrypoint", default, deserialize_with = "null_as_default")]
     entrypoint: Vec<String>,
-    #[serde(rename = "Cmd", default)]
+    #[serde(rename = "Cmd", default, deserialize_with = "null_as_default")]
     cmd: Vec<String>,
-    #[serde(rename = "User", default)]
+    #[serde(rename = "User", default, deserialize_with = "null_as_default")]
     user: String,
     #[serde(rename = "Labels", default)]
     labels: Option<HashMap<String, String>>,
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// What a sandbox needs to behave like the image it came from.
@@ -1501,6 +1511,19 @@ mod tests {
 
         let unknown = HashMap::from([(LABEL_READY.to_string(), "basic.target".to_string())]);
         assert_eq!(SystemdBoot::from_labels(&unknown), SystemdBoot::default());
+    }
+
+    #[test]
+    fn an_image_config_with_null_fields_parses() {
+        let envelope: ImageConfigEnvelope = serde_json::from_str(
+            r#"{"config":{"Env":["PATH=/bin"],"Cmd":null,"Entrypoint":["/lib/systemd/systemd"],"WorkingDir":null,"User":null,"Labels":null}}"#,
+        )
+        .unwrap();
+        assert!(envelope.config.cmd.is_empty());
+        assert_eq!(envelope.config.entrypoint, ["/lib/systemd/systemd"]);
+        assert!(envelope.config.working_dir.is_empty());
+        let envelope: ImageConfigEnvelope = serde_json::from_str(r#"{"config":null}"#).unwrap();
+        assert!(envelope.config.env.is_empty());
     }
 
     #[test]
