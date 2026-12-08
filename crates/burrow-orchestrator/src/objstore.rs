@@ -159,8 +159,23 @@ impl FleetStore {
         })
     }
 
+    /// A store held in memory, which signs nothing.
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        Self {
+            op: Operator::new(opendal::services::Memory::default()).unwrap(),
+            ttl: Duration::from_secs(60),
+            describe: "memory".into(),
+            indexes: Default::default(),
+        }
+    }
+
     pub fn describe(&self) -> &str {
         &self.describe
+    }
+
+    pub(crate) fn operator(&self) -> &Operator {
+        &self.op
     }
 
     /// How long a presigned read stays good.
@@ -449,7 +464,7 @@ pub fn is_index(key: &str) -> bool {
 const COMMAND_LOGS: &str = "/command-logs.json";
 
 /// The chunk keys an index's bytes name.
-fn chunks_named(path: &str, bytes: &[u8]) -> Result<HashSet<String>, Status> {
+pub(crate) fn chunks_named(path: &str, bytes: &[u8]) -> Result<HashSet<String>, Status> {
     let unreadable = |err: String| Status::data_loss(format!("index {path} is unreadable: {err}"));
     let indexes = match path.ends_with(COMMAND_LOGS) {
         true => serde_json::from_slice::<BTreeMap<String, burrow_common::caibx::ImageIndex>>(bytes)

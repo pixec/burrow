@@ -752,6 +752,7 @@ impl NodeRegistry for NodeRegistryService {
                 kind.as_str()
             )));
         }
+        migrate_0_3::layout::move_for(&self.0, kind, &id, &node_id).await?;
         let (stored, claimants) = self
             .0
             .sandboxes
@@ -1801,6 +1802,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     tokio::spawn(reap_dead_nodes(Arc::clone(&state), expiry));
     tokio::spawn(builds::retain_forever(Arc::clone(&state)));
     tokio::spawn(collect::run(Arc::clone(&state)));
+    tokio::spawn(migrate_0_3::layout::run(Arc::clone(&state)));
     tokio::spawn(cpubase::log_at_startup(Arc::clone(&state)));
     let advertise = match args.advertise.clone() {
         Some(address) => Some(address),
