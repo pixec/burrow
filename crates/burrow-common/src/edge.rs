@@ -502,7 +502,7 @@ fn clean_proto(value: &str) -> Option<String> {
 ///
 /// They are returned rather than discarded because they belong to the guest:
 /// the edge only borrowed them long enough to read `Host`.
-async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
+pub(crate) async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     loop {
