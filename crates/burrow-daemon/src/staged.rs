@@ -12,6 +12,7 @@
 //! and a whiteout unlinks it outright, so the cached inodes are never
 //! modified by the tree built on top of them.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -25,6 +26,19 @@ const TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// the old way are pruned rather than reused. Bumped when directory mtimes
 /// started being kept.
 const FORMAT: &[u8] = b"2\n";
+
+/// Names the builds made from a tree's image, or from an image it is a
+/// prefix of, one per line.
+const BUILDS: &str = "builds";
+
+/// Held while a tree is linked out of the cache or into it, and while trees
+/// are removed, so none is removed from under a link.
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 pub struct Cache {
     root: PathBuf,
@@ -55,18 +69,32 @@ impl Cache {
 
     /// Lays `layers` out in `dest`, which must not exist yet, and returns how
     /// many of them came from the cache.
-    pub fn populate(&self, layers: &[PathBuf], dest: &Path) -> io::Result<usize> {
-        let cached = (1..=layers.len())
+    /// How many of `layers`, from the first, the longest tree cached holds.
+    pub fn staged(&self, layers: &[PathBuf]) -> usize {
+        let _held = lock();
+        self.longest(layers)
+    }
+
+    fn longest(&self, layers: &[PathBuf]) -> usize {
+        (1..=layers.len())
             .rev()
             .find(|&n| self.entry(&layers[..n]).join("root").is_dir())
-            .unwrap_or(0);
-        if cached > 0 {
-            let entry = self.entry(&layers[..cached]);
-            link_tree(&entry.join("root"), dest)?;
-            touch(&entry);
-        } else {
-            std::fs::create_dir(dest)?;
-        }
+            .unwrap_or(0)
+    }
+
+    pub fn populate(&self, layers: &[PathBuf], dest: &Path) -> io::Result<usize> {
+        let cached = {
+            let _held = lock();
+            let cached = self.longest(layers);
+            if cached > 0 {
+                let entry = self.entry(&layers[..cached]);
+                link_tree(&entry.join("root"), dest)?;
+                touch(&entry);
+            } else {
+                std::fs::create_dir(dest)?;
+            }
+            cached
+        };
         for n in cached..layers.len() {
             crate::oci::unpack_layer(&layers[n], dest)?;
             self.record(&layers[..=n], dest)?;
@@ -75,6 +103,7 @@ impl Cache {
     }
 
     fn record(&self, layers: &[PathBuf], tree: &Path) -> io::Result<()> {
+        let _held = lock();
         let entry = self.entry(layers);
         if entry.join("root").is_dir() {
             return Ok(());
@@ -91,6 +120,7 @@ impl Cache {
     /// Drops prefix trees nothing has used within the TTL, and any left
     /// half-recorded.
     pub fn prune(&self) {
+        let _held = lock();
         let Ok(entries) = std::fs::read_dir(&self.root) else {
             return;
         };
@@ -108,6 +138,45 @@ impl Cache {
                 let _ = std::fs::remove_dir_all(&path);
             }
         }
+    }
+
+    /// Notes that `build` was made from the image of `layers`, in the tree
+    /// of every prefix of them that is cached.
+    pub fn mark(&self, layers: &[PathBuf], build: &str) {
+        let _held = lock();
+        for n in 1..=layers.len() {
+            let entry = self.entry(&layers[..n]);
+            if !entry.join("root").is_dir() {
+                continue;
+            }
+            let builds = std::fs::read_to_string(entry.join(BUILDS)).unwrap_or_default();
+            if builds.lines().any(|line| line == build) {
+                continue;
+            }
+            let _ = std::fs::write(entry.join(BUILDS), format!("{builds}{build}\n"));
+        }
+    }
+
+    /// Removes every tree but those of the prefixes of `keep` and those a
+    /// build in `wanted` was made from, and returns how many it removed.
+    pub fn reclaim(&self, keep: &[PathBuf], wanted: &HashSet<String>) -> usize {
+        let _held = lock();
+        let kept: HashSet<PathBuf> = (1..=keep.len()).map(|n| self.entry(&keep[..n])).collect();
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let builds = std::fs::read_to_string(path.join(BUILDS)).unwrap_or_default();
+            if kept.contains(&path) || builds.lines().any(|build| wanted.contains(build)) {
+                continue;
+            }
+            if std::fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 }
 
@@ -217,6 +286,54 @@ mod tests {
         assert!(!second.join("app/a").exists());
         assert!(!second.join("etc/motd").exists());
         assert_eq!(read(&first.join("etc/motd")).as_deref(), Some("hi"));
+    }
+
+    /// Reclaiming keeps the trees a wanted build came from, prefixes
+    /// included, and those of the import making the room, and removes the
+    /// rest: a removed build's, and one no build was marked on.
+    #[test]
+    fn reclaiming_keeps_what_wanted_builds_and_the_import_use() {
+        let dir = Scratch::new("reclaim");
+        let cache = Cache::new(dir.path());
+        let base = layer(dir.path(), "base", &[("bin/sh", "shell")]);
+        let app = layer(dir.path(), "app", &[("app/a", "a")]);
+        let old = layer(dir.path(), "old", &[("old/o", "o")]);
+        let next = layer(dir.path(), "next", &[("next/n", "n")]);
+        let stray = layer(dir.path(), "stray", &[("stray/s", "s")]);
+        let wanted_image = [base.clone(), app];
+        cache
+            .populate(&wanted_image, &dir.path().join("1"))
+            .unwrap();
+        cache.mark(&wanted_image, "wanted");
+        cache
+            .populate(std::slice::from_ref(&old), &dir.path().join("2"))
+            .unwrap();
+        cache.mark(std::slice::from_ref(&old), "removed");
+        cache
+            .populate(std::slice::from_ref(&next), &dir.path().join("3"))
+            .unwrap();
+        cache
+            .populate(std::slice::from_ref(&stray), &dir.path().join("4"))
+            .unwrap();
+
+        let wanted: HashSet<String> = ["wanted".to_string()].into();
+        assert_eq!(cache.reclaim(std::slice::from_ref(&next), &wanted), 2);
+        assert!(
+            cache
+                .entry(std::slice::from_ref(&base))
+                .join("root")
+                .is_dir()
+        );
+        assert!(cache.entry(&wanted_image).join("root").is_dir());
+        assert!(
+            cache
+                .entry(std::slice::from_ref(&next))
+                .join("root")
+                .is_dir()
+        );
+        assert!(!cache.entry(std::slice::from_ref(&old)).exists());
+        assert!(!cache.entry(std::slice::from_ref(&stray)).exists());
+        assert_eq!(read(&dir.path().join("2/old/o")).as_deref(), Some("o"));
     }
 
     #[test]

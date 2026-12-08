@@ -23,6 +23,7 @@ use crate::guestconn;
 use crate::rootdisk::IMAGE as TEMPLATE_ROOTFS;
 use burrow_proto::api::v1::{LimitsOutcome, ResourceChange, ResourceOutcome};
 
+pub(crate) mod reclaim;
 mod recreate;
 pub mod stats;
 pub use recreate::Replacement;

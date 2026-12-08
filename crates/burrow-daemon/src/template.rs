@@ -978,6 +978,7 @@ async fn run_build(
         let hypervisor = chosen_hypervisor(manager, &request.hypervisor, "")?;
         let kernel = chosen_kernel(manager, &hypervisor, &request.kernel, false)?;
         let (name, key, manifest) = from_image::import_kit(
+            manager,
             data_dir,
             &request.name,
             &request.kits,
@@ -1009,6 +1010,7 @@ async fn run_build(
         let display = checked_display(request.display.as_ref(), &hypervisor)?;
         let kernel = chosen_kernel(manager, &hypervisor, &request.kernel, display.is_some())?;
         let (key, manifest) = from_image::import(
+            manager,
             data_dir,
             &request.from_image,
             request.is_systemd,
@@ -1153,6 +1155,29 @@ async fn run_build(
             parent,
         });
     }
+
+    let base_disk = builds_dir(data_dir)
+        .join(&current)
+        .join(crate::rootdisk::IMAGE);
+    let base_bytes = tokio::task::spawn_blocking({
+        let (base_disk, builds) = (base_disk, builds_dir(data_dir));
+        move || {
+            use std::os::unix::fs::MetadataExt as _;
+            match crate::rootdisk::is_clone_shared(&base_disk, &builds) {
+                true => 0,
+                false => std::fs::metadata(&base_disk).map_or(0, |meta| meta.blocks() * 512),
+            }
+        }
+    })
+    .await
+    .unwrap_or(0);
+    manager
+        .make_disk_room(
+            &format!("building {name}"),
+            base_bytes + manager.warm_need(),
+            &[],
+        )
+        .await?;
 
     let network = build_network(&request.allow_domains);
     let build_id = format!(
@@ -1822,6 +1847,7 @@ pub mod from_image {
     use tonic::Status;
 
     use super::{IMAGE_SLACK_MIB, KernelSource, LogTx, event, path, run};
+    use crate::sandbox::SandboxManager;
     use burrow_common::build::Manifest;
     use burrow_proto::api::v1 as api;
 
@@ -1834,6 +1860,7 @@ pub mod from_image {
     /// Pulls an image, converts it, and publishes it as a build.
     #[allow(clippy::too_many_arguments)]
     pub async fn import(
+        manager: &SandboxManager,
         data_dir: &Path,
         image: &str,
         is_systemd: bool,
@@ -1853,8 +1880,16 @@ pub mod from_image {
         let mut progress = |line: String| {
             let _ = tx.try_send(event(api::build_log::Event::Step(line)));
         };
-        let pulled =
-            crate::oci::pull(&reference, data_dir, credentials, insecure, &mut progress).await?;
+        let what = format!("importing {image}");
+        let pulled = crate::oci::pull(
+            &reference,
+            data_dir,
+            credentials,
+            insecure,
+            Some(manager),
+            &mut progress,
+        )
+        .await?;
         // A Kit pulled on its own is a one-Kit set: its descriptor is recorded
         // so a create runs its lifecycle, exactly as an import of several
         // would. A mixin alone cannot compose, and stays an ordinary template.
@@ -1872,7 +1907,17 @@ pub mod from_image {
                     environment.systemd = is_systemd;
                     environment.host_cpu = is_host_cpu;
                     environment.hypervisor = hypervisor.to_string();
-                    return stage(data_dir, &layers, &environment, kernel, guest_binary, tx).await;
+                    return stage(
+                        manager,
+                        &what,
+                        data_dir,
+                        &layers,
+                        &environment,
+                        kernel,
+                        guest_binary,
+                        tx,
+                    )
+                    .await;
                 }
                 Err(err) => progress(format!(
                     "{image} is a kit but not a runnable set ({err}); importing it as a plain template"
@@ -1888,6 +1933,8 @@ pub mod from_image {
         environment.hypervisor = hypervisor.to_string();
         environment.display = display;
         stage(
+            manager,
+            &what,
             data_dir,
             &pulled.layers,
             &environment,
@@ -1904,6 +1951,7 @@ pub mod from_image {
     /// create can compose what the Kits asked for.
     #[allow(clippy::too_many_arguments)]
     pub async fn import_kit(
+        manager: &SandboxManager,
         data_dir: &Path,
         name: &str,
         refs: &[String],
@@ -1920,8 +1968,15 @@ pub mod from_image {
         let mut progress = |line: String| {
             let _ = tx.try_send(event(api::build_log::Event::Step(line)));
         };
-        let (template, layers) =
-            crate::kit::load_set(refs, data_dir, credentials, insecure, &mut progress).await?;
+        let (template, layers) = crate::kit::load_set(
+            refs,
+            data_dir,
+            credentials,
+            insecure,
+            Some(manager),
+            &mut progress,
+        )
+        .await?;
         let name = if name.is_empty() {
             template.template_name()
         } else {
@@ -1932,8 +1987,18 @@ pub mod from_image {
         environment.systemd = is_systemd;
         environment.host_cpu = is_host_cpu;
         environment.hypervisor = hypervisor.to_string();
-        let (key, manifest) =
-            stage(data_dir, &layers, &environment, kernel, guest_binary, tx).await?;
+        let what = format!("importing {name}");
+        let (key, manifest) = stage(
+            manager,
+            &what,
+            data_dir,
+            &layers,
+            &environment,
+            kernel,
+            guest_binary,
+            tx,
+        )
+        .await?;
         Ok((name, key, manifest))
     }
 
@@ -1947,7 +2012,10 @@ pub mod from_image {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn stage(
+        manager: &SandboxManager,
+        what: &str,
         data_dir: &Path,
         layers: &[std::path::PathBuf],
         environment: &crate::oci::ImageEnvironment,
@@ -1967,6 +2035,8 @@ pub mod from_image {
         let rootdir = staging.join("root");
 
         let outcome = populate(
+            manager,
+            what,
             data_dir,
             &rootdir,
             layers,
@@ -1979,10 +2049,21 @@ pub mod from_image {
         // Removed on every path: a failed unpack of a large image is the
         // likeliest way to leave gigabytes behind.
         let _ = tokio::fs::remove_dir_all(&staging).await;
+        if let Ok((key, _)) = &outcome {
+            let (cache, layers, key) = (
+                crate::staged::Cache::new(data_dir),
+                layers.to_vec(),
+                key.clone(),
+            );
+            let _ = tokio::task::spawn_blocking(move || cache.mark(&layers, &key)).await;
+        }
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn populate(
+        manager: &SandboxManager,
+        what: &str,
         data_dir: &Path,
         rootdir: &Path,
         layers: &[std::path::PathBuf],
@@ -1991,6 +2072,27 @@ pub mod from_image {
         guest_binary: &Path,
         tx: &LogTx,
     ) -> Result<(String, Manifest), Status> {
+        // Measured now that every layer is here, before any is unpacked.
+        let sized: Vec<(std::path::PathBuf, u64)> = layers
+            .iter()
+            .map(|layer| {
+                let size = std::fs::metadata(layer).map_or(0, |meta| meta.len());
+                (layer.clone(), size)
+            })
+            .collect();
+        let owned = data_dir.to_path_buf();
+        let (unstaged, unpacked) = tokio::task::spawn_blocking(move || {
+            crate::sandbox::reclaim::unpacked_sizes(&owned, &sized)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("sizing the layers did not run: {err}")))?;
+        manager
+            .make_disk_room(
+                what,
+                crate::sandbox::reclaim::import_need(0, unstaged, unpacked, manager.warm_need()),
+                layers,
+            )
+            .await?;
         let _ = tx
             .send(event(api::build_log::Event::Step(format!(
                 "unpacking {} layer(s)",
@@ -1998,17 +2100,34 @@ pub mod from_image {
             ))))
             .await;
         // Blocking file work, and a large image is a lot of it.
-        let layers = layers.to_vec();
-        let unpack_into = rootdir.to_path_buf();
-        let cache = crate::staged::Cache::new(data_dir);
-        let cached = tokio::task::spawn_blocking(move || {
-            let cached = cache.populate(&layers, &unpack_into)?;
-            cache.prune();
-            Ok::<_, std::io::Error>(cached)
-        })
-        .await
+        let unpack = || {
+            let (unpacked, unpack_into) = (layers.to_vec(), rootdir.to_path_buf());
+            let cache = crate::staged::Cache::new(data_dir);
+            tokio::task::spawn_blocking(move || {
+                let cached = cache.populate(&unpacked, &unpack_into)?;
+                cache.prune();
+                Ok::<_, std::io::Error>(cached)
+            })
+        };
+        let is_full = |err: &std::io::Error| err.kind() == std::io::ErrorKind::StorageFull;
+        // The room made before the download assumed how far the layers
+        // unpack: a disk that filled anyway has everything reclaimable
+        // removed and the layers unpacked again.
+        let cached = match unpack().await {
+            Ok(Err(err)) if is_full(&err) => {
+                let _ = tokio::fs::remove_dir_all(rootdir).await;
+                manager.reclaim_everything(layers).await;
+                unpack().await
+            }
+            unpacked => unpacked,
+        }
         .map_err(|err| Status::internal(format!("unpack did not run: {err}")))?
-        .map_err(|err| Status::internal(format!("unpacking image: {err}")))?;
+        .map_err(|err| match is_full(&err) {
+            true => Status::resource_exhausted(format!(
+                "{what} ran out of disk unpacking the image: {err}"
+            )),
+            false => Status::internal(format!("unpacking image: {err}")),
+        })?;
         if cached > 0 {
             let _ = tx
                 .send(event(api::build_log::Event::Step(format!(
@@ -2047,7 +2166,17 @@ pub mod from_image {
             add_login_env(&mut environment, &passwd);
         }
 
-        assemble(data_dir, rootdir, &environment, kernel, tx).await
+        assemble(
+            manager,
+            what,
+            layers,
+            data_dir,
+            rootdir,
+            &environment,
+            kernel,
+            tx,
+        )
+        .await
     }
 
     /// `rel` under `root`, refused when any part of it is a link: the tree is
@@ -2178,17 +2307,29 @@ pub mod from_image {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn assemble(
+        manager: &SandboxManager,
+        what: &str,
+        layers: &[std::path::PathBuf],
         data_dir: &Path,
         rootdir: &Path,
         environment: &crate::oci::ImageEnvironment,
         kernel: &KernelSource,
         tx: &LogTx,
     ) -> Result<(String, Manifest), Status> {
-        let content_bytes = directory_size(rootdir).await;
+        let (content_bytes, stored_bytes) = directory_size(rootdir).await;
         // Images are sized by their contents, plus room for what the sandbox
         // writes later and for filesystem metadata.
         let size_mib = (content_bytes / (1024 * 1024)) + IMAGE_SLACK_MIB;
+        // The filesystem is written sparse, holding each linked file once.
+        manager
+            .make_disk_room(
+                what,
+                stored_bytes + IMAGE_SLACK_MIB * burrow_common::disk::MIB + manager.warm_need(),
+                layers,
+            )
+            .await?;
 
         let _ = tx
             .send(event(api::build_log::Event::Step(format!(
@@ -2198,22 +2339,37 @@ pub mod from_image {
         let staging = super::staging_dir(data_dir, "import").await?;
         let made = async {
             let rootfs = staging.join(crate::rootdisk::IMAGE);
-            run(
-                "mkfs.ext4",
-                &[
-                    "-q",
-                    "-F",
-                    "-L",
-                    "burrow-root",
-                    "-b",
-                    "4096",
-                    "-d",
-                    &path(rootdir),
-                    &path(&rootfs),
-                    &format!("{size_mib}M"),
-                ],
-            )
-            .await?;
+            let (from, to, size) = (path(rootdir), path(&rootfs), format!("{size_mib}M"));
+            let args = [
+                "-q",
+                "-F",
+                "-L",
+                "burrow-root",
+                "-b",
+                "4096",
+                "-d",
+                &from,
+                &to,
+                &size,
+            ];
+            // The room made was an estimate: a disk that filled anyway has
+            // everything reclaimable removed and the filesystem made again.
+            match run("mkfs.ext4", &args).await {
+                Err(err) if crate::sandbox::reclaim::is_disk_full(&err) => {
+                    let _ = tokio::fs::remove_file(&rootfs).await;
+                    manager.reclaim_everything(layers).await;
+                    run("mkfs.ext4", &args).await.map_err(|err| {
+                        match crate::sandbox::reclaim::is_disk_full(&err) {
+                            true => Status::resource_exhausted(format!(
+                                "{what} ran out of disk making its root filesystem: {}",
+                                err.message()
+                            )),
+                            false => err,
+                        }
+                    })?
+                }
+                made => made?,
+            }
             let environment = crate::oci::ImageEnvironment {
                 kernel: kernel.name.clone(),
                 kernel_digest: super::link_kernel(&staging, kernel).await?,
@@ -2231,29 +2387,42 @@ pub mod from_image {
         made
     }
 
-    /// Apparent size of a directory tree, for sizing the filesystem.
-    async fn directory_size(root: &Path) -> u64 {
+    /// Apparent size of a directory tree, for sizing the filesystem, and
+    /// the bytes its files hold, each hard-linked file once, for the disk
+    /// the filesystem takes.
+    async fn directory_size(root: &Path) -> (u64, u64) {
         let root = root.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            fn walk(dir: &Path) -> u64 {
+            fn walk(
+                dir: &Path,
+                seen: &mut std::collections::HashSet<(u64, u64)>,
+                sizes: &mut (u64, u64),
+            ) {
+                use std::os::unix::fs::MetadataExt as _;
                 let Ok(entries) = std::fs::read_dir(dir) else {
-                    return 0;
+                    return;
                 };
-                entries
-                    .flatten()
+                for entry in entries.flatten() {
                     // symlink_metadata: a layer symlink like `a -> .` or
                     // `a -> /` must be counted as a link, never followed.
-                    .map(|entry| match std::fs::symlink_metadata(entry.path()) {
-                        Ok(meta) if meta.is_dir() => walk(&entry.path()),
-                        Ok(meta) => meta.len(),
-                        Err(_) => 0,
-                    })
-                    .sum()
+                    match std::fs::symlink_metadata(entry.path()) {
+                        Ok(meta) if meta.is_dir() => walk(&entry.path(), seen, sizes),
+                        Ok(meta) => {
+                            sizes.0 += meta.len();
+                            if seen.insert((meta.dev(), meta.ino())) {
+                                sizes.1 += meta.len();
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
-            walk(&root)
+            let mut sizes = (0, 0);
+            walk(&root, &mut Default::default(), &mut sizes);
+            sizes
         })
         .await
-        .unwrap_or(0)
+        .unwrap_or((0, 0))
     }
 
     #[cfg(test)]

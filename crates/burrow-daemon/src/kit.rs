@@ -224,6 +224,7 @@ pub async fn load_set(
     data_dir: &Path,
     credentials: &crate::oci::auth::Store,
     insecure: &[String],
+    room: Option<&crate::sandbox::SandboxManager>,
     progress: &mut impl FnMut(String),
 ) -> Result<(KitTemplate, Vec<PathBuf>), Status> {
     if refs.is_empty() {
@@ -235,7 +236,8 @@ pub async fn load_set(
     let mut blobs = HashMap::new();
     for reference in refs {
         let parsed = crate::oci::Reference::parse(reference)?;
-        let pulled = crate::oci::pull(&parsed, data_dir, credentials, insecure, progress).await?;
+        let pulled =
+            crate::oci::pull(&parsed, data_dir, credentials, insecure, room, progress).await?;
         loaded.push(load(reference, &pulled)?);
         blobs.insert(pulled.digest, pulled.layers);
     }

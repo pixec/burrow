@@ -801,7 +801,7 @@ impl ObjectStore {
         let mut writer = self
             .bounded(self.bulk.writer(key))
             .await
-            .map_err(|err| unavailable("put", key, err))?;
+            .map_err(|err| self.failed("put", key, err))?;
         let sent = async {
             loop {
                 let mut part = Vec::with_capacity(PART_SIZE);
@@ -815,12 +815,12 @@ impl ObjectStore {
                 }
                 self.bounded(writer.write(part))
                     .await
-                    .map_err(|err| unavailable("put", key, err))?;
+                    .map_err(|err| self.failed("put", key, err))?;
             }
             self.bounded(writer.close())
                 .await
                 .map(drop)
-                .map_err(|err| unavailable("put", key, err))
+                .map_err(|err| self.failed("put", key, err))
         }
         .await;
         if sent.is_err() {
@@ -834,7 +834,7 @@ impl ObjectStore {
         self.bounded(self.op.write(key, bytes))
             .await
             .map(drop)
-            .map_err(|err| unavailable("put", key, err))
+            .map_err(|err| self.failed("put", key, err))
     }
 
     /// Writes an object only if the store holds the version `expect` names,
@@ -872,7 +872,7 @@ impl ObjectStore {
             {
                 Ok(None)
             }
-            Err(err) => Err(unavailable("put", key, err)),
+            Err(err) => Err(self.failed("put", key, err)),
         }
     }
 
@@ -903,7 +903,7 @@ impl ObjectStore {
                 .map_err(|err| Status::internal(format!("writing {}: {err}", path.display())))?;
             return Ok(Some(()));
         }
-        let read = |err| unavailable("get", key, err);
+        let read = |err| self.failed("get", key, err);
         let writing = |err| Status::internal(format!("writing {}: {err}", path.display()));
         let mut body = self
             .bounded(async { self.op.reader(key).await?.into_stream(..).await })
@@ -949,7 +949,7 @@ impl ObjectStore {
         match self.bounded(read).await {
             Ok(read) => Ok(Some(read)),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(unavailable("get", key, err)),
+            Err(err) => Err(self.failed("get", key, err)),
         }
     }
 
@@ -975,7 +975,7 @@ impl ObjectStore {
         match self.bounded(self.op.stat(key)).await {
             Ok(meta) => Ok(Some(meta)),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(unavailable("head", key, err)),
+            Err(err) => Err(self.failed("head", key, err)),
         }
     }
 
@@ -983,7 +983,7 @@ impl ObjectStore {
         self.writable(key)?;
         self.bounded(self.op.delete(key))
             .await
-            .map_err(|err| unavailable("delete", key, err))
+            .map_err(|err| self.failed("delete", key, err))
     }
 
     /// Whether any object is under `prefix`.
@@ -1000,7 +1000,7 @@ impl ObjectStore {
         };
         self.bounded(found)
             .await
-            .map_err(|err| unavailable("list", prefix, err))
+            .map_err(|err| self.failed("list", prefix, err))
     }
 
     /// Keys under `prefix`, relative to the store's own prefix.
@@ -1020,7 +1020,7 @@ impl ObjectStore {
         prefix: &str,
     ) -> Result<Vec<(String, Option<std::time::SystemTime>)>, Status> {
         self.listable(prefix)?;
-        let list = |err| unavailable("list", prefix, err);
+        let list = |err| self.failed("list", prefix, err);
         let mut lister = self
             .bounded(self.op.lister_with(prefix).recursive(true))
             .await
@@ -1112,8 +1112,26 @@ impl ObjectStore {
     }
 }
 
-fn unavailable(what: &str, key: &str, err: opendal::Error) -> Status {
-    Status::unavailable(format!("object store {what} {key}: {err}"))
+/// Whether a store's refusal, as opendal reports it, is the store having no
+/// room left: `507 Insufficient Storage`, or a code some stores send in its
+/// place.
+fn is_full(err: &str) -> bool {
+    err.contains("status: 507")
+        || err.contains("InsufficientStorage")
+        || err.contains("XMinioStorageFull")
+}
+
+impl ObjectStore {
+    fn failed(&self, what: &str, key: &str, err: opendal::Error) -> Status {
+        let err = err.to_string();
+        match is_full(&err) {
+            true => Status::resource_exhausted(format!(
+                "object store full: {} has no room for {key}",
+                self.describe()
+            )),
+            false => Status::unavailable(format!("object store {what} {key}: {err}")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1188,6 +1206,8 @@ pub(crate) mod fake {
         pub failing_gets: Mutex<Option<String>>,
         /// Chunks read, counted per GET.
         pub chunk_gets: AtomicUsize,
+        /// Every put is refused with `507 Insufficient Storage`.
+        pub is_full: std::sync::atomic::AtomicBool,
     }
 
     /// A store on a loopback port. `honours_conditions` false is a store that
@@ -1438,8 +1458,12 @@ pub(crate) mod fake {
                     .unwrap()
                     .as_deref()
                     .is_some_and(|suffix| key.ends_with(suffix));
+            let is_full =
+                method == "PUT" && bucket.is_none() && faults.is_full.load(Ordering::Relaxed);
             let (status, etag, payload) = if throttled {
                 (503, None, error("SlowDown"))
+            } else if is_full {
+                (507, None, error("InsufficientStorage"))
             } else if failing {
                 (500, None, error("InternalError"))
             } else {
@@ -1569,6 +1593,28 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
+
+    /// A store with no room left says so by name, rather than as a server
+    /// error to try again.
+    #[tokio::test]
+    async fn a_full_store_is_reported_as_full() {
+        let (store, faults) = super::fake::faulty(super::fake::options(3, 32, 8)).await;
+        faults
+            .is_full
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let refused = store
+            .put_bytes("builds/a.json", b"a".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            refused.message(),
+            format!(
+                "object store full: {} has no room for builds/a.json",
+                store.describe()
+            )
+        );
+    }
 
     /// S3 throttles a burst at one prefix with `503 SlowDown`. A put that
     /// meets it is tried again until it lands.

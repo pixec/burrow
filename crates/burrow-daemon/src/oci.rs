@@ -935,11 +935,14 @@ pub struct PulledImage {
 /// Layers are content-addressed by the registry using the same sha256 the blob
 /// store uses, so a layer shared between two images (a common base) is fetched
 /// once and verified on arrival for free.
+/// `room`, when given, has room made on the node's disk for the import
+/// before any layer is downloaded, or refuses it there.
 pub async fn pull(
     reference: &Reference,
     data_dir: &Path,
     credentials: &auth::Store,
     insecure: &[String],
+    room: Option<&crate::sandbox::SandboxManager>,
     progress: &mut impl FnMut(String),
 ) -> Result<PulledImage, Status> {
     let credential = credentials.resolve(&reference.registry).await;
@@ -965,6 +968,36 @@ pub async fn pull(
     verify_digest("image config", &config_bytes, &manifest.config.digest)?;
     let envelope: ImageConfigEnvelope = serde_json::from_slice(&config_bytes)
         .map_err(|err| Status::internal(format!("image config: {err}")))?;
+
+    if let Some(manager) = room {
+        let (mut missing, mut sized) = (0, Vec::new());
+        for layer in &manifest.layers {
+            let digest = layer_digest(&layer.digest)?;
+            if !store.has(&digest).await {
+                missing += layer.size;
+            }
+            sized.push((store.path(&digest), layer.size));
+        }
+        let keep: Vec<PathBuf> = sized.iter().map(|(path, _)| path.clone()).collect();
+        let data_dir = data_dir.to_path_buf();
+        let (unstaged, unpacked) = tokio::task::spawn_blocking(move || {
+            crate::sandbox::reclaim::unpacked_sizes(&data_dir, &sized)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("sizing the layers did not run: {err}")))?;
+        let needed =
+            crate::sandbox::reclaim::import_need(missing, unstaged, unpacked, manager.warm_need());
+        manager
+            .make_disk_room(
+                &format!(
+                    "importing {}/{}:{}",
+                    reference.registry, reference.repository, reference.reference
+                ),
+                needed,
+                &keep,
+            )
+            .await?;
+    }
 
     let mut layers = Vec::new();
     let mut layer_digests = Vec::new();
@@ -3175,7 +3208,7 @@ mod registry_auth_tests {
         let _guard = tracing::subscriber::set_default(subscriber);
         let dir = tempfile::tempdir().unwrap();
         let mut lines = Vec::new();
-        let result = pull(reference, dir.path(), store, insecure, &mut |line| {
+        let result = pull(reference, dir.path(), store, insecure, None, &mut |line| {
             lines.push(line)
         })
         .await;
