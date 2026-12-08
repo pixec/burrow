@@ -109,6 +109,7 @@ pub fn checks(inputs: &Inputs) -> Vec<Check> {
     });
     checks.push(match inputs.recovery_left {
         None => Check::pass("recovery"),
+        Some(0) => Check::fail("recovery", "not started"),
         Some(1) => Check::fail("recovery", "1 sandbox left"),
         Some(left) => Check::fail("recovery", format!("{left} sandboxes left")),
     });
