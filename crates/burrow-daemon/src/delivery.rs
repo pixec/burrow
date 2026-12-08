@@ -271,6 +271,13 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn resealed_snapshots(
+            &self,
+            _: tonic::Request<nodepb::ResealedSnapshotsRequest>,
+        ) -> Result<tonic::Response<nodepb::ResealedSnapshotsResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn push_events(
             &self,
             req: tonic::Request<nodepb::PushEventsRequest>,

@@ -30,6 +30,23 @@ service NodeRegistry {
   // The generations of the node's volumes that sandboxes on other nodes
   // read from copies, which the node keeps for as long as they do.
   rpc VolumePins(VolumePinsRequest) returns (VolumePinsResponse);
+  // Records snapshots taken by 0.3 as sealed under their own keys now, and
+  // answers how many the node holds that are not yet. Removed in the
+  // release after this one.
+  rpc ResealedSnapshots(ResealedSnapshotsRequest) returns (ResealedSnapshotsResponse);
+}
+
+message ResealedSnapshotsRequest {
+  string node_id = 1;
+  // Snapshots the node holds whose memory needs no key but their own.
+  repeated string ids = 2;
+}
+
+message ResealedSnapshotsResponse {
+  // Snapshots taken by 0.3 the node holds that are not yet resealed.
+  uint64 remaining = 1;
+  // The same across the fleet, those no node holds included.
+  uint64 fleet_remaining = 2;
 }
 
 message VolumePinsRequest {
