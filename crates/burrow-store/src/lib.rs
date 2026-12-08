@@ -2766,15 +2766,21 @@ impl Store {
         Ok((applied.unwrap_or(0), latest))
     }
 
-    /// Records that an orchestrator replica is alive at `address`.
-    pub async fn touch_replica(&self, id: &str, address: &str, now_ms: i64) -> Result<()> {
+    /// Records that an orchestrator replica is alive, at `address` when it
+    /// knows its own.
+    pub async fn touch_replica(&self, replica: &ReplicaRow) -> Result<()> {
         on_pool!(self, pool => sqlx::query(
-            "INSERT INTO replicas (id, address, last_seen_ms) VALUES ($1, $2, $3)
-             ON CONFLICT (id) DO UPDATE SET address=excluded.address, last_seen_ms=excluded.last_seen_ms",
+            "INSERT INTO replicas (id, address, last_seen_ms, version, is_leader)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (id) DO UPDATE SET address=excluded.address,
+                last_seen_ms=excluded.last_seen_ms, version=excluded.version,
+                is_leader=excluded.is_leader",
         )
-        .bind(id)
-        .bind(address)
-        .bind(now_ms)
+        .bind(&replica.id)
+        .bind(&replica.address)
+        .bind(replica.last_seen_ms)
+        .bind(&replica.version)
+        .bind(i64::from(replica.is_leader))
         .execute(pool)
         .await
         .map(drop))?;
@@ -2784,13 +2790,48 @@ impl Store {
     /// Addresses of replicas seen since `since_ms`.
     pub async fn replica_addresses(&self, since_ms: i64) -> Result<Vec<String>> {
         let rows: Vec<(String,)> = on_pool!(self, pool => sqlx::query_as(
-            "SELECT DISTINCT address FROM replicas WHERE last_seen_ms >= $1 ORDER BY address",
+            "SELECT DISTINCT address FROM replicas WHERE last_seen_ms >= $1 AND address <> ''
+             ORDER BY address",
         )
         .bind(since_ms)
         .fetch_all(pool)
         .await)?;
         Ok(rows.into_iter().map(|(address,)| address).collect())
     }
+
+    /// Replicas seen since `since_ms`.
+    pub async fn replicas(&self, since_ms: i64) -> Result<Vec<ReplicaRow>> {
+        let rows: Vec<(String, String, i64, String, i64)> = on_pool!(self, pool => sqlx::query_as(
+            "SELECT id, address, last_seen_ms, version, is_leader FROM replicas
+             WHERE last_seen_ms >= $1 ORDER BY id",
+        )
+        .bind(since_ms)
+        .fetch_all(pool)
+        .await)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, address, last_seen_ms, version, is_leader)| ReplicaRow {
+                    id,
+                    address,
+                    last_seen_ms,
+                    version,
+                    is_leader: is_leader != 0,
+                },
+            )
+            .collect())
+    }
+}
+
+/// An orchestrator replica, as it last advertised itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplicaRow {
+    pub id: String,
+    /// Empty for a replica that cannot tell its own address.
+    pub address: String,
+    pub last_seen_ms: i64,
+    pub version: String,
+    pub is_leader: bool,
 }
 
 /// One closed stretch a sandbox spent in one state at one shape. Appended,
@@ -3302,6 +3343,32 @@ mod tests {
             available_at_ms: 0,
             record: vec![1, 2],
         }
+    }
+
+    #[tokio::test]
+    async fn replicas_are_listed_with_their_versions_while_seen() {
+        let store = Store::open_in_memory().await.unwrap();
+        let replica = |id: &str, address: &str, at: i64| ReplicaRow {
+            id: id.into(),
+            address: address.into(),
+            last_seen_ms: at,
+            version: "0.4.0".into(),
+            is_leader: id == "a",
+        };
+        store
+            .touch_replica(&replica("a", "10.0.0.1", 100))
+            .await
+            .unwrap();
+        store.touch_replica(&replica("b", "", 100)).await.unwrap();
+        store
+            .touch_replica(&replica("c", "10.0.0.3", 10))
+            .await
+            .unwrap();
+        assert_eq!(store.replica_addresses(50).await.unwrap(), ["10.0.0.1"]);
+        assert_eq!(
+            store.replicas(50).await.unwrap(),
+            [replica("a", "10.0.0.1", 100), replica("b", "", 100)]
+        );
     }
 
     #[tokio::test]

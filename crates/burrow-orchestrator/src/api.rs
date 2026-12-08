@@ -2837,6 +2837,20 @@ impl Burrow for ApiService {
         }))
     }
 
+    async fn get_cluster_status(
+        &self,
+        _req: Request<api::GetClusterStatusRequest>,
+    ) -> Result<Response<api::ClusterStatus>, Status> {
+        Ok(Response::new(crate::status::cluster(&self.0).await?))
+    }
+
+    async fn upgrade_check(
+        &self,
+        _req: Request<api::UpgradeCheckRequest>,
+    ) -> Result<Response<api::UpgradeCheckResponse>, Status> {
+        Ok(Response::new(crate::status::upgrade_check(&self.0).await?))
+    }
+
     async fn list_nodes(
         &self,
         _req: Request<api::ListNodesRequest>,

@@ -15,6 +15,7 @@ mod registry;
 mod sandboxes;
 mod secrets;
 mod snapshots;
+mod status;
 mod volumes;
 
 use std::sync::Arc;
@@ -1357,16 +1358,20 @@ pub async fn reconcile_stored(state: &OrchestratorState) {
 /// Publishes this replica's address and reads every live replica's back, so
 /// heartbeat responses carry the whole control plane for nodes to deny.
 async fn advertise_replica(state: Arc<OrchestratorState>, address: Option<String>) {
-    let id = burrow_common::NodeId::generate().to_string();
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
     loop {
         ticker.tick().await;
         let now = burrow_common::unix_now_ms();
         let mut hosts = match &state.store {
             Some(store) => {
-                if let Some(address) = &address
-                    && let Err(err) = store.touch_replica(&id, address, now).await
-                {
+                let replica = burrow_store::ReplicaRow {
+                    id: status::REPLICA_ID.clone(),
+                    address: address.clone().unwrap_or_default(),
+                    last_seen_ms: now,
+                    version: burrow_common::VERSION.into(),
+                    is_leader: state.leader.is_leader(),
+                };
+                if let Err(err) = store.touch_replica(&replica).await {
                     tracing::warn!(%err, "could not advertise this replica");
                 }
                 store
@@ -1387,7 +1392,7 @@ async fn advertise_replica(state: Arc<OrchestratorState>, address: Option<String
 
 /// How recently a replica must have advertised itself to be denied. A dead
 /// replica's address is still denied for this long, which costs nothing.
-const REPLICA_SEEN_MS: i64 = 60_000;
+pub const REPLICA_SEEN_MS: i64 = 60_000;
 
 /// What this host's name resolves to, skipping loopback.
 async fn own_address() -> Option<String> {

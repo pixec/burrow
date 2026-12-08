@@ -8,6 +8,12 @@ import "common.proto";
 // Per-sandbox RPCs are routed to the node that owns the sandbox.
 service Burrow {
   rpc Health(HealthRequest) returns (HealthResponse);
+  // Each node's version, readiness and migration passes, the orchestrator
+  // replicas' versions and the passes the orchestrator runs.
+  rpc GetClusterStatus(GetClusterStatusRequest) returns (ClusterStatus);
+  // Whether the cluster can move to the next release: every node and
+  // replica runs this one, and every one-time migration pass is done.
+  rpc UpgradeCheck(UpgradeCheckRequest) returns (UpgradeCheckResponse);
 
   // Nodes
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
@@ -924,6 +930,62 @@ message UnshareResponse {}
 message HealthRequest {}
 message HealthResponse {
   string version = 1;
+}
+
+message GetClusterStatusRequest {}
+
+message ClusterStatus {
+  // The release the replica answering runs.
+  string version = 1;
+  repeated ClusterNode nodes = 2;
+  // Replicas seen in the last minute. Empty without a shared store.
+  repeated OrchestratorReplica replicas = 3;
+  // The passes the orchestrator runs over the fleet's stored state.
+  repeated burrow.common.v1.Migration migrations = 4;
+  // Every pass on every node and on the orchestrator is done.
+  bool is_migrated = 5;
+}
+
+message ClusterNode {
+  string id = 1;
+  string version = 2;
+  bool is_healthy = 3;
+  bool is_ready = 4;
+  repeated burrow.common.v1.ReadinessCheck readiness = 5;
+  repeated burrow.common.v1.Migration migrations = 6;
+  int64 last_heartbeat_at_unix_ms = 7;
+  bool is_draining = 8;
+}
+
+message OrchestratorReplica {
+  string id = 1;
+  // Empty for a replica that cannot tell its own address.
+  string address = 2;
+  string version = 3;
+  int64 last_seen_at_unix_ms = 4;
+  bool is_leader = 5;
+  // The replica that answered.
+  bool is_self = 6;
+}
+
+message UpgradeCheckRequest {}
+
+message UpgradeCheckResponse {
+  // No blockers: the cluster can move to the next release.
+  bool is_ready = 1;
+  // The release the cluster runs.
+  string version = 2;
+  repeated UpgradeBlocker blockers = 3;
+}
+
+// One thing standing between the cluster and the next release.
+message UpgradeBlocker {
+  // What it concerns: a node id, a replica, a snapshot or "orchestrator".
+  string subject = 1;
+  // What is wrong, e.g. "has 2 snapshots left to reseal".
+  string problem = 2;
+  // What to do about it.
+  string action = 3;
 }
 
 message ListNodesRequest {}

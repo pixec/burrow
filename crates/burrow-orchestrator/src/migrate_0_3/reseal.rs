@@ -152,6 +152,58 @@ pub async fn resealed_snapshots(
     })
 }
 
+/// What the store says stands in the way of the next release: snapshots
+/// taken by 0.3 not yet resealed whose holder is not among `live`, which
+/// no node's own pass will reach.
+pub async fn unreached(
+    state: &OrchestratorState,
+    live: &std::collections::HashSet<String>,
+) -> Result<Vec<burrow_proto::api::v1::UpgradeBlocker>, Status> {
+    let left = state
+        .sandboxes
+        .store()
+        .snapshots_from_0_3()
+        .await
+        .map_err(|err| Status::unavailable(format!("reading snapshots taken by 0.3: {err}")))?;
+    let mut by_holder: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for snapshot in left.iter().filter(|s| !s.is_resealed) {
+        let held_by = holder(state, snapshot);
+        if !live.contains(&held_by) {
+            by_holder
+                .entry(held_by)
+                .or_default()
+                .push(snapshot.id.clone());
+        }
+    }
+    Ok(by_holder
+        .into_iter()
+        .map(|(held_by, ids)| {
+            let count = match ids.len() {
+                1 => "1 snapshot taken by 0.3".to_string(),
+                n => format!("{n} snapshots taken by 0.3"),
+            };
+            match held_by.is_empty() {
+                true => burrow_proto::api::v1::UpgradeBlocker {
+                    subject: ids.join(", "),
+                    problem: format!("{count}, held by no node, not yet resealed"),
+                    action: "create a sandbox from each once, which reseals it, or delete it"
+                        .into(),
+                },
+                false => burrow_proto::api::v1::UpgradeBlocker {
+                    subject: held_by.clone(),
+                    problem: format!(
+                        "is offline or written off and holds {count} not yet resealed ({})",
+                        ids.join(", ")
+                    ),
+                    action: format!(
+                        "bring {held_by} back so its pass reseals them, or delete the snapshots"
+                    ),
+                },
+            }
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

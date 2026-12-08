@@ -42,6 +42,16 @@ class BurrowStub:
                 request_serializer=api__pb2.HealthRequest.SerializeToString,
                 response_deserializer=api__pb2.HealthResponse.FromString,
                 _registered_method=True)
+        self.GetClusterStatus = channel.unary_unary(
+                '/burrow.api.v1.Burrow/GetClusterStatus',
+                request_serializer=api__pb2.GetClusterStatusRequest.SerializeToString,
+                response_deserializer=api__pb2.ClusterStatus.FromString,
+                _registered_method=True)
+        self.UpgradeCheck = channel.unary_unary(
+                '/burrow.api.v1.Burrow/UpgradeCheck',
+                request_serializer=api__pb2.UpgradeCheckRequest.SerializeToString,
+                response_deserializer=api__pb2.UpgradeCheckResponse.FromString,
+                _registered_method=True)
         self.ListNodes = channel.unary_unary(
                 '/burrow.api.v1.Burrow/ListNodes',
                 request_serializer=api__pb2.ListNodesRequest.SerializeToString,
@@ -461,6 +471,22 @@ class BurrowServicer:
 
     def Health(self, request, context):
         """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetClusterStatus(self, request, context):
+        """Each node's version, readiness and migration passes, the orchestrator
+        replicas' versions and the passes the orchestrator runs.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def UpgradeCheck(self, request, context):
+        """Whether the cluster can move to the next release: every node and
+        replica runs this one, and every one-time migration pass is done.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -1061,6 +1087,16 @@ def add_BurrowServicer_to_server(servicer, server):
                     request_deserializer=api__pb2.HealthRequest.FromString,
                     response_serializer=api__pb2.HealthResponse.SerializeToString,
             ),
+            'GetClusterStatus': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetClusterStatus,
+                    request_deserializer=api__pb2.GetClusterStatusRequest.FromString,
+                    response_serializer=api__pb2.ClusterStatus.SerializeToString,
+            ),
+            'UpgradeCheck': grpc.unary_unary_rpc_method_handler(
+                    servicer.UpgradeCheck,
+                    request_deserializer=api__pb2.UpgradeCheckRequest.FromString,
+                    response_serializer=api__pb2.UpgradeCheckResponse.SerializeToString,
+            ),
             'ListNodes': grpc.unary_unary_rpc_method_handler(
                     servicer.ListNodes,
                     request_deserializer=api__pb2.ListNodesRequest.FromString,
@@ -1501,6 +1537,60 @@ class Burrow:
             '/burrow.api.v1.Burrow/Health',
             api__pb2.HealthRequest.SerializeToString,
             api__pb2.HealthResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetClusterStatus(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/GetClusterStatus',
+            api__pb2.GetClusterStatusRequest.SerializeToString,
+            api__pb2.ClusterStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def UpgradeCheck(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/burrow.api.v1.Burrow/UpgradeCheck',
+            api__pb2.UpgradeCheckRequest.SerializeToString,
+            api__pb2.UpgradeCheckResponse.FromString,
             options,
             channel_credentials,
             insecure,

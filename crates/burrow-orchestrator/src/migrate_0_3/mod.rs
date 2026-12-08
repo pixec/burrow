@@ -15,3 +15,12 @@ pub mod reseal;
 pub fn migrations() -> Vec<burrow_proto::common::v1::Migration> {
     vec![layout::status()]
 }
+
+/// What the store says stands in the way of the next release beyond the
+/// passes themselves, given the nodes still heartbeating.
+pub async fn blockers(
+    state: &crate::OrchestratorState,
+    live: &std::collections::HashSet<String>,
+) -> Result<Vec<burrow_proto::api::v1::UpgradeBlocker>, tonic::Status> {
+    reseal::unreached(state, live).await
+}
