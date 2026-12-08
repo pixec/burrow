@@ -2827,6 +2827,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             .map_err(|err| anyhow::anyhow!("--tls-cert/--tls-key: {err}"))?;
     }
     let server = server
+        .layer(burrow_common::telemetry::propagation::TraceContextLayer)
         .add_service(tonic::service::interceptor::InterceptedService::new(
             NodeServiceServer::from_arc(api)
                 .max_decoding_message_size(burrow_proto::MAX_MESSAGE_BYTES)

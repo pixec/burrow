@@ -469,68 +469,7 @@ pub fn init(
 ///
 /// Without it every process starts a fresh trace, so no span on the node is
 /// linked to the request that caused it.
-pub mod propagation {
-    use opentelemetry::propagation::{Extractor, Injector};
-    use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
-    use tracing_opentelemetry::OpenTelemetrySpanExt;
-
-    struct MetadataInjector<'a>(&'a mut MetadataMap);
-
-    impl Injector for MetadataInjector<'_> {
-        fn set(&mut self, key: &str, value: String) {
-            // A header that will not parse is dropped rather than escalated:
-            // an unpropagated trace is a gap in a graph, not a failed request.
-            if let (Ok(key), Ok(value)) = (
-                MetadataKey::from_bytes(key.as_bytes()),
-                MetadataValue::try_from(value.as_str()),
-            ) {
-                self.0.insert(key, value);
-            }
-        }
-    }
-
-    struct MetadataExtractor<'a>(&'a MetadataMap);
-
-    impl Extractor for MetadataExtractor<'_> {
-        fn get(&self, key: &str) -> Option<&str> {
-            self.0.get(key).and_then(|value| value.to_str().ok())
-        }
-
-        fn keys(&self) -> Vec<&str> {
-            self.0
-                .keys()
-                .filter_map(|key| match key {
-                    tonic::metadata::KeyRef::Ascii(key) => Some(key.as_str()),
-                    tonic::metadata::KeyRef::Binary(_) => None,
-                })
-                .collect()
-        }
-    }
-
-    /// Writes the calling span's trace context into an outgoing request.
-    pub fn inject(metadata: &mut MetadataMap) {
-        let context = tracing::Span::current().context();
-        opentelemetry::global::get_text_map_propagator(|propagator| {
-            propagator.inject_context(&context, &mut MetadataInjector(metadata));
-        });
-    }
-
-    /// A span joined to an incoming request's trace, to parent the handler's
-    /// own span.
-    ///
-    /// A span's parent can only be set before it is first entered, so a
-    /// handler cannot adopt one from inside its span. A request without trace
-    /// context simply starts its own trace, which is what a direct call to a
-    /// node should do.
-    pub fn remote(metadata: &MetadataMap) -> tracing::Span {
-        let parent = opentelemetry::global::get_text_map_propagator(|propagator| {
-            propagator.extract(&MetadataExtractor(metadata))
-        });
-        let span = tracing::info_span!("remote");
-        let _ = span.set_parent(parent);
-        span
-    }
-}
+pub mod propagation;
 
 #[cfg(test)]
 mod tests {
