@@ -82,6 +82,10 @@ impl Reference {
         };
 
         let (registry, repository) = match head.split_once('/') {
+            // Docker Hub's names for itself, none of which serves the API.
+            Some(("docker.io" | "index.docker.io" | "registry.docker.io", rest)) => {
+                (DEFAULT_REGISTRY.to_string(), rest.to_string())
+            }
             Some((first, rest))
                 if first.contains('.') || first.contains(':') || first == "localhost" =>
             {
@@ -1610,6 +1614,19 @@ mod tests {
         assert_eq!(r.registry, "registry-1.docker.io");
         assert_eq!(r.repository, "library/alpine");
         assert_eq!(r.reference, "latest");
+    }
+
+    #[test]
+    fn docker_hub_by_its_own_name_is_the_registry_it_serves_from() {
+        for text in [
+            "docker.io/library/alpine:3.22",
+            "index.docker.io/alpine:3.22",
+        ] {
+            let r = Reference::parse(text).unwrap();
+            assert_eq!(r.registry, "registry-1.docker.io");
+            assert_eq!(r.repository, "library/alpine");
+            assert_eq!(r.reference, "3.22");
+        }
     }
 
     #[test]
