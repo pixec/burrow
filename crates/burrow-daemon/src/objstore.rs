@@ -445,6 +445,11 @@ impl ObjectStore {
         &self.node
     }
 
+    /// The client this store's requests go out on.
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// The node whose prefix this handle reads: this node's, or the holder
     /// of the object it was opened for ([`Self::for_object`]).
     pub fn owner(&self) -> &str {
@@ -1308,6 +1313,12 @@ pub(crate) mod fake {
         let store =
             ObjectStore::with_timeouts(&options, "test", "", credentials(), timeouts).unwrap();
         (store, gets)
+    }
+
+    /// An unsigned GET of `key` in `store`, which the fake answers as it
+    /// would a signed one.
+    pub fn read_url(store: &ObjectStore, key: &str) -> String {
+        format!("{}/{}/{}{key}", store.endpoint, store.bucket, store.prefix)
     }
 
     pub(super) fn credentials() -> Credentials {

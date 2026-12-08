@@ -221,6 +221,11 @@ service NodeService {
   rpc ListTemplates(burrow.api.v1.ListTemplatesRequest) returns (burrow.api.v1.ListTemplatesResponse);
   rpc DeleteTemplate(burrow.api.v1.DeleteTemplateRequest) returns (burrow.api.v1.DeleteTemplateResponse);
 
+  // Copies objects into this node's own prefix through reads the
+  // orchestrator signed, for stored state kept in the layout from before
+  // node prefixes. Removed in the release after this one.
+  rpc CopyIntoPrefix(NodeCopyIntoPrefixRequest) returns (NodeCopyIntoPrefixResponse);
+
   rpc ExposePort(burrow.api.v1.ExposePortRequest) returns (burrow.api.v1.PortMapping);
   rpc ListPorts(NodeSandboxRef) returns (burrow.api.v1.ListPortsResponse);
   rpc ClosePort(burrow.api.v1.ClosePortRequest) returns (burrow.api.v1.ClosePortResponse);
@@ -370,6 +375,20 @@ message NodeListSnapshotsRequest {
 message NodeSandboxRef {
   string sandbox_id = 1;
 }
+
+message NodeCopyIntoPrefixRequest {
+  // Written in any order; the call answers once every one is written.
+  repeated NodeSignedObject objects = 1;
+}
+
+message NodeSignedObject {
+  // The object's key under this node's prefix.
+  string key = 1;
+  // A signed GET of the object where it is now.
+  string url = 2;
+}
+
+message NodeCopyIntoPrefixResponse {}
 
 message NodeStartRequest {
   string sandbox_id = 1;

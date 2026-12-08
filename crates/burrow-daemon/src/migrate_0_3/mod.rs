@@ -4,6 +4,9 @@
 //!   vCPU ceiling; each now records `max_vcpus`.
 //! - [`reseal`]: a snapshot's lone captured memory layer was sealed under
 //!   its source sandbox's key; each is sealed again under the snapshot's.
+//! - [`layout`]: stored state kept at the root of the store's prefix, from
+//!   before node prefixes, is copied into a node's prefix.
 
+pub mod layout;
 pub mod reseal;
 pub mod vcpus;
