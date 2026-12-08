@@ -40,7 +40,7 @@ spec:
           # Pinned, not :latest. A DaemonSet rolls onto every KVM machine at
           # once, so :latest means an unplanned fleet-wide hypervisor upgrade
           # the next time a pod restarts. Set this to the release you mean.
-          image: ghcr.io/pixec/burrow-node:0.2.2
+          image: ghcr.io/pixec/burrow-node:0.4.0
           args:
             - serve
             - --orchestrator
@@ -53,6 +53,11 @@ spec:
             # mesh endpoint. Both are the machine's address under hostNetwork.
             - --advertise
             - $(HOST_IP):7071
+            # /livez and /readyz for the kubelet, which probes the machine's
+            # address under hostNetwork. They answer with check names and
+            # failure reasons only, no data.
+            - --health-listen
+            - $(HOST_IP):7079
             - --mesh-endpoint
             - $(HOST_IP):51820
             # Stable per machine, so a restarted node re-registers as itself and
@@ -148,6 +153,33 @@ spec:
           # Requests are set anyway so the pod is Burstable rather than
           # BestEffort. Evicting the node daemon strands every microVM on the
           # machine: they are not pods, so nothing reschedules them.
+          # Ready once registered with the orchestrator, every sandbox from
+          # before the restart is recovered, KVM and the hypervisor binaries
+          # are usable, the data directory is writable, the object store is
+          # reachable and the CPU baseline is in. A node that is not ready
+          # keeps its sandboxes and is given no new one. Recovery takes
+          # longer the more sandboxes the machine held, so startup allows 30
+          # minutes before the kubelet gives up and restarts the pod.
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: 7079
+            periodSeconds: 10
+            failureThreshold: 180
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 7079
+            periodSeconds: 5
+            failureThreshold: 3
+          # The process alone, never the orchestrator or the store: a
+          # restart suspends and resumes every sandbox on the machine.
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 7079
+            periodSeconds: 10
+            failureThreshold: 6
           resources:
             requests:
               cpu: 200m

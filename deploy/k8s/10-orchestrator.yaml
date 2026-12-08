@@ -68,10 +68,14 @@ spec:
         - name: orchestrator
           # Pinned, not :latest: a redeploy should not silently upgrade the
           # control plane. Set this to the release you mean to run.
-          image: ghcr.io/pixec/burrow-orchestrator:0.2.2
+          image: ghcr.io/pixec/burrow-orchestrator:0.4.0
           args:
             - --listen
             - 0.0.0.0:7070
+            # /livez and /readyz for the kubelet, on the pod's address. They
+            # answer with check names and failure reasons only, no data.
+            - --health-listen
+            - 0.0.0.0:7078
             - --data-dir
             - /var/lib/burrow
             - --secrets-key-file
@@ -142,15 +146,31 @@ spec:
           ports:
             - name: grpc
               containerPort: 7070
+            - name: health
+              containerPort: 7078
+          # Ready once the database answers with every schema migration
+          # applied and the object store is reachable. Leadership does not
+          # count: every replica serves the API.
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: health
+            periodSeconds: 2
+            failureThreshold: 30
           readinessProbe:
-            tcpSocket:
-              port: grpc
+            httpGet:
+              path: /readyz
+              port: health
             periodSeconds: 2
             failureThreshold: 2
+          # The process alone, never the database or the store, so an outage
+          # of either does not restart every replica.
           livenessProbe:
-            tcpSocket:
-              port: grpc
+            httpGet:
+              path: /livez
+              port: health
             periodSeconds: 10
+            failureThreshold: 3
           resources:
             requests:
               cpu: 100m

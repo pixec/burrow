@@ -135,9 +135,21 @@ manifests. To use stores you already run, point those variables at them and
 skip the file. Without any store the exports are dropped, and nothing else is
 affected.
 
-Both manifests pin `ghcr.io/pixec/...:0.2.2`. Change that to the release you
+Both manifests pin `ghcr.io/pixec/...:0.4.0`. Change that to the release you
 want before applying; they are deliberately not `:latest`, so a redeploy is
 never a silent upgrade of the control plane or a fleet-wide hypervisor bump.
+Before changing the pin to a later release, run `burrow upgrade check` and
+change it only once the check reports ready.
+
+Both workloads serve `/livez` and `/readyz` over plain HTTP on
+`--health-listen`: port 7078 on the orchestrator's pod address, and port 7079
+on the machine's address for nodes, which run on the host network. The
+responses carry check names and failure reasons, and no tenant data. A node is
+ready once it is registered, has recovered every sandbox it held, can use KVM
+and its hypervisor binaries, can write its data directory, can reach the object
+store and has its CPU baseline; until then it keeps its sandboxes and is given
+no new one. The node's startup probe allows 30 minutes, since recovery takes
+longer the more sandboxes a machine held.
 
 Templates are built from OCI images, which carry a userland and no kernel, so
 the node supplies one. The node image ships two, pinned by version and

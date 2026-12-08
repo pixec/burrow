@@ -14,7 +14,7 @@ services:
 
   orchestrator2:
     image: debian:bookworm-slim
-    command: /burrow/bin/burrow-orchestrator --data-dir /var/lib/burrow --listen 0.0.0.0:7070 --api-key dev-token --node-token dev-node-token --node-expiry-secs 120 --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000
+    command: /burrow/bin/burrow-orchestrator --data-dir /var/lib/burrow --listen 0.0.0.0:7070 --health-listen 0.0.0.0:7078 --api-key dev-token --node-token dev-node-token --node-expiry-secs 120 --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000
     depends_on:
       postgres:
         condition: service_healthy
@@ -42,11 +42,11 @@ services:
       - orchestrator2
 
   node:
-    command: /burrow/bin/burrowd serve --orchestrator http://lb:7070 --listen 0.0.0.0:7071 --advertise node:7071 --access-listen 0.0.0.0:7073 --access-advertise http://node:7073 --node-id node_local_docker --label rack=a1 --label tier=general --mesh-endpoint node:51820 --node-token dev-node-token --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
+    command: /burrow/bin/burrowd serve --orchestrator http://lb:7070 --listen 0.0.0.0:7071 --health-listen 0.0.0.0:7079 --advertise node:7071 --access-listen 0.0.0.0:7073 --access-advertise http://node:7073 --node-id node_local_docker --label rack=a1 --label tier=general --mesh-endpoint node:51820 --node-token dev-node-token --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
     depends_on:
       - lb
 
   node2:
-    command: /burrow/bin/burrowd serve --orchestrator http://lb:7070 --listen 0.0.0.0:7071 --advertise node2:7071 --access-listen 0.0.0.0:7074 --access-advertise http://node2:7074 --node-id node_local_docker_2 --label rack=b7 --label tier=dedicated --mesh-endpoint node2:51820 --node-token dev-node-token --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node2.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
+    command: /burrow/bin/burrowd serve --orchestrator http://lb:7070 --listen 0.0.0.0:7071 --health-listen 0.0.0.0:7079 --advertise node2:7071 --access-listen 0.0.0.0:7074 --access-advertise http://node2:7074 --node-id node_local_docker_2 --label rack=b7 --label tier=dedicated --mesh-endpoint node2:51820 --node-token dev-node-token --guest-binary /burrow/bin/burrow-guest --insecure-registry test-registry:5000 --jailer /usr/local/bin/jailer --edge-listen 0.0.0.0:7081 --edge-domain node2.sandbox.local --object-store s3://burrow/dev --object-store-endpoint http://objstore:9000 --object-store-key-file /etc/burrow/store.key --hypervisors firecracker,cloud-hypervisor --h264-encoder /burrow/gnu/burrow-h264
     depends_on:
       - lb
