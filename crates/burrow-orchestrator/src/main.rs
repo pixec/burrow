@@ -65,7 +65,7 @@ struct Args {
     /// which every later call presents; this orchestrator signs its calls to
     /// each node with a key derived from that node's credential. Distinct from
     /// --api-key because registration decides where exec and logs are routed.
-    /// Unset falls back to the api key, which the startup warning calls out.
+    /// Unset, no node joins, and only nodes holding a credential register.
     #[arg(long, env = "BURROW_NODE_TOKEN", hide_env_values = true)]
     node_token: Option<String>,
     /// File of accepted node tokens, one per line; `#` comments allowed.
@@ -1575,19 +1575,14 @@ async fn run(args: Args) -> anyhow::Result<()> {
         args.node_token.as_deref(),
         args.node_token_file.as_deref(),
     );
-    let node_auth = if node_tokens.is_empty() {
-        if auth.is_enabled() && !args.is_node_join_disabled {
-            tracing::warn!(
-                "no --node-token configured: node registration accepts the client \
-                 api key, so any API client can register a node and have other tenants' \
-                 sandboxes routed to it. Set --node-token (or BURROW_NODE_TOKEN) and give \
-                 joining nodes the same value."
-            );
-        }
-        auth.clone()
-    } else {
-        burrow_common::auth::TokenAuth::new(node_tokens.clone())
-    };
+    if node_tokens.is_empty() && !args.is_node_join_disabled {
+        tracing::warn!(
+            "no --node-token configured: no node can join, and only nodes holding their own \
+             credential register. Set --node-token (or BURROW_NODE_TOKEN) and give joining \
+             nodes the same value."
+        );
+    }
+    let node_auth = burrow_common::auth::TokenAuth::new(node_tokens.clone());
 
     let mut secrets = None;
     let store: Option<Arc<burrow_store::Store>> = match &args.database_url {
@@ -1763,7 +1758,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     tracing::info!(
         listen = %args.listen,
         authenticated = auth.is_enabled(),
-        separate_node_token = args.node_token.is_some() || args.node_token_file.is_some(),
+        node_token = !node_tokens.is_empty(),
         node_join = !args.is_node_join_disabled,
         node_expiry_secs = args.node_expiry_secs,
         "burrow-orchestrator starting"
@@ -2319,6 +2314,27 @@ mod tests {
         );
         registry.0.node_keys.refresh(&store).await.unwrap();
         assert!(registry.0.node_keys.get("n1").is_some());
+    }
+
+    /// With no node token, no token joins a node, the API key among them.
+    #[tokio::test]
+    async fn no_node_token_admits_no_join() {
+        let (_, store) = registry().await;
+        let mut state = crate::api::tests::state(
+            sandboxes::SandboxRegistry::open(Arc::clone(&store))
+                .await
+                .unwrap(),
+        );
+        state.node_join.token = burrow_common::auth::TokenAuth::disabled();
+        let registry = NodeRegistryService(Arc::new(state));
+        for bearer in ["join", "api-key"] {
+            let refused = registry
+                .register(nodeauth::with_bearer(info("n1"), bearer))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+        }
+        assert!(store.node_credential("n1").await.unwrap().is_none());
     }
 
     /// A registration with the current credential is handed a replacement,

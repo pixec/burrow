@@ -5752,7 +5752,10 @@ pub(crate) mod tests {
             volumes: crate::volumes::VolumeRegistry::default(),
             channels: NodeChannels::default(),
             node_keys: crate::nodeauth::test_keys(),
-            node_join: Default::default(),
+            node_join: crate::nodeauth::Join {
+                token: burrow_common::auth::TokenAuth::new(["join".to_string()]),
+                is_disabled: false,
+            },
             sandbox_lease_secs: 0,
             ips: Default::default(),
             admission: Default::default(),

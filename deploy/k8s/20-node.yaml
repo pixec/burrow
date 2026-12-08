@@ -121,11 +121,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            - name: BURROW_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: burrow-tokens
-                  key: api-key
             - name: BURROW_NODE_TOKEN
               valueFrom:
                 secretKeyRef:

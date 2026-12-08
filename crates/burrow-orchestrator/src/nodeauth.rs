@@ -252,6 +252,12 @@ pub fn admit(join: &Join, metadata: &MetadataMap) -> Result<(), Status> {
              only with its own credential",
         ));
     }
+    if !join.token.is_enabled() {
+        return Err(Status::permission_denied(
+            "this orchestrator has no node token, so no node joins; start it with --node-token \
+             (or BURROW_NODE_TOKEN) and give joining nodes the same value",
+        ));
+    }
     join.token.check(metadata)
 }
 

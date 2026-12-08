@@ -266,19 +266,11 @@ pub struct ServeArgs {
     /// for the life of the node.
     #[arg(long, default_value_t = 7)]
     pub artifact_retention_days: u32,
-    /// Fallback for --node-token, kept so a single-binary dev setup can hand
-    /// one token to everything. Using the tenant api key here lets a leaked
-    /// tenant key join a node to the fleet.
-    #[arg(long, env = "BURROW_API_KEY", hide_env_values = true)]
-    pub api_key: Option<String>,
-    #[arg(long, env = "BURROW_API_KEY_FILE")]
-    pub api_key_file: Option<PathBuf>,
     /// The join token, matching the orchestrator's --node-token.
     ///
     /// Presented only to register while this node holds no credential of its
     /// own. Orchestrator calls to this node are verified with a key derived
-    /// from that credential, never with this token. Keeping it distinct from
-    /// --api-key is what stops a tenant key joining a node.
+    /// from that credential, never with this token.
     #[arg(long, env = "BURROW_NODE_TOKEN", hide_env_values = true)]
     pub node_token: Option<String>,
     #[arg(long, env = "BURROW_NODE_TOKEN_FILE")]
@@ -1958,20 +1950,12 @@ fn endpoint_host(endpoint: &str) -> &str {
     }
 }
 
-/// The token this node presents to the orchestrator: its first node token,
-/// or its first api key where it has none.
-fn cluster_token(args: &ServeArgs) -> Option<String> {
-    let node = burrow_common::auth::load_tokens(
-        args.node_token.as_deref(),
-        args.node_token_file.as_deref(),
-    );
-    let tokens = match node.is_empty() {
-        true => {
-            burrow_common::auth::load_tokens(args.api_key.as_deref(), args.api_key_file.as_deref())
-        }
-        false => node,
-    };
-    tokens.first().cloned()
+/// The join token this node presents until it holds a credential: its
+/// first node token.
+fn join_token(args: &ServeArgs) -> Option<String> {
+    burrow_common::auth::load_tokens(args.node_token.as_deref(), args.node_token_file.as_deref())
+        .into_iter()
+        .next()
 }
 
 /// How this node reaches an https:// orchestrator, set once at startup.
@@ -2152,7 +2136,13 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let node_tls = configure_tls(&args)?;
     let mut node_info = local_node_info(&args)?;
     let credentials =
-        crate::credential::Credentials::load(&args.data_dir, cluster_token(&args), &args.node_id);
+        crate::credential::Credentials::load(&args.data_dir, join_token(&args), &args.node_id);
+    if credentials.bearer().is_none() {
+        anyhow::bail!(
+            "this node holds no credential and has no join token: pass --node-token (or \
+             BURROW_NODE_TOKEN, or BURROW_NODE_TOKEN_FILE) with the orchestrator's node token"
+        );
+    }
     // The id the orchestrator assigned, kept with the credential it issued.
     if node_info.id.is_empty()
         && let Some(id) = credentials.node_id()

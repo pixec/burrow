@@ -37,7 +37,7 @@ exec env RUST_LOG="${RUST_LOG:-info}" \
   --listen 127.0.0.1:7171 --advertise host.lima.internal:7171 \
   --access-listen 127.0.0.1:7173 --access-advertise http://host.lima.internal:7173 \
   --node-id node_mac --label os=macos \
-  --api-key dev-token --node-token dev-node-token \
+  --node-token dev-node-token \
   --guest-binary "$guest" \
   --mesh-endpoint host.lima.internal:51820 --mesh-listen-address 127.0.0.1 \
   --data-dir "$data" --hypervisors vz \
