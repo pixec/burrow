@@ -1,6 +1,9 @@
 //! The snapshots 0.3 took, whose lone captured memory layer may still be
 //! sealed under their source sandbox's key. Removed in the release after
 //! this one.
+//!
+//! Also the stored state kept in the layout from before node prefixes,
+//! recorded under the node it moves to.
 
 use super::{Db, Result, Store};
 
@@ -54,6 +57,24 @@ impl Store {
             .map(drop))?;
         Ok(())
     }
+
+    /// Records `node_id` as the node whose prefix holds `kind` `id`'s stored
+    /// state, where no row names one yet. False when one does.
+    pub async fn move_stored(&self, kind: &str, id: &str, node_id: &str) -> Result<bool> {
+        let done = on_pool!(self, pool => sqlx::query(
+            "INSERT INTO stored_on (kind, id, node_id, record) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (kind, id) DO UPDATE SET node_id=excluded.node_id
+             WHERE stored_on.node_id=''",
+        )
+        .bind(kind)
+        .bind(id)
+        .bind(node_id)
+        .bind(Vec::<u8>::new())
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected()))?;
+        Ok(done == 1)
+    }
 }
 
 #[cfg(test)]
@@ -86,5 +107,25 @@ mod tests {
         assert!(store.snapshots_from_0_3().await.unwrap()[0].is_resealed);
         store.remove_snapshot("snap_old").await.unwrap();
         assert!(store.snapshots_from_0_3().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stored_state_moves_only_where_no_node_is_recorded() {
+        let store = Store::open_in_memory().await.unwrap();
+        store
+            .record_stored("snapshot", "s1", "", b"rec")
+            .await
+            .unwrap();
+        assert!(store.move_stored("snapshot", "s1", "n1").await.unwrap());
+        assert!(!store.move_stored("snapshot", "s1", "n2").await.unwrap());
+        assert_eq!(
+            store.stored_records("snapshot").await.unwrap(),
+            [("s1".to_string(), "n1".to_string(), b"rec".to_vec())]
+        );
+        assert!(store.move_stored("sandbox", "sbx", "n1").await.unwrap());
+        assert_eq!(
+            store.stored_on("sandbox", "sbx").await.unwrap().as_deref(),
+            Some("n1")
+        );
     }
 }

@@ -1242,3 +1242,32 @@ async fn snapshots_from_0_3_list_and_mark_on_postgres() {
     store.remove_snapshot(&new).await.unwrap();
     assert!(listed().await.is_empty());
 }
+
+#[tokio::test]
+#[ignore]
+async fn stored_state_moves_once_on_postgres() {
+    let url = std::env::var("BURROW_TEST_DATABASE_URL").unwrap();
+    let store = Store::connect_postgres(&url).await.unwrap();
+    let id = format!("moved{}", std::process::id());
+    store
+        .record_stored("snapshot", &id, "", b"rec")
+        .await
+        .unwrap();
+    assert!(store.move_stored("snapshot", &id, "n1").await.unwrap());
+    assert!(!store.move_stored("snapshot", &id, "n2").await.unwrap());
+    assert!(store.stored_records("snapshot").await.unwrap().contains(&(
+        id.clone(),
+        "n1".to_string(),
+        b"rec".to_vec()
+    )));
+    let sandbox = format!("{id}_sbx");
+    assert!(store.move_stored("sandbox", &sandbox, "n1").await.unwrap());
+    assert_eq!(
+        store
+            .stored_on("sandbox", &sandbox)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("n1")
+    );
+}
