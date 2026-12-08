@@ -341,20 +341,6 @@ impl FleetStore {
         Ok(())
     }
 
-    /// The builds under `root`, as digests.
-    pub async fn builds_under(&self, root: &str) -> Result<Vec<String>, Status> {
-        let prefix = format!("{root}{BUILDS}");
-        Ok(self
-            .list_aged(&prefix)
-            .await?
-            .into_iter()
-            .filter_map(|(key, _)| {
-                let hex = key.strip_prefix(&prefix)?.strip_suffix(".json")?;
-                burrow_common::build::Digest::parse(hex).map(|digest| digest.to_string())
-            })
-            .collect())
-    }
-
     /// The builds `shared/` has held for longer than `grace`.
     pub async fn stored_builds(&self, grace: Duration) -> Result<Vec<String>, Status> {
         let cutoff = std::time::SystemTime::now() - grace;

@@ -1362,8 +1362,8 @@ impl Store {
         self.insert_volume_of(name, node_id, "", at_ms).await
     }
 
-    /// The node a snapshot was taken on, empty when its row predates the
-    /// record, `None` when there is no row.
+    /// The node a snapshot was taken on, empty when its row names none,
+    /// `None` when there is no row.
     pub async fn snapshot_node(&self, id: &str) -> Result<Option<String>> {
         self.named_node("snapshots", "id", id).await
     }
