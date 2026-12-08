@@ -380,6 +380,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "hex",
+ "http",
  "jsonwebtoken",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -394,6 +395,7 @@ dependencies = [
  "time",
  "tokio",
  "tonic",
+ "tower",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",

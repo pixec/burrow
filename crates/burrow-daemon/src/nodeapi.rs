@@ -562,9 +562,9 @@ impl NodeService for NodeApi {
         req: Request<nodepb::NodeCreateRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         self.sandboxes.admit()?;
-        // Joins the orchestrator's trace rather than starting a new one, so the
-        // node's share of a create is visible against the request that caused it.
-        burrow_common::telemetry::propagation::adopt(req.metadata());
+        // The server's TraceContextLayer has already made this request's trace
+        // context current, so this span is the orchestrator's child and the
+        // node's share of a create shows against the request that caused it.
         let req = req.into_inner();
         tracing::Span::current().record("sandbox_id", req.sandbox_id.as_str());
         tracing::Span::current().record("template", req.template.as_str());
@@ -738,7 +738,6 @@ impl NodeService for NodeApi {
         req: Request<nodepb::NodeCreateSnapshotRequest>,
     ) -> Result<Response<common::Snapshot>, Status> {
         self.sandboxes.admit()?;
-        burrow_common::telemetry::propagation::adopt(req.metadata());
         let req = req.into_inner();
         if req.snapshot_id.is_empty() {
             return Err(Status::invalid_argument("snapshot_id is required"));
@@ -1340,7 +1339,6 @@ impl NodeService for NodeApi {
         req: Request<nodepb::NodeForkRequest>,
     ) -> Result<Response<common::Sandbox>, Status> {
         self.sandboxes.admit()?;
-        burrow_common::telemetry::propagation::adopt(req.metadata());
         let req = req.into_inner();
         if req.sandbox_id.is_empty() {
             return Err(Status::invalid_argument("sandbox_id is required"));

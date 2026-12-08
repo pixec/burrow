@@ -1815,6 +1815,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         server = server.tls_config(tls).context("--tls-cert/--tls-key")?;
     }
     server
+        .layer(burrow_common::telemetry::propagation::TraceContextLayer)
         .add_service(tonic::service::interceptor::InterceptedService::new(
             BurrowServer::new(api::ApiService(state.clone()))
                 .max_decoding_message_size(burrow_proto::MAX_MESSAGE_BYTES)
