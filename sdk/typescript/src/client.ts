@@ -12,6 +12,9 @@ import {
 } from "./template.js";
 import { Transport, type ConnectionOptions, type TransportOptions } from "./transport.js";
 import type {
+  ClusterStatus,
+  Migration,
+  UpgradeCheck,
   AuditEvent,
   AuditQuery,
   CallOptions,
@@ -792,8 +795,69 @@ export class Burrow {
         maxSandboxesByHypervisor: Object.fromEntries(
           Object.entries(n.info?.maxSandboxesByHypervisor ?? {}).map(([k, v]) => [k, Number(v)]),
         ),
+        ready: Boolean(n.isReady),
+        notReadyReasons: (n.status?.readiness ?? [])
+          .filter((c: any) => !c.isPassing)
+          .map((c: any) => `${c.name ?? ""}: ${c.reason ?? ""}`),
+        version: n.info?.version ?? "",
       };
     });
+  }
+
+  /** Each node's version, readiness and migration passes, and the orchestrator replicas' versions. */
+  async clusterStatus(options: CallOptions = {}): Promise<ClusterStatus> {
+    const res = await this.transport.unary<any, any>(
+      "GetClusterStatus",
+      {},
+      options.timeoutMs,
+      options.signal,
+    );
+    return {
+      version: res.version ?? "",
+      nodes: (res.nodes ?? []).map((n: any) => ({
+        id: n.id ?? "",
+        version: n.version ?? "",
+        healthy: Boolean(n.isHealthy),
+        ready: Boolean(n.isReady),
+        draining: Boolean(n.isDraining),
+        readiness: (n.readiness ?? []).map((c: any) => ({
+          name: c.name ?? "",
+          passing: Boolean(c.isPassing),
+          reason: c.reason ?? "",
+        })),
+        migrations: (n.migrations ?? []).map(toMigration),
+        lastHeartbeatAt: dateOrNull(n.lastHeartbeatAtUnixMs),
+      })),
+      replicas: (res.replicas ?? []).map((r: any) => ({
+        id: r.id ?? "",
+        address: r.address ?? "",
+        version: r.version ?? "",
+        leader: Boolean(r.isLeader),
+        answering: Boolean(r.isSelf),
+        lastSeenAt: dateOrNull(r.lastSeenAtUnixMs),
+      })),
+      migrations: (res.migrations ?? []).map(toMigration),
+      migrated: Boolean(res.isMigrated),
+    };
+  }
+
+  /** Whether the cluster can move to the next release, and what stands in the way when it cannot. */
+  async upgradeCheck(options: CallOptions = {}): Promise<UpgradeCheck> {
+    const res = await this.transport.unary<any, any>(
+      "UpgradeCheck",
+      {},
+      options.timeoutMs,
+      options.signal,
+    );
+    return {
+      ready: Boolean(res.isReady),
+      version: res.version ?? "",
+      blockers: (res.blockers ?? []).map((b: any) => ({
+        subject: b.subject ?? "",
+        problem: b.problem ?? "",
+        action: b.action ?? "",
+      })),
+    };
   }
 
   close(): void {
@@ -803,4 +867,14 @@ export class Burrow {
   [Symbol.dispose](): void {
     this.close();
   }
+}
+
+function toMigration(m: any): Migration {
+  return {
+    name: m.name ?? "",
+    scope: m.scope ?? "",
+    remaining: Number(m.remaining ?? 0),
+    done: Boolean(m.isDone),
+    detail: m.detail ?? "",
+  };
 }

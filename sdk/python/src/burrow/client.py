@@ -17,6 +17,13 @@ from .sandbox import Sandbox, _state_of, _to_kit_spec, _to_sandbox_info
 from .snapshot import Snapshot
 from .template import BuildLogEvent, TemplateBuilder, build_template, to_template_info
 from .types import (
+    ClusterNode,
+    ClusterStatus,
+    Migration,
+    OrchestratorReplica,
+    ReadinessCheck,
+    UpgradeBlocker,
+    UpgradeCheck,
     AuditEvent,
     BuiltTemplate,
     DiskCapacity,
@@ -805,9 +812,64 @@ class Burrow:
                 lease_required=n.info.is_lease_required,
                 max_sandboxes=n.info.max_sandboxes,
                 max_sandboxes_by_hypervisor=dict(n.info.max_sandboxes_by_hypervisor),
+                ready=n.is_ready,
+                not_ready_reasons=[
+                    f"{c.name}: {c.reason}" for c in n.status.readiness if not c.is_passing
+                ],
+                version=n.info.version,
             )
             for n in res.nodes
         ]
+
+    def cluster_status(self) -> ClusterStatus:
+        """Each node's version, readiness and migration passes, and the
+        orchestrator replicas' versions."""
+        res = self._transport.unary("GetClusterStatus", api_pb2.GetClusterStatusRequest())
+        return ClusterStatus(
+            version=res.version,
+            nodes=[
+                ClusterNode(
+                    id=n.id,
+                    version=n.version,
+                    healthy=n.is_healthy,
+                    ready=n.is_ready,
+                    draining=n.is_draining,
+                    readiness=[
+                        ReadinessCheck(name=c.name, passing=c.is_passing, reason=c.reason)
+                        for c in n.readiness
+                    ],
+                    migrations=[_migration(m) for m in n.migrations],
+                    last_heartbeat_at=at_or_none(n.last_heartbeat_at_unix_ms),
+                )
+                for n in res.nodes
+            ],
+            replicas=[
+                OrchestratorReplica(
+                    id=r.id,
+                    address=r.address,
+                    version=r.version,
+                    leader=r.is_leader,
+                    answering=r.is_self,
+                    last_seen_at=at_or_none(r.last_seen_at_unix_ms),
+                )
+                for r in res.replicas
+            ],
+            migrations=[_migration(m) for m in res.migrations],
+            migrated=res.is_migrated,
+        )
+
+    def upgrade_check(self) -> UpgradeCheck:
+        """Whether the cluster can move to the next release, and what stands
+        in the way when it cannot."""
+        res = self._transport.unary("UpgradeCheck", api_pb2.UpgradeCheckRequest())
+        return UpgradeCheck(
+            ready=res.is_ready,
+            version=res.version,
+            blockers=[
+                UpgradeBlocker(subject=b.subject, problem=b.problem, action=b.action)
+                for b in res.blockers
+            ],
+        )
 
     def close(self) -> None:
         self._transport.close()
@@ -817,3 +879,9 @@ class Burrow:
 
     def __exit__(self, *exc: Any) -> None:
         self.close()
+
+
+def _migration(m: Any) -> Migration:
+    return Migration(
+        name=m.name, scope=m.scope, remaining=m.remaining, done=m.is_done, detail=m.detail
+    )

@@ -65,3 +65,81 @@ def test_a_node_reports_nested_virtualization():
     nested, plain = burrow.nodes()
     assert nested.nested_virt_supported
     assert not plain.nested_virt_supported
+
+
+def test_a_node_reports_its_readiness_and_version():
+    burrow = Burrow(endpoint="localhost:1")
+    burrow.close()
+    burrow._transport = _Unary(
+        api_pb2.ListNodesResponse(
+            nodes=[
+                api_pb2.Node(
+                    info=common_pb2.NodeInfo(id="n1", version="0.4.0"),
+                    status=common_pb2.NodeStatus(
+                        readiness=[
+                            common_pb2.ReadinessCheck(
+                                name="recovery", reason="12 sandboxes left"
+                            )
+                        ]
+                    ),
+                    is_healthy=True,
+                )
+            ]
+        )
+    )
+    [node] = burrow.nodes()
+    assert not node.ready
+    assert node.not_ready_reasons == ["recovery: 12 sandboxes left"]
+    assert node.version == "0.4.0"
+
+
+def test_cluster_status_and_upgrade_check():
+    burrow = Burrow(endpoint="localhost:1")
+    burrow.close()
+    burrow._transport = _Unary(
+        api_pb2.ClusterStatus(
+            version="0.4.0",
+            nodes=[
+                api_pb2.ClusterNode(
+                    id="n1",
+                    version="0.4.0",
+                    is_healthy=True,
+                    is_ready=True,
+                    migrations=[
+                        common_pb2.Migration(
+                            name="reseal-0.3-snapshots",
+                            scope="node",
+                            remaining=2,
+                            detail="2 snapshots left to reseal",
+                        )
+                    ],
+                )
+            ],
+            replicas=[
+                api_pb2.OrchestratorReplica(
+                    id="r1", version="0.4.0", is_leader=True, is_self=True
+                )
+            ],
+        )
+    )
+    status = burrow.cluster_status()
+    assert status.nodes[0].migrations[0].remaining == 2
+    assert not status.nodes[0].migrations[0].done
+    assert status.replicas[0].leader and status.replicas[0].answering
+    assert not status.migrated
+
+    burrow._transport = _Unary(
+        api_pb2.UpgradeCheckResponse(
+            version="0.4.0",
+            blockers=[
+                api_pb2.UpgradeBlocker(
+                    subject="node-3",
+                    problem="reseal-0.3-snapshots: 2 snapshots left to reseal",
+                    action="keep node-3 running until the pass is done",
+                )
+            ],
+        )
+    )
+    check = burrow.upgrade_check()
+    assert not check.ready
+    assert check.blockers[0].subject == "node-3"

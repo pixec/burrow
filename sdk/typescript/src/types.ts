@@ -1482,6 +1482,74 @@ export interface NodeInfo {
   maxSandboxes: number;
   /** Each hypervisor's cap. A Mac caps `vz` at 2. */
   maxSandboxesByHypervisor: Record<string, number>;
+  /** Healthy and passing every readiness check; only a ready node is given new sandboxes. */
+  ready: boolean;
+  /** Each failing readiness check, as `name: reason`. */
+  notReadyReasons: string[];
+  /** The Burrow release the node runs. */
+  version: string;
+}
+
+/** One check of whether a process can take new work. */
+export interface ReadinessCheck {
+  name: string;
+  passing: boolean;
+  /** Why it fails; empty when it passes. */
+  reason: string;
+}
+
+/** A one-time pass moving state into this release's format or layout. */
+export interface Migration {
+  name: string;
+  /** `node` or `orchestrator`. */
+  scope: string;
+  remaining: number;
+  done: boolean;
+  detail: string;
+}
+
+export interface ClusterNode {
+  id: string;
+  version: string;
+  healthy: boolean;
+  ready: boolean;
+  draining: boolean;
+  readiness: ReadinessCheck[];
+  migrations: Migration[];
+  lastHeartbeatAt: Date | null;
+}
+
+export interface OrchestratorReplica {
+  id: string;
+  address: string;
+  version: string;
+  leader: boolean;
+  /** The replica that answered. */
+  answering: boolean;
+  lastSeenAt: Date | null;
+}
+
+export interface ClusterStatus {
+  version: string;
+  nodes: ClusterNode[];
+  replicas: OrchestratorReplica[];
+  /** The passes the orchestrator runs over the fleet's stored state. */
+  migrations: Migration[];
+  /** Every pass on every node and on the orchestrator is done. */
+  migrated: boolean;
+}
+
+export interface UpgradeBlocker {
+  subject: string;
+  problem: string;
+  action: string;
+}
+
+/** Whether the cluster can move to the next release. */
+export interface UpgradeCheck {
+  ready: boolean;
+  version: string;
+  blockers: UpgradeBlocker[];
 }
 
 /** Slots in use against one cap on a node. */

@@ -734,6 +734,82 @@ class NodeInfo:
     # hypervisor's cap. A Mac caps "vz" at 2.
     max_sandboxes: int = 0
     max_sandboxes_by_hypervisor: Dict[str, int] = field(default_factory=dict)
+    # Healthy and passing every readiness check; only a ready node is given
+    # new sandboxes. `not_ready_reasons` names each failing check.
+    ready: bool = False
+    not_ready_reasons: List[str] = field(default_factory=list)
+    # The Burrow release the node runs.
+    version: str = ""
+
+
+@dataclass
+class ReadinessCheck:
+    name: str
+    passing: bool
+    # Why it fails; empty when it passes.
+    reason: str = ""
+
+
+@dataclass
+class Migration:
+    """A one-time pass moving state into this release's format or layout."""
+
+    name: str
+    # "node" or "orchestrator".
+    scope: str
+    remaining: int
+    done: bool
+    detail: str = ""
+
+
+@dataclass
+class ClusterNode:
+    id: str
+    version: str
+    healthy: bool
+    ready: bool
+    draining: bool = False
+    readiness: List[ReadinessCheck] = field(default_factory=list)
+    migrations: List[Migration] = field(default_factory=list)
+    last_heartbeat_at: Optional[datetime] = None
+
+
+@dataclass
+class OrchestratorReplica:
+    id: str
+    address: str
+    version: str
+    leader: bool = False
+    # The replica that answered.
+    answering: bool = False
+    last_seen_at: Optional[datetime] = None
+
+
+@dataclass
+class ClusterStatus:
+    version: str
+    nodes: List[ClusterNode] = field(default_factory=list)
+    replicas: List[OrchestratorReplica] = field(default_factory=list)
+    # The passes the orchestrator runs over the fleet's stored state.
+    migrations: List[Migration] = field(default_factory=list)
+    # Every pass on every node and on the orchestrator is done.
+    migrated: bool = False
+
+
+@dataclass
+class UpgradeBlocker:
+    subject: str
+    problem: str
+    action: str
+
+
+@dataclass
+class UpgradeCheck:
+    """Whether the cluster can move to the next release."""
+
+    ready: bool
+    version: str
+    blockers: List[UpgradeBlocker] = field(default_factory=list)
 
 
 @dataclass
