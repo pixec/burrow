@@ -243,6 +243,15 @@ fn is_loopback(host: &str) -> bool {
 enum Command {
     /// Check orchestrator health.
     Health,
+    /// The cluster at a glance: each node's version, readiness and
+    /// migration passes, and the orchestrator replicas' versions.
+    Status {
+        #[arg(long = "json")]
+        is_json_requested: bool,
+    },
+    /// Checks before an upgrade.
+    #[command(subcommand)]
+    Upgrade(UpgradeCommand),
     /// Node operations.
     #[command(subcommand)]
     Nodes(NodesCommand),
@@ -2797,6 +2806,19 @@ enum NodesCommand {
     },
     /// Resume placing sandboxes on a node.
     Undrain { node_id: String },
+    /// Wait until nodes are ready for new sandboxes: registered, recovered
+    /// and passing every readiness check. Exits non-zero at the timeout,
+    /// naming each node still not ready and why.
+    Wait {
+        #[arg(required = true)]
+        node_ids: Vec<String>,
+        /// Wait for readiness, the only condition there is.
+        #[arg(long = "ready", required = true)]
+        is_ready_wanted: bool,
+        /// Seconds to wait before giving up.
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
     /// Revoke a node's own credential. It is refused until it joins again
     /// with the join token, which `burrow-orchestrator --no-node-join`
     /// refuses. Operators only.
@@ -2804,6 +2826,17 @@ enum NodesCommand {
     /// Show or recompute the CPU baselines new guests boot under.
     #[command(subcommand)]
     Baseline(BaselineCommand),
+}
+
+#[derive(Subcommand)]
+enum UpgradeCommand {
+    /// Whether the cluster can move to the next release: every node and
+    /// replica runs this one and every one-time migration pass is done.
+    /// Lists what stands in the way otherwise, and exits non-zero.
+    Check {
+        #[arg(long = "json")]
+        is_json_requested: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2898,6 +2931,32 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Nodes(NodesCommand::Ls { is_json_requested }) => {
             list_nodes(&mut client, is_json_requested).await?
+        }
+        Command::Nodes(NodesCommand::Wait {
+            node_ids, timeout, ..
+        }) => wait_for_nodes(&mut client, &node_ids, timeout).await?,
+        Command::Status { is_json_requested } => {
+            let status = client
+                .get_cluster_status(api::GetClusterStatusRequest {})
+                .await?
+                .into_inner();
+            match is_json_requested {
+                true => println!("{}", cluster_status_json(&status)),
+                false => print!("{}", cluster_status_text(&status)),
+            }
+        }
+        Command::Upgrade(UpgradeCommand::Check { is_json_requested }) => {
+            let check = client
+                .upgrade_check(api::UpgradeCheckRequest {})
+                .await?
+                .into_inner();
+            match is_json_requested {
+                true => println!("{}", upgrade_check_json(&check)),
+                false => print!("{}", upgrade_check_text(&check)),
+            }
+            if !check.is_ready {
+                std::process::exit(1);
+            }
         }
         Command::Nodes(NodesCommand::Kernels) => list_kernels(&mut client).await?,
         Command::Nodes(NodesCommand::Drain {
@@ -5742,6 +5801,8 @@ fn node_state(node: &api::Node) -> &'static str {
     let status = node.status.clone().unwrap_or_default();
     if !node.is_healthy {
         "stale"
+    } else if !node.is_ready {
+        "not-ready"
     } else if status.is_draining {
         "draining"
     } else if status.is_disk_low {
@@ -5751,6 +5812,264 @@ fn node_state(node: &api::Node) -> &'static str {
     } else {
         "ready"
     }
+}
+
+/// Why a node is not ready, as one line: its failing checks, or that it
+/// has stopped heartbeating.
+fn not_ready_reason(node: &api::Node) -> String {
+    if !node.is_healthy {
+        return "not heartbeating".into();
+    }
+    readiness_failures(
+        &node
+            .status
+            .as_ref()
+            .map(|status| status.readiness.clone())
+            .unwrap_or_default(),
+    )
+}
+
+fn readiness_failures(checks: &[common::ReadinessCheck]) -> String {
+    checks
+        .iter()
+        .filter(|check| !check.is_passing)
+        .map(|check| format!("{}: {}", check.name, check.reason))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `nodes wait --ready`: polls until every named node is ready, or the
+/// timeout passes.
+async fn wait_for_nodes(
+    client: &mut Client,
+    node_ids: &[String],
+    timeout_secs: u64,
+) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        let nodes = client
+            .list_nodes(api::ListNodesRequest {})
+            .await?
+            .into_inner()
+            .nodes;
+        let waiting = waiting_for(&nodes, node_ids);
+        if waiting.is_empty() {
+            println!("ready: {}", node_ids.join(", "));
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "not ready after {timeout_secs}s: {}",
+                waiting
+                    .iter()
+                    .map(|(id, why)| format!("{id} ({why})"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// The named nodes that are not ready, each with why.
+fn waiting_for(nodes: &[api::Node], node_ids: &[String]) -> Vec<(String, String)> {
+    node_ids
+        .iter()
+        .filter_map(|id| {
+            let node = nodes
+                .iter()
+                .find(|node| node.info.as_ref().is_some_and(|info| info.id == *id));
+            match node {
+                None => Some((id.clone(), "not registered".into())),
+                Some(node) if node.is_ready => None,
+                Some(node) => Some((id.clone(), not_ready_reason(node))),
+            }
+        })
+        .collect()
+}
+
+/// A migration pass as `name: detail`.
+fn migration_line(migration: &common::Migration) -> String {
+    format!("{}: {}", migration.name, migration.detail)
+}
+
+/// `status`: the replicas, the nodes and the migration passes.
+fn cluster_status_text(status: &api::ClusterStatus) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "orchestrator {}", status.version);
+    if !status.replicas.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{:<40} {:<22} {:<12} ROLE",
+            "REPLICA", "ADDRESS", "VERSION"
+        );
+        for replica in &status.replicas {
+            let role = match (replica.is_leader, replica.is_self) {
+                (true, true) => "leader, answering",
+                (true, false) => "leader",
+                (false, true) => "answering",
+                (false, false) => "",
+            };
+            let address = match replica.address.as_str() {
+                "" => "-",
+                address => address,
+            };
+            let _ = writeln!(
+                out,
+                "{:<40} {:<22} {:<12} {role}",
+                replica.id, address, replica.version
+            );
+        }
+    }
+    let _ = writeln!(out);
+    if status.nodes.is_empty() {
+        let _ = writeln!(out, "no nodes registered");
+    } else {
+        let _ = writeln!(
+            out,
+            "{:<38} {:<12} {:<9} MIGRATIONS",
+            "NODE", "VERSION", "READY"
+        );
+        for node in &status.nodes {
+            let ready = match (node.is_healthy, node.is_ready) {
+                (false, _) => "offline",
+                (true, true) => "yes",
+                (true, false) => "no",
+            };
+            let migrations = node
+                .migrations
+                .iter()
+                .map(migration_line)
+                .collect::<Vec<_>>()
+                .join("; ");
+            let _ = writeln!(
+                out,
+                "{:<38} {:<12} {:<9} {}",
+                node.id,
+                node.version,
+                ready,
+                if migrations.is_empty() {
+                    "-"
+                } else {
+                    &migrations
+                }
+            );
+            if node.is_healthy && !node.is_ready {
+                let _ = writeln!(out, "  not ready: {}", readiness_failures(&node.readiness));
+            }
+        }
+    }
+    let _ = writeln!(out);
+    for migration in &status.migrations {
+        let _ = writeln!(out, "orchestrator migration {}", migration_line(migration));
+    }
+    let _ = writeln!(
+        out,
+        "migrations: {}",
+        match status.is_migrated {
+            true => "done",
+            false => "in progress; `burrow upgrade check` lists what is left",
+        }
+    );
+    out
+}
+
+fn readiness_json(checks: &[common::ReadinessCheck]) -> serde_json::Value {
+    checks
+        .iter()
+        .map(|check| {
+            serde_json::json!({
+                "name": check.name,
+                "passing": check.is_passing,
+                "reason": check.reason,
+            })
+        })
+        .collect()
+}
+
+fn migrations_json(migrations: &[common::Migration]) -> serde_json::Value {
+    migrations
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "name": m.name,
+                "scope": m.scope,
+                "remaining": m.remaining,
+                "done": m.is_done,
+                "detail": m.detail,
+            })
+        })
+        .collect()
+}
+
+fn cluster_status_json(status: &api::ClusterStatus) -> String {
+    let value = serde_json::json!({
+        "version": status.version,
+        "migrated": status.is_migrated,
+        "migrations": migrations_json(&status.migrations),
+        "replicas": status.replicas.iter().map(|r| serde_json::json!({
+            "id": r.id,
+            "address": r.address,
+            "version": r.version,
+            "leader": r.is_leader,
+            "answering": r.is_self,
+            "last_seen_at": rfc3339_from_unix_ms(r.last_seen_at_unix_ms),
+        })).collect::<Vec<_>>(),
+        "nodes": status.nodes.iter().map(|n| serde_json::json!({
+            "id": n.id,
+            "version": n.version,
+            "healthy": n.is_healthy,
+            "ready": n.is_ready,
+            "draining": n.is_draining,
+            "readiness": readiness_json(&n.readiness),
+            "migrations": migrations_json(&n.migrations),
+            "last_heartbeat_at": rfc3339_from_unix_ms(n.last_heartbeat_at_unix_ms),
+        })).collect::<Vec<_>>(),
+    });
+    serde_json::to_string_pretty(&value).expect("a value renders")
+}
+
+/// `upgrade check`: a tick, or each blocker with what to do about it.
+fn upgrade_check_text(check: &api::UpgradeCheckResponse) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if check.is_ready {
+        let _ = writeln!(
+            out,
+            "✓ ready: the cluster runs {} everywhere and every migration is done; it can move to the next release",
+            check.version
+        );
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "✗ not ready to move past {}: {} to resolve",
+        check.version,
+        match check.blockers.len() {
+            1 => "1 blocker".to_string(),
+            n => format!("{n} blockers"),
+        }
+    );
+    for blocker in &check.blockers {
+        let _ = writeln!(out, "  - {} {}", blocker.subject, blocker.problem);
+        let _ = writeln!(out, "    {}", blocker.action);
+    }
+    out
+}
+
+fn upgrade_check_json(check: &api::UpgradeCheckResponse) -> String {
+    let value = serde_json::json!({
+        "ready": check.is_ready,
+        "version": check.version,
+        "blockers": check.blockers.iter().map(|b| serde_json::json!({
+            "subject": b.subject,
+            "problem": b.problem,
+            "action": b.action,
+        })).collect::<Vec<_>>(),
+    });
+    serde_json::to_string_pretty(&value).expect("a value renders")
 }
 
 /// `node ls`'s NESTED column: whether the node can give a sandbox its own
@@ -7821,6 +8140,12 @@ fn nodes_json(nodes: &[api::Node]) -> String {
                 "address": info.address,
                 "hostname": info.hostname,
                 "state": node_state(node),
+                "version": info.version,
+                "ready": node.is_ready,
+                "not_ready_reason": match node.is_ready {
+                    true => serde_json::Value::Null,
+                    false => not_ready_reason(node).into(),
+                },
                 "arch": info.arch,
                 "total_vcpus": info.total_vcpus,
                 "cpu_overcommit": if info.cpu_overcommit > 0.0 { info.cpu_overcommit } else { 1.0 },
@@ -8227,6 +8552,64 @@ mod tests {
              50.0%   1.5 KiB/s / 0 B/s   0 B/s / 2.0 KiB/s"
         );
         assert_eq!(lines[0].find("NAME"), lines[1].find("ch1"));
+    }
+
+    /// A node failing a readiness check is waited for, with why; one not
+    /// listed at all is not registered.
+    #[test]
+    fn waiting_names_each_node_not_ready_and_why() {
+        use burrow_proto::common::v1::{NodeStatus, ReadinessCheck};
+        let recovering = api::Node {
+            is_ready: false,
+            ..node(
+                "node-b",
+                NodeStatus {
+                    readiness: vec![ReadinessCheck {
+                        name: "recovery".into(),
+                        is_passing: false,
+                        reason: "12 sandboxes left".into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+        };
+        let nodes = [node("node-a", NodeStatus::default()), recovering];
+        assert_eq!(node_state(&nodes[1]), "not-ready");
+        let ids = ["node-a", "node-b", "node-c"].map(String::from);
+        assert_eq!(
+            waiting_for(&nodes, &ids),
+            [
+                ("node-b".into(), "recovery: 12 sandboxes left".into()),
+                ("node-c".into(), "not registered".into()),
+            ]
+        );
+        assert!(waiting_for(&nodes, &ids[..1]).is_empty());
+    }
+
+    #[test]
+    fn the_upgrade_check_prints_a_tick_or_each_blocker_with_its_action() {
+        let ready = api::UpgradeCheckResponse {
+            is_ready: true,
+            version: "0.4.0".into(),
+            blockers: vec![],
+        };
+        assert!(upgrade_check_text(&ready).starts_with("✓ ready"));
+        let blocked = api::UpgradeCheckResponse {
+            is_ready: false,
+            version: "0.4.0".into(),
+            blockers: vec![api::UpgradeBlocker {
+                subject: "node-3".into(),
+                problem: "reseal-0.3-snapshots: 2 snapshots left to reseal".into(),
+                action: "keep node-3 running until the pass is done; a restart runs it again"
+                    .into(),
+            }],
+        };
+        assert_eq!(
+            upgrade_check_text(&blocked),
+            "✗ not ready to move past 0.4.0: 1 blocker to resolve\n  - node-3 \
+             reseal-0.3-snapshots: 2 snapshots left to reseal\n    keep node-3 running until \
+             the pass is done; a restart runs it again\n"
+        );
     }
 
     fn node(id: &str, status: burrow_proto::common::v1::NodeStatus) -> api::Node {
