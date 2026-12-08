@@ -14,15 +14,88 @@
 //! finish.
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use burrow_common::datakey::{self, Kind};
+use burrow_proto::common::v1 as common;
 use tonic::Status;
 
 use crate::snapshot::SnapshotStore;
 
 const UPLOAD_OWED: &str = "resealed-upload-owed";
+pub const NAME: &str = "reseal-0.3-snapshots";
 
 static RESEALING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static PASS: Mutex<Pass> = Mutex::new(Pass::NotRun);
+
+/// How far this process's pass has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    NotRun,
+    Running {
+        left: usize,
+    },
+    /// `remaining` is what the orchestrator last said this node holds that
+    /// is not yet resealed, `None` before it has said.
+    Finished {
+        failed: usize,
+        remaining: Option<u64>,
+    },
+}
+
+/// The pass as the node reports it.
+pub fn status() -> common::Migration {
+    migration(*PASS.lock().unwrap())
+}
+
+fn migration(pass: Pass) -> common::Migration {
+    let plural = |n: u64| if n == 1 { "snapshot" } else { "snapshots" };
+    let (remaining, is_done, detail) = match pass {
+        Pass::NotRun => (
+            0,
+            false,
+            "not run yet: it runs once the node registers".to_string(),
+        ),
+        Pass::Running { left } => (
+            left as u64,
+            false,
+            format!("{left} {} left to check", plural(left as u64)),
+        ),
+        Pass::Finished { failed, .. } if failed > 0 => (
+            failed as u64,
+            false,
+            format!(
+                "{failed} {} could not be resealed; they are tried again on the next start",
+                plural(failed as u64)
+            ),
+        ),
+        Pass::Finished {
+            remaining: None, ..
+        } => (
+            0,
+            false,
+            "run; the orchestrator has not confirmed it yet".to_string(),
+        ),
+        Pass::Finished {
+            remaining: Some(0), ..
+        } => (0, true, "done".to_string()),
+        Pass::Finished {
+            remaining: Some(left),
+            ..
+        } => (
+            left,
+            false,
+            format!("{left} {} left to reseal", plural(left)),
+        ),
+    };
+    common::Migration {
+        name: NAME.into(),
+        scope: "node".into(),
+        remaining,
+        is_done,
+        detail,
+    }
+}
 
 /// Reseals every snapshot this node holds, then tells the orchestrator
 /// which need no key but their own. Run once per process.
@@ -30,8 +103,9 @@ pub fn after_registration(snapshots: SnapshotStore) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         tokio::spawn(async move {
-            let settled = reseal_all(&snapshots).await;
-            report(&settled).await;
+            let (settled, failed) = reseal_all(&snapshots).await;
+            let remaining = report(&settled).await;
+            *PASS.lock().unwrap() = Pass::Finished { failed, remaining };
         });
     });
 }
@@ -45,7 +119,14 @@ pub async fn before_restore(snapshots: &SnapshotStore, id: &str) -> Result<(), S
         let id = id.to_string();
         tokio::spawn(async move {
             match upload_owed(&snapshots, &id).await {
-                Ok(()) => report(std::slice::from_ref(&id)).await,
+                Ok(()) => {
+                    let reported = report(std::slice::from_ref(&id)).await;
+                    if let (Some(left), Pass::Finished { remaining, .. }) =
+                        (reported, &mut *PASS.lock().unwrap())
+                    {
+                        *remaining = Some(left);
+                    }
+                }
                 Err(err) => tracing::warn!(
                     snapshot = id,
                     err = err.message(),
@@ -57,10 +138,14 @@ pub async fn before_restore(snapshots: &SnapshotStore, id: &str) -> Result<(), S
     Ok(())
 }
 
-async fn reseal_all(snapshots: &SnapshotStore) -> Vec<String> {
+async fn reseal_all(snapshots: &SnapshotStore) -> (Vec<String>, usize) {
     let mut settled = Vec::new();
     let mut resealed = 0;
-    for id in snapshots.ids().await {
+    let ids = snapshots.ids().await;
+    let mut left = ids.len();
+    let mut failed = 0;
+    *PASS.lock().unwrap() = Pass::Running { left };
+    for id in ids {
         let done = async {
             let is_resealed = reseal(snapshots, &id).await?;
             upload_owed(snapshots, &id).await?;
@@ -71,12 +156,17 @@ async fn reseal_all(snapshots: &SnapshotStore) -> Vec<String> {
                 resealed += usize::from(is_resealed);
                 settled.push(id);
             }
-            Err(err) => tracing::warn!(
-                snapshot = id,
-                err = err.message(),
-                "could not reseal a snapshot taken by 0.3; it is tried again on the next start"
-            ),
+            Err(err) => {
+                failed += 1;
+                tracing::warn!(
+                    snapshot = id,
+                    err = err.message(),
+                    "could not reseal a snapshot taken by 0.3; it is tried again on the next start"
+                )
+            }
         }
+        left -= 1;
+        *PASS.lock().unwrap() = Pass::Running { left };
     }
     if resealed > 0 {
         tracing::info!(
@@ -84,7 +174,7 @@ async fn reseal_all(snapshots: &SnapshotStore) -> Vec<String> {
             "resealed snapshots taken by 0.3 under their own keys"
         );
     }
-    settled
+    (settled, failed)
 }
 
 /// Seals snapshot `id`'s memory under its own key when it is still sealed
@@ -144,7 +234,9 @@ fn owner(path: &Path) -> Result<Option<String>, Status> {
         .map_err(|err| Status::internal(format!("reading {}: {err}", path.display())))
 }
 
-async fn report(settled: &[String]) {
+/// Tells the orchestrator which snapshots are settled, and answers how many
+/// it says this node holds that are not yet resealed.
+async fn report(settled: &[String]) -> Option<u64> {
     use burrow_proto::node::v1 as nodepb;
     let keys = crate::keys::installed();
     let reported = async {
@@ -159,19 +251,28 @@ async fn report(settled: &[String]) {
             .map(tonic::Response::into_inner)
     };
     match reported.await {
-        Ok(left) if left.remaining == 0 => tracing::info!(
-            fleet_remaining = left.fleet_remaining,
-            "this node holds no snapshot taken by 0.3 that is not resealed"
-        ),
-        Ok(left) => tracing::warn!(
-            remaining = left.remaining,
-            fleet_remaining = left.fleet_remaining,
-            "this node holds snapshots taken by 0.3 that are not yet resealed"
-        ),
-        Err(err) => tracing::warn!(
-            err = err.message(),
-            "could not tell the orchestrator which snapshots are resealed"
-        ),
+        Ok(left) if left.remaining == 0 => {
+            tracing::info!(
+                fleet_remaining = left.fleet_remaining,
+                "this node holds no snapshot taken by 0.3 that is not resealed"
+            );
+            Some(0)
+        }
+        Ok(left) => {
+            tracing::warn!(
+                remaining = left.remaining,
+                fleet_remaining = left.fleet_remaining,
+                "this node holds snapshots taken by 0.3 that are not yet resealed"
+            );
+            Some(left.remaining)
+        }
+        Err(err) => {
+            tracing::warn!(
+                err = err.message(),
+                "could not tell the orchestrator which snapshots are resealed"
+            );
+            None
+        }
     }
 }
 
@@ -181,6 +282,49 @@ mod tests {
     use burrow_vmm::HypervisorExt as _;
     use burrow_vmm::sealed::{self, Sealer};
     use std::os::unix::fs::FileExt as _;
+
+    /// The pass is done only once it ran without a failure and the
+    /// orchestrator confirmed nothing is left here.
+    #[test]
+    fn the_pass_is_done_once_the_orchestrator_confirms_it() {
+        let reported = |pass| {
+            let m = migration(pass);
+            (m.remaining, m.is_done, m.detail)
+        };
+        assert!(!reported(Pass::NotRun).1);
+        assert_eq!(
+            reported(Pass::Running { left: 3 }),
+            (3, false, "3 snapshots left to check".into())
+        );
+        assert_eq!(
+            reported(Pass::Finished {
+                failed: 0,
+                remaining: Some(2)
+            }),
+            (2, false, "2 snapshots left to reseal".into())
+        );
+        assert!(
+            !reported(Pass::Finished {
+                failed: 1,
+                remaining: Some(0)
+            })
+            .1
+        );
+        assert!(
+            !reported(Pass::Finished {
+                failed: 0,
+                remaining: None
+            })
+            .1
+        );
+        assert_eq!(
+            reported(Pass::Finished {
+                failed: 0,
+                remaining: Some(0)
+            }),
+            (0, true, "done".into())
+        );
+    }
 
     /// A Cloud Hypervisor snapshot as 0.3 left it: its one layer sealed
     /// under its source sandbox's key.
@@ -238,11 +382,11 @@ mod tests {
     async fn the_pass_reseals_a_lone_layer_once() {
         let (store, root) = crate::snapshot::tests::store();
         let path = taken_by_0_3(&store, "snap_old", false).await;
-        assert_eq!(reseal_all(&store).await, ["snap_old"]);
+        assert_eq!(reseal_all(&store).await.0, ["snap_old"]);
         assert_eq!(owner(&path).unwrap().as_deref(), Some("snapshot/snap_old"));
         assert_eq!(page(&path, snapshot_key("snap_old").await).await, [5; 4096]);
         assert!(!reseal(&store, "snap_old").await.unwrap());
-        assert_eq!(reseal_all(&store).await, ["snap_old"]);
+        assert_eq!(reseal_all(&store).await.0, ["snap_old"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -269,7 +413,7 @@ mod tests {
         let marker = store.path("snap_old").join(UPLOAD_OWED);
         assert!(reseal(&store, "snap_old").await.unwrap());
         assert!(marker.exists());
-        assert_eq!(reseal_all(&store).await, ["snap_old"]);
+        assert_eq!(reseal_all(&store).await.0, ["snap_old"]);
         assert!(!marker.exists());
         let _ = std::fs::remove_dir_all(&root);
     }

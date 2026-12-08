@@ -142,10 +142,14 @@ fn as_check(name: &str, result: &Result<(), String>) -> Check {
     }
 }
 
+/// The node's report, with its migration passes as notes.
 pub fn report(credentials: &crate::credential::Credentials) -> Report {
     Report {
         checks: checks(&inputs(credentials)),
-        notes: Vec::new(),
+        notes: crate::migrate_0_3::migrations()
+            .into_iter()
+            .map(|m| (format!("migration {}", m.name), m.detail))
+            .collect(),
     }
 }
 

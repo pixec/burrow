@@ -10,3 +10,8 @@
 pub mod layout;
 pub mod reseal;
 pub mod vcpus;
+
+/// The one-time passes this node runs, as its heartbeat reports them.
+pub fn migrations() -> Vec<burrow_proto::common::v1::Migration> {
+    vec![reseal::status()]
+}

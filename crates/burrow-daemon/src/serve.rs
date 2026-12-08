@@ -1452,6 +1452,7 @@ async fn registration_loop(
             let reported: Vec<String> = reports.iter().map(|r| r.sandbox_id.clone()).collect();
             let status = NodeStatus {
                 readiness: crate::health::readiness(&credentials),
+                migrations: crate::migrate_0_3::migrations(),
                 ..current_status(&sandboxes, &args.data_dir).await
             };
             let beat = client.heartbeat(nodepb::HeartbeatRequest {
