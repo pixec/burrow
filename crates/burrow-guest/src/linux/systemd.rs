@@ -35,8 +35,13 @@ const CANDIDATES: [&str; 2] = ["/usr/lib/systemd/systemd", "/lib/systemd/systemd
 /// hands out. cloud-init waits on a datasource there is none of. The clock is
 /// set from the host before systemd starts, so nothing has to wait for NTP,
 /// and udev-settle waits on hardware a microVM does not have. GRUB never boots
-/// the guest, so it has no good boot to record, and e2scrub only checks
-/// filesystems on LVM, which no guest disk is. The package managers' timers
+/// the guest, so it has no good boot to record, under either name Debian and
+/// Ubuntu have given its unit. e2scrub only checks filesystems on LVM, and
+/// the LVM and device-mapper helpers only watch or tear down volumes, none of
+/// which a guest disk is. udisks manages removable and hot-plugged disks and
+/// ModemManager modems, neither of which a microVM has, and udisks holds
+/// graphical.target back while it starts polkit. Plymouth draws a boot
+/// splash on a console nobody watches. The package managers' timers
 /// take the package lock out from under a user's own install, and snapd's
 /// seeding waits on the Snap Store and holds multi-user.target back for as
 /// long as it is out of reach. The daily jobs that remain re-index man pages,
@@ -46,7 +51,7 @@ const CANDIDATES: [&str; 2] = ["/usr/lib/systemd/systemd", "/lib/systemd/systemd
 /// its first commands wait for the CPU.
 ///
 /// A template unmasks any of them with `burrow.systemd.unmask=`.
-const MASKED: [&str; 36] = [
+const MASKED: [&str; 45] = [
     "console-getty.service",
     "getty@.service",
     "serial-getty@.service",
@@ -72,9 +77,18 @@ const MASKED: [&str; 36] = [
     "chrony-wait.service",
     "systemd-udev-settle.service",
     "grub-common.service",
+    "grub2-common.service",
     "grub-initrd-fallback.service",
     "e2scrub_reap.service",
     "e2scrub_all.timer",
+    "lvm2-monitor.service",
+    "blk-availability.service",
+    "udisks2.service",
+    "ModemManager.service",
+    "plymouth-start.service",
+    "plymouth-read-write.service",
+    "plymouth-quit.service",
+    "plymouth-quit-wait.service",
     "apt-daily.timer",
     "apt-daily-upgrade.timer",
     "dnf-makecache.timer",
@@ -580,6 +594,23 @@ mod tests {
         assert!(!masked.contains(&"apt-daily.timer"));
         assert!(masked.contains(&"systemd-networkd.service"));
         assert_eq!(masked.len(), MASKED.len() - 2);
+    }
+
+    /// GRUB's unit is masked under the name Ubuntu 26.04 gives it, and
+    /// systemd-binfmt is left alone, since a guest may run binaries of
+    /// another architecture through it.
+    #[test]
+    fn current_distributions_units_are_masked_and_binfmt_is_not() {
+        let masked = masks("", true, true);
+        for unit in [
+            "grub2-common.service",
+            "udisks2.service",
+            "plymouth-quit-wait.service",
+        ] {
+            assert!(masked.contains(&unit), "{unit}");
+        }
+        assert!(!masked.contains(&"systemd-binfmt.service"));
+        assert!(!masks("udisks2.service", true, true).contains(&"udisks2.service"));
     }
 
     #[test]
