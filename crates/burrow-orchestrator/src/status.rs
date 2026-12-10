@@ -142,10 +142,12 @@ fn blockers(status: &api::ClusterStatus, now_ms: i64) -> Vec<api::UpgradeBlocker
             out.push(blocker(
                 &node.id,
                 format!("{}: {}", migration.name, migration.detail),
-                format!(
-                    "keep {} running until the pass is done; a restart runs it again",
-                    node.id
-                ),
+                crate::migrate_0_3::node_action(migration, &node.id).unwrap_or_else(|| {
+                    format!(
+                        "keep {} running until the pass is done; a restart runs it again",
+                        node.id
+                    )
+                }),
             ));
         }
     }
@@ -249,6 +251,38 @@ mod tests {
                     "is offline (silent for 60s) and has not reported its passes".into()
                 ),
             ]
+        );
+    }
+
+    /// A node with manifests from 0.3 left is told to restart, which runs
+    /// its rewrite again.
+    #[test]
+    fn a_node_with_manifests_from_0_3_left_is_told_to_restart() {
+        let mut status = ready();
+        status.nodes = vec![node(
+            "node-2",
+            "0.4.0",
+            vec![
+                pass("reseal-0.3-snapshots", 0, "done"),
+                pass(
+                    "rewrite-0.3-manifests",
+                    1,
+                    "1 manifest from 0.3 could not be rewritten; the node's log names them, and \
+                     the next start tries again",
+                ),
+            ],
+        )];
+        let found = blockers(&status, 2_000);
+        assert_eq!(
+            found,
+            [blocker(
+                "node-2",
+                "rewrite-0.3-manifests: 1 manifest from 0.3 could not be rewritten; the node's \
+                 log names them, and the next start tries again"
+                    .into(),
+                "restart burrowd on node-2; its pass rewrites them as it starts, and its log \
+                 names any it could not",
+            )]
         );
     }
 
