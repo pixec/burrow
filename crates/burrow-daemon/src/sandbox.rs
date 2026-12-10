@@ -5535,6 +5535,7 @@ impl SandboxManager {
         burrow_vmm::scratch::unmount(&workdir);
         self.move_into_jail(&row.id, hypervisor, row.lease_block, &workdir)
             .await;
+        crate::migrate_0_3::manifests::recover_local(&row.id, &workdir).await;
         let layout = hypervisor.layout();
         let guest_os = burrow_vmm::GuestOs::from_record(&stored.guest_os).unwrap_or_default();
         let exists = async |file: &str| {

@@ -12,7 +12,7 @@ use std::sync::{LazyLock, Mutex};
 
 use serde_json::Value;
 
-const FORMAT: u64 = 2;
+pub(super) const FORMAT: u64 = 2;
 
 /// Upgrades `manifest` to `format` in place when it is from before the vCPU
 /// ceiling, and leaves any other as it is.

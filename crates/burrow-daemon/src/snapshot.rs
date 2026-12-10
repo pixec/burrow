@@ -47,7 +47,7 @@ use crate::chunks::Hydrator;
 use burrow_proto::common::v1 as common;
 
 /// Written last, and the only thing that makes a directory a snapshot.
-const MANIFEST: &str = "manifest.json";
+pub(crate) const MANIFEST: &str = "manifest.json";
 const TEMPLATE_ROOTFS: &str = crate::rootdisk::IMAGE;
 /// The source's command logs, as far as its guest had produced them: the
 /// restored guest remembers those commands and is asked about them.
@@ -259,7 +259,7 @@ fn memory_file(layout: burrow_vmm::Layout) -> Result<&'static str, Status> {
     })
 }
 
-fn remote_key(id: &str, file: &str) -> String {
+pub(crate) fn remote_key(id: &str, file: &str) -> String {
     format!("snapshots/{id}/{file}")
 }
 
@@ -349,7 +349,7 @@ pub struct SnapshotStore {
     /// store, and the upload then wrote a manifest for a snapshot already
     /// gone: listed from the store with no node holding it, and every later
     /// delete of it answered that there was no such snapshot.
-    publishing: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(crate) publishing: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Snapshots this node deleted on its own, expired or evicted, not yet
     /// reported to the orchestrator, which deletes their rows.
     swept: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -418,6 +418,11 @@ impl SnapshotStore {
             .get(burrow_common::datakey::Kind::Snapshot, id)
             .await?;
         Ok(remote.sealed(key))
+    }
+
+    /// The object store snapshots are uploaded to, if the node has one.
+    pub(crate) fn remote(&self) -> Option<&crate::objstore::ObjectStore> {
+        self.remote.as_ref()
     }
 
     /// Where snapshot `id` is on this node, whether or not it is there.
@@ -1634,7 +1639,7 @@ async fn flatten(
 /// `touch` refreshing a TTL, a `release` clearing retention) would leave a
 /// truncated file, and [`read_manifest`] reads that as "not a snapshot",
 /// which is exactly what [`SnapshotStore::collect_orphans`] deletes.
-async fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<(), Status> {
+pub(crate) async fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<(), Status> {
     let json = serde_json::to_vec_pretty(manifest)
         .map_err(|err| Status::internal(format!("encoding the manifest: {err}")))?;
     let temp = dir.join(format!(".{MANIFEST}.{}.tmp", std::process::id()));

@@ -2552,6 +2552,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
             .map_err(|err| anyhow::anyhow!("secrets key: {err}"))?,
     );
     sandboxes.set_confirm_lease(Duration::from_secs(args.confirm_lease_secs));
+    crate::migrate_0_3::manifests::at_start(sandboxes.snapshots()).await;
 
     // Policy fields are only real if something acts on them; this is what
     // makes idle_suspend_secs and max_lifetime_secs mean anything.

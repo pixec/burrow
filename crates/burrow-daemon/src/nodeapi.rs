@@ -1149,8 +1149,12 @@ impl NodeService for NodeApi {
         req: Request<nodepb::NodeCopyIntoPrefixRequest>,
     ) -> Result<Response<nodepb::NodeCopyIntoPrefixResponse>, Status> {
         let objects = req.into_inner().objects;
+        let has_manifest = objects.iter().any(|o| o.key.ends_with("/manifest.json"));
         crate::migrate_0_3::layout::copy(self.sandboxes.object_store()?, &self.data_dir, objects)
             .await?;
+        if has_manifest {
+            crate::migrate_0_3::manifests::recount(self.sandboxes.snapshots());
+        }
         Ok(Response::new(nodepb::NodeCopyIntoPrefixResponse {}))
     }
 

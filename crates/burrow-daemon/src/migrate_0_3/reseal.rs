@@ -106,6 +106,7 @@ pub fn after_registration(snapshots: SnapshotStore) {
             let (settled, failed) = reseal_all(&snapshots).await;
             let remaining = report(&settled).await;
             *PASS.lock().unwrap() = Pass::Finished { failed, remaining };
+            super::manifests::recount(&snapshots);
         });
     });
 }

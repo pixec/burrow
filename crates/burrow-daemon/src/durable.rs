@@ -77,7 +77,7 @@ use crate::objstore::ObjectStore;
 const FORMAT: u32 = 3;
 const MANIFEST: &str = "manifest.json";
 /// The last upload, as this node made or adopted it, in the working directory.
-const LOCAL: &str = "durable.json";
+pub(crate) const LOCAL: &str = "durable.json";
 const TEMPLATE_ROOTFS: &str = crate::rootdisk::IMAGE;
 /// The sandbox's command logs, by file name, as chunked images.
 const COMMAND_LOGS: &str = "command-logs.json";
@@ -250,7 +250,7 @@ fn sandbox_prefix(id: &str) -> String {
     format!("sandboxes/{id}/")
 }
 
-fn manifest_key(id: &str) -> String {
+pub(crate) fn manifest_key(id: &str) -> String {
     format!("sandboxes/{id}/{MANIFEST}")
 }
 
