@@ -1886,13 +1886,13 @@ impl Store {
         let listing = serde_json::to_string(&report.sandboxes)?;
         let (create, clear, fill) = if self.is_postgres() {
             (
-                "CREATE TEMP TABLE IF NOT EXISTS reported
+                "CREATE TEMP TABLE reported
                    (id TEXT PRIMARY KEY, generation BIGINT NOT NULL, hash BIGINT NOT NULL,
                     in_flight BIGINT NOT NULL, cpu_usage_usec BIGINT NOT NULL,
                     rx_bytes BIGINT NOT NULL, tx_bytes BIGINT NOT NULL,
                     egress_throttled BIGINT NOT NULL, ingress_throttled BIGINT NOT NULL,
                     disk_throttled BIGINT NOT NULL)
-                   ON COMMIT DELETE ROWS",
+                   ON COMMIT DROP",
                 None,
                 "INSERT INTO reported (id, generation, hash, in_flight, cpu_usage_usec, rx_bytes,
                     tx_bytes, egress_throttled, ingress_throttled, disk_throttled)
