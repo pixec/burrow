@@ -154,14 +154,16 @@ pub fn guest_of(cpu: &Cpu) -> Option<CpuFingerprint> {
 
 /// What memory a guest saves records of its CPU: the host's, or for a guest
 /// booted under `guest` the baseline, with the IA32_ARCH_CAPABILITIES it
-/// was in fact shown, which Cloud Hypervisor takes from the host where the
-/// baseline shows the MSR at all.
+/// was in fact shown, which Cloud Hypervisor and QEMU take from the host
+/// where the baseline shows the MSR at all.
 pub fn recorded(guest: Option<&CpuFingerprint>, hypervisor: Hypervisor) -> Cpu {
     match guest {
         None => host().clone(),
         Some(guest) => {
             let mut cpu = Cpu::of(guest);
-            if hypervisor == Hypervisor::CloudHypervisor && has_arch_capabilities(&cpu.features) {
+            if matches!(hypervisor, Hypervisor::CloudHypervisor | Hypervisor::Qemu)
+                && has_arch_capabilities(&cpu.features)
+            {
                 cpu.arch_capabilities = host().arch_capabilities;
             }
             cpu

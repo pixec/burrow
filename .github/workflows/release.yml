@@ -194,6 +194,7 @@ jobs:
           cache-from: |
             type=gha,scope=hypervisor-firecracker-${{ matrix.docker_arch }}
             type=gha,scope=hypervisor-cloud-hypervisor-${{ matrix.docker_arch }}
+            type=gha,scope=hypervisor-qemu-${{ matrix.docker_arch }}
             type=gha,scope=hypervisor-kernel-${{ matrix.docker_arch }}
             type=gha,scope=node-${{ matrix.docker_arch }}
 
@@ -214,6 +215,7 @@ jobs:
           for bin in cloud-hypervisor firecracker jailer; do
             cp "assets/$bin" "release/$bin-$ARCH-$VERSION"
           done
+          tar -C assets/qemu -czf "release/qemu-$ARCH-$VERSION.tar.gz" .
           for kernel in assets/kernels/*; do
             cp "$kernel" "release/$(basename "$kernel")-$ARCH-$VERSION"
           done
@@ -322,6 +324,7 @@ jobs:
           cache-from: |
             type=gha,scope=hypervisor-firecracker-${{ matrix.arch }}
             type=gha,scope=hypervisor-cloud-hypervisor-${{ matrix.arch }}
+            type=gha,scope=hypervisor-qemu-${{ matrix.arch }}
             type=gha,scope=hypervisor-kernel-${{ matrix.arch }}
             type=gha,scope=node-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=node-${{ matrix.arch }}

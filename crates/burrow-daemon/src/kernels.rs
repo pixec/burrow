@@ -96,7 +96,7 @@ impl Detected {
         }
         match hypervisor {
             Hypervisor::Firecracker => {}
-            Hypervisor::CloudHypervisor => {
+            Hypervisor::CloudHypervisor | Hypervisor::Qemu => {
                 if self.arch == "x86_64" && !self.is_pvh {
                     missing.push("a PVH entry point (CONFIG_PVH)");
                 }

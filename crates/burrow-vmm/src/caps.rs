@@ -1,7 +1,7 @@
 //! What each backend can do, and the files its snapshots are made of.
 
 use crate::error::{Error, Result};
-use crate::{GuestOs, Hypervisor, MachineSpec, RestoreSpec, cloud_hypervisor, firecracker};
+use crate::{GuestOs, Hypervisor, MachineSpec, RestoreSpec, cloud_hypervisor, firecracker, qemu};
 
 /// The framework's save file, device state and memory in one: both halves of
 /// the vz backend's [`Layout`]. Named here so every build knows the layout
@@ -93,6 +93,36 @@ impl HypervisorExt for Hypervisor {
                 // Burrow's display device, patched into the node's build.
                 is_display_supported: true,
             },
+            // QEMU reads a snapshot's whole migration stream in before the
+            // guest runs, as Cloud Hypervisor does. q35 announces a plugged
+            // drive or vCPU through an ACPI GPE, which a Linux guest built
+            // for hardware-reduced ACPI alone (burrow-linux) never takes,
+            // and arm64 KVM cannot add a vCPU to a running VM at all.
+            Self::Qemu => Capabilities {
+                is_diff_snapshot_supported: false,
+                is_lazy_memory_supported: false,
+                is_drive_hotplug_supported: false,
+                is_jailable: true,
+                guest_oses: if cfg!(target_arch = "x86_64") {
+                    &[GuestOs::Linux, GuestOs::Windows]
+                } else {
+                    &[GuestOs::Linux]
+                },
+                is_warm_pool_supported: true,
+                is_standby_supported: true,
+                is_tap_networked: true,
+                is_tap_multi_queue: true,
+                // A throttle group per drive, whose limits change in place.
+                is_disk_io_limited: true,
+                is_live_disk_growth_supported: true,
+                is_vcpu_hotplug_supported: false,
+                is_memory_hotplug_supported: true,
+                is_acpi_memory_hotplug_supported: false,
+                // QEMU migrates the nested state of SVM and VMX guests.
+                is_nested_virt_supported: cfg!(target_arch = "x86_64"),
+                // virtio-gpu, read through QEMU's VNC server.
+                is_display_supported: true,
+            },
             // The framework saves a machine as one opaque file, reads it back
             // itself and attaches storage only at configuration time.
             Self::Vz => Capabilities {
@@ -134,6 +164,10 @@ impl HypervisorExt for Hypervisor {
                 state: cloud_hypervisor::STATE_FILE,
                 memory: Some(cloud_hypervisor::MEMORY_FILE),
             },
+            Self::Qemu => Layout {
+                state: qemu::STATE_FILE,
+                memory: Some(qemu::MEMORY_FILE),
+            },
             Self::Vz => Layout {
                 state: VZ_SAVE_FILE,
                 memory: None,
@@ -157,8 +191,8 @@ pub struct Capabilities {
     /// sandbox has to boot cold to get one.
     pub is_drive_hotplug_supported: bool,
     /// The VMM can run confined to the sandbox's directory as an unprivileged
-    /// uid: Firecracker under its jailer, Cloud Hypervisor in the jail burrowd
-    /// builds for it. A backend without it keeps its files in the ordinary
+    /// uid: Firecracker under its jailer, Cloud Hypervisor and QEMU in the
+    /// jail burrowd builds for them. A backend without it keeps its files in the ordinary
     /// sandbox directory and runs as the daemon does.
     pub is_jailable: bool,
     /// Guests it can boot.
@@ -358,6 +392,7 @@ mod tests {
     fn memory_is_a_file_of_its_own_on_linux_backends() {
         assert!(Hypervisor::Firecracker.layout().memory.is_some());
         assert!(Hypervisor::CloudHypervisor.layout().memory.is_some());
+        assert!(Hypervisor::Qemu.layout().memory.is_some());
     }
 
     #[test]

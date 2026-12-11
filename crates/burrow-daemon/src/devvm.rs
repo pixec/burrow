@@ -26,7 +26,7 @@ pub struct VmBootArgs {
     /// Root filesystem image, relative to --workdir.
     #[arg(long, default_value = "rootfs.squashfs")]
     pub rootfs: String,
-    /// `firecracker` or `cloud-hypervisor`.
+    /// `firecracker`, `cloud-hypervisor` or `qemu`.
     #[arg(long, default_value = "firecracker")]
     pub hypervisor: Hypervisor,
     #[arg(long, default_value = "/usr/local/bin/firecracker")]
@@ -36,8 +36,13 @@ pub struct VmBootArgs {
     /// The edk2 build Cloud Hypervisor boots a guest without a kernel from.
     #[arg(long, default_value = burrow_vmm::cloud_hypervisor::DEFAULT_FIRMWARE)]
     pub cloud_hypervisor_firmware: PathBuf,
-    /// Run Cloud Hypervisor in burrowd's jail as this uid and gid, as
-    /// `serve --jailer` does. The working directory becomes the jail's.
+    #[arg(long, default_value = "/usr/local/bin/qemu-system-x86_64")]
+    pub qemu: PathBuf,
+    /// Where QEMU's firmware and keymaps are.
+    #[arg(long, default_value = burrow_vmm::qemu::DEFAULT_DATA_DIR)]
+    pub qemu_data_dir: PathBuf,
+    /// Run Cloud Hypervisor or QEMU in burrowd's jail as this uid and gid,
+    /// as `serve --jailer` does. The working directory becomes the jail's.
     #[arg(long)]
     pub jail_uid: Option<u32>,
     #[arg(long, default_value_t = 1)]
@@ -77,6 +82,16 @@ impl VmBootArgs {
             Hypervisor::CloudHypervisor => Backend::CloudHypervisor(CloudHypervisorConfig {
                 bin: self.cloud_hypervisor.clone(),
                 firmware: self.cloud_hypervisor_firmware.clone(),
+                jail: self.jail_uid.map(|uid| burrow_vmm::ChJail {
+                    helper: "/proc/self/exe".into(),
+                    uid,
+                    gid: uid,
+                }),
+            }),
+            Hypervisor::Qemu => Backend::Qemu(burrow_vmm::QemuConfig {
+                bin: self.qemu.clone(),
+                data_dir: self.qemu_data_dir.clone(),
+                accel: Default::default(),
                 jail: self.jail_uid.map(|uid| burrow_vmm::ChJail {
                     helper: "/proc/self/exe".into(),
                     uid,

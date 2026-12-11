@@ -19,6 +19,9 @@ tracing = { workspace = true }
 nix = { workspace = true, features = ["sched", "user"] }
 libc = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio-vsock = { workspace = true }
+
 # Virtualization.framework, for macOS guests on a Mac node, and the VNC
 # client a macOS guest's display is read through.
 [target.'cfg(target_os = "macos")'.dependencies]

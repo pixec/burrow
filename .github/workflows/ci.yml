@@ -82,7 +82,8 @@ jobs:
         run: |
           if [ "$GITHUB_REF" = refs/heads/main ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null ||
             ! git diff --quiet "$BASE" HEAD -- deploy/firecracker deploy/cloud-hypervisor \
-              deploy/kernel deploy/node.Dockerfile crates/burrow-display .github/workflows/ci.yml; then
+              deploy/qemu deploy/kernel deploy/node.Dockerfile crates/burrow-display \
+              .github/workflows/ci.yml; then
             echo changed=true >> "$GITHUB_OUTPUT"
           else
             echo changed=false >> "$GITHUB_OUTPUT"
@@ -90,7 +91,8 @@ jobs:
 
   # Each VMM as the node image builds it: its pinned source downloaded and
   # checksummed, Burrow's patch series applied in order and a release binary
-  # built (deploy/<vmm>/build.sh). The build fails unless the binary reports
+  # built (deploy/<vmm>/build.sh). QEMU is configured there as well, and its
+  # build script is part of the version it reports. The build fails unless the binary reports
   # the version the series names. The guest kernel likewise, which fails
   # unless its committed configuration resolves unchanged
   # (deploy/kernel/build.sh). Each architecture builds natively on a runner
@@ -104,7 +106,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stage: [firecracker, cloud-hypervisor, kernel]
+        stage: [firecracker, cloud-hypervisor, qemu, kernel]
         arch: [amd64, arm64]
         include:
           - arch: amd64

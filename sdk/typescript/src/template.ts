@@ -24,7 +24,7 @@ export interface BuildOptions extends CallOptions {
   memoryMib?: number;
   /**
    * Hypervisor every sandbox from the template runs under: `"firecracker"`,
-   * `"cloud-hypervisor"` or `"vz"`. Defaults to the base template's.
+   * `"cloud-hypervisor"`, `"qemu"` or `"vz"`. Defaults to the base template's.
    */
   hypervisor?: string;
   /**

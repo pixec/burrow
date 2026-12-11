@@ -345,6 +345,8 @@ pub struct NodeConfig {
     /// sandbox recovered from a run that had it still needs a backend to
     /// describe its VM with, even if all it can then do is fail to resume.
     pub cloud_hypervisor: burrow_vmm::CloudHypervisorConfig,
+    /// How QEMU runs here, whether or not it is enabled, for the same reason.
+    pub qemu: burrow_vmm::QemuConfig,
     /// swtpm, for templates whose sandboxes get a TPM.
     pub swtpm: PathBuf,
     /// Where those TPMs keep their state; `None` is `tpm/` under the data
@@ -395,6 +397,8 @@ pub struct NodeConfig {
     pub firecracker_version: String,
     /// What the Cloud Hypervisor binary reports, for the same reason.
     pub cloud_hypervisor_version: String,
+    /// What QEMU reports, with the machine this node builds for it.
+    pub qemu_version: String,
     /// The agents this node ships, one per guest OS. A guest found running
     /// another build on handshake is upgraded to its OS's in place.
     pub guest_upgrades: Vec<Arc<guestconn::GuestUpgrade>>,
@@ -515,6 +519,13 @@ impl NodeConfig {
                 }
                 burrow_vmm::Backend::CloudHypervisor(config)
             }
+            Hypervisor::Qemu => {
+                let mut config = self.qemu.clone();
+                if let (Some(jail), Some((uid, gid))) = (&mut config.jail, owner) {
+                    (jail.uid, jail.gid) = (uid, gid);
+                }
+                burrow_vmm::Backend::Qemu(config)
+            }
             // A template's machine was provisioned and given its agent when
             // it was built, so a sandbox's clone boots straight to it.
             #[cfg(target_os = "macos")]
@@ -532,6 +543,7 @@ impl NodeConfig {
         let is_jailed = match hypervisor {
             Hypervisor::Firecracker => true,
             Hypervisor::CloudHypervisor => self.cloud_hypervisor.jail.is_some(),
+            Hypervisor::Qemu => self.qemu.jail.is_some(),
             Hypervisor::Vz => false,
         };
         self.jail
@@ -553,6 +565,7 @@ impl NodeConfig {
         match hypervisor {
             Hypervisor::Firecracker => &self.firecracker_version,
             Hypervisor::CloudHypervisor => &self.cloud_hypervisor_version,
+            Hypervisor::Qemu => &self.qemu_version,
             // Never offered: serve refuses vz until a macOS node exists.
             Hypervisor::Vz => "",
         }
@@ -17392,6 +17405,7 @@ pub(crate) mod tests {
                     firmware: burrow_vmm::cloud_hypervisor::DEFAULT_FIRMWARE.into(),
                     jail: None,
                 },
+                qemu: burrow_vmm::QemuConfig::new("/nonexistent/qemu"),
                 swtpm: "swtpm".into(),
                 tpm_state_dir: None,
                 tpm_uid_base: 300_000,
@@ -17413,6 +17427,7 @@ pub(crate) mod tests {
                 data_keys: crate::keys::DataKeys::for_tests(),
                 firecracker_version: "v1.16.1-burrow.1+0123abcd".into(),
                 cloud_hypervisor_version: "v54.1.0-burrow.6+0123abcd".into(),
+                qemu_version: "v11.1.4-burrow.0+0123abcd.q35-0123abcd".into(),
                 guest_upgrades: Vec::new(),
                 event_delivery: Default::default(),
                 disk: crate::diskcap::DiskPolicy {

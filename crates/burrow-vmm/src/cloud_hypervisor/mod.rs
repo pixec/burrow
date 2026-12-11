@@ -1030,19 +1030,18 @@ async fn wait_until_loaded(
     }
 }
 
-async fn remove_if_present(path: &Path) -> Result<()> {
+pub(crate) async fn remove_if_present(path: &Path) -> Result<()> {
     match tokio::fs::remove_file(path).await {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
         _ => Ok(()),
     }
 }
 
-/// Last `n` lines of a log, for diagnostics.
 /// Makes the FIFO the VMM writes the guest's console to, owned by the jail
 /// where there is one, and starts copying it into the console log. Opened for
 /// writing too, so the copy does not end each time a VMM closes its end.
 #[cfg(target_os = "linux")]
-async fn capture_console(
+pub(crate) async fn capture_console(
     workdir: &Path,
     jail: Option<&ChJail>,
 ) -> Result<Option<crate::console::Capture>> {
@@ -1065,7 +1064,7 @@ async fn capture_console(
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn capture_console(
+pub(crate) async fn capture_console(
     _workdir: &Path,
     _jail: Option<&ChJail>,
 ) -> Result<Option<crate::console::Capture>> {
