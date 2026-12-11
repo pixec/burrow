@@ -12030,7 +12030,7 @@ impl SandboxManager {
         let provision = |discarded: Option<String>| {
             let (id, policy, tags) = (id.clone(), policy.clone(), tags.clone());
             let (node_id, name) = (node_id.clone(), name.clone());
-            async move {
+            Box::pin(async move {
                 self.provision_restored(
                     source(),
                     id,
@@ -12042,7 +12042,7 @@ impl SandboxManager {
                     discarded.as_deref(),
                 )
                 .await
-            }
+            })
         };
         let provisioned = match provision(discarded.clone()).await {
             Err(err) if discarded.is_none() && is_unloadable(&err) => match memory.discard(format!(
