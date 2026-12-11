@@ -110,12 +110,24 @@ async fn direct(
     Ok((access, grant.sandbox_id))
 }
 
-/// Attaches the bearer token, when one is configured.
+/// One W3C trace context for every call this invocation makes, so the
+/// orchestrator's and nodes' spans for a command join one trace.
+static TRACEPARENT: std::sync::LazyLock<tonic::metadata::MetadataValue<tonic::metadata::Ascii>> =
+    std::sync::LazyLock::new(|| {
+        let span = uuid::Uuid::new_v4().simple().to_string();
+        format!("00-{}-{}-01", uuid::Uuid::new_v4().simple(), &span[..16])
+            .parse()
+            .expect("a traceparent is ASCII")
+    });
+
+/// Attaches the bearer token, when one is configured, and the trace context.
 #[derive(Clone)]
 struct BearerAuth(Option<String>);
 
 impl tonic::service::Interceptor for BearerAuth {
     fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+        req.metadata_mut()
+            .insert("traceparent", TRACEPARENT.clone());
         if let Some(token) = &self.0 {
             let value = format!("Bearer {token}")
                 .parse()
@@ -8495,6 +8507,33 @@ fn rfc3339_from_unix_ms(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_call_carries_one_sampled_w3c_traceparent() {
+        use tonic::service::Interceptor as _;
+        let traceparent = |token: Option<&str>| {
+            super::BearerAuth(token.map(String::from))
+                .call(tonic::Request::new(()))
+                .unwrap()
+                .metadata()
+                .get("traceparent")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        let first = traceparent(None);
+        let parts: Vec<&str> = first.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!((parts[0], parts[3]), ("00", "01"));
+        assert_eq!((parts[1].len(), parts[2].len()), (32, 16));
+        assert!(
+            parts[1..3]
+                .iter()
+                .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+        );
+        assert_eq!(traceparent(Some("token")), first);
+    }
+
     #[test]
     fn a_network_flag_carries_its_membership_rules() {
         let specs = [

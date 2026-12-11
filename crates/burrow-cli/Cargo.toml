@@ -19,6 +19,7 @@ tokio-stream = { workspace = true, features = ["sync"] }
 tonic = { workspace = true, features = ["tls-ring", "tls-native-roots"] }
 clap = { workspace = true }
 anyhow = { workspace = true }
+uuid = { workspace = true }
 nix = { workspace = true }
 # Only for reading --rule. A matcher has four dimensions and three
 # comparators, and any flag grammar that expressed it would be a language

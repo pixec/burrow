@@ -416,6 +416,7 @@ pub fn service<T: Access>(access: T) -> AccessServer<T> {
 impl Access for AccessApi {
     type ExecStream = BoxStream<api::ExecOutput>;
 
+    #[tracing::instrument(skip_all)]
     async fn exec(
         &self,
         req: Request<tonic::Streaming<api::ExecInput>>,
@@ -464,6 +465,7 @@ impl Access for AccessApi {
 
     type AttachStream = BoxStream<api::ExecOutput>;
 
+    #[tracing::instrument(skip_all)]
     async fn attach(
         &self,
         req: Request<tonic::Streaming<api::AttachInput>>,
@@ -507,6 +509,7 @@ impl Access for AccessApi {
         Ok(Response::new(Box::pin(until_ended(output, held))))
     }
 
+    #[tracing::instrument(skip_all)]
     async fn fs(&self, req: Request<api::FsRequest>) -> Result<Response<api::FsResponse>, Status> {
         let claims = self.claims(&req)?;
         let req = req.into_inner();
@@ -521,6 +524,7 @@ impl Access for AccessApi {
 
     type WatchStream = BoxStream<api::WatchEvent>;
 
+    #[tracing::instrument(skip_all)]
     async fn watch(
         &self,
         req: Request<api::WatchRequest>,
@@ -534,6 +538,7 @@ impl Access for AccessApi {
 
     type DisplayStream = BoxStream<api::DisplayOutput>;
 
+    #[tracing::instrument(skip_all)]
     async fn display(
         &self,
         req: Request<tonic::Streaming<api::DisplayInput>>,
@@ -598,6 +603,7 @@ impl Access for AccessApi {
         ))))
     }
 
+    #[tracing::instrument(skip_all)]
     async fn screenshot(
         &self,
         req: Request<api::ScreenshotRequest>,
@@ -620,6 +626,7 @@ impl Access for AccessApi {
         screenshot(&settled, region(req.region)).map(Response::new)
     }
 
+    #[tracing::instrument(skip_all)]
     async fn wait_for_settle(
         &self,
         req: Request<api::WaitForSettleRequest>,
@@ -665,6 +672,7 @@ impl Access for AccessApi {
         }))
     }
 
+    #[tracing::instrument(skip_all)]
     async fn input(
         &self,
         req: Request<api::InputRequest>,
@@ -693,6 +701,7 @@ impl Access for AccessApi {
         Ok(Response::new(api::InputResponse {}))
     }
 
+    #[tracing::instrument(skip_all)]
     async fn start_recording(
         &self,
         req: Request<api::StartRecordingRequest>,
@@ -727,6 +736,7 @@ impl Access for AccessApi {
         }))
     }
 
+    #[tracing::instrument(skip_all)]
     async fn stop_recording(
         &self,
         req: Request<api::StopRecordingRequest>,
